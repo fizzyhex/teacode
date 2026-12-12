@@ -1,15 +1,15 @@
-// A finished turn's reply, posted to Discord: its sections rendered as Components V2,
-// local pictures and rasterized SVGs uploaded, sent as a reply to the message that
+// A finished turn's reply, posted to Discord: its sections rendered as Components V2
+// (sent as standard messages when they don't need V2: render/plain.ts), local
+// pictures and rasterized SVGs uploaded, sent as a reply to the message that
 // asked (the one notifying message), and a Details button when the turn ran tools.
 
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { ComponentType, type APIMessageTopLevelComponent, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
 import { componentChars, componentCost, LIMITS, textDisplay } from "./render/components.ts";
 import {
-  IS_COMPONENTS_V2,
   SUPPRESS_NOTIFICATIONS,
   renderMarkdown,
   renderNote,
@@ -18,6 +18,8 @@ import {
   type RenderOptions,
   type RenderResult,
 } from "./render/markdown-v2.ts";
+import type { LocalEmbed } from "./render/context.ts";
+import { messageBody } from "./render/plain.ts";
 import { fence } from "./render/split.ts";
 import { svgToWebp } from "./raster.ts";
 import { mermaidToWebp } from "./mermaid.ts";
@@ -36,6 +38,12 @@ const IMAGE_TYPES: Record<string, string> = {
   ".gif": "image/gif",
   ".webp": "image/webp",
 };
+/** Other files an answer may attach (audio, video, documents): Discord's default upload limit for bots. */
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+/** A local .svg read to rasterize. */
+const MAX_SVG_BYTES = 2 * 1024 * 1024;
+/** Files one Discord message may carry. */
+const MAX_FILES_PER_MESSAGE = 10;
 /** Longest error a failed turn's note shows. */
 const MAX_ERROR_CHARS = 300;
 
@@ -85,23 +93,40 @@ export function uploadableImage(
 ): string | null {
   const ext = extname(path).toLowerCase();
   if (!IMAGE_TYPES[ext]) return null;
+  const r = uploadableFile(path, cwd, denyRoots, allowRoots, snapshotRoot, MAX_IMAGE_BYTES, (head) => looksLikeMedia(ext, head));
+  return r && "abs" in r ? r.abs : null;
+}
+
+/**
+ * A local file an answer may attach, by the same rules as its pictures: a plain
+ * file (no symlink), not in the daemon's own home, a sandboxed session's only
+ * from its own folders (and uploaded from a snapshot). `tooBig`: over `maxBytes`.
+ */
+export function uploadableFile(
+  path: string,
+  cwd: string | undefined,
+  denyRoots: readonly string[],
+  allowRoots: readonly string[] | undefined,
+  snapshotRoot: string | undefined,
+  maxBytes: number,
+  /** The file's first bytes pass (pictures: they are what the extension says). */
+  check?: (head: Uint8Array) => boolean,
+): { abs: string } | { tooBig: true } | null {
   let abs: string;
   if (path === "~" || path.startsWith("~/")) abs = resolve(homedir(), path.slice(2));
   else if (isAbsolute(path)) abs = resolve(path);
   else abs = resolve(resolveCwd(cwd), path);
   if (denyRoots.some((root) => isInside(abs, root))) return null;
-  // A sandboxed session's pictures: only from its own folders, read from a
+  // A sandboxed session's files: only from its own folders, read from a
   // handle checked after it was opened, and uploaded from a snapshot of those
   // bytes (sandbox/safe-read.ts): no link swapped in before the upload reads it.
   if (allowRoots) {
     if (!pathInRoots(abs, allowRoots)) return null;
     try {
-      const snap = snapshotFileInRoots(abs, allowRoots, join(snapshotRoot ?? getDefaultStoragePaths().tmpRoot, "pinned-uploads"), {
-        maxBytes: MAX_IMAGE_BYTES,
-      });
-      return looksLikeMedia(ext, new Uint8Array(snap.bytes.subarray(0, 16))) ? snap.snapshotPath : null;
-    } catch {
-      return null;
+      const snap = snapshotFileInRoots(abs, allowRoots, join(snapshotRoot ?? getDefaultStoragePaths().tmpRoot, "pinned-uploads"), { maxBytes });
+      return !check || check(new Uint8Array(snap.bytes.subarray(0, 16))) ? { abs: snap.snapshotPath } : null;
+    } catch (err) {
+      return err instanceof Error && /is too big$/.test(err.message) ? { tooBig: true } : null;
     }
   }
   try {
@@ -109,10 +134,12 @@ export function uploadableImage(
     const fd = openSync(abs, "r");
     try {
       const st = fstatSync(fd);
-      if (!st.isFile() || st.size > MAX_IMAGE_BYTES) return null;
+      if (!st.isFile()) return null;
+      if (st.size > maxBytes) return { tooBig: true };
+      if (!check) return { abs };
       const head = new Uint8Array(16);
       readSync(fd, head, 0, 16, 0);
-      return looksLikeMedia(ext, head) ? abs : null;
+      return check(head) ? { abs } : null;
     } finally {
       closeSync(fd);
     }
@@ -127,8 +154,10 @@ function isInside(path: string, root: string): boolean {
 }
 
 /**
- * Render with the local pictures that may go up: one pass to learn which the
- * markdown names, then the real one with those that pass `uploadableImage`.
+ * Render with the local files that may go up: one pass to learn which the
+ * markdown embeds (image syntax), then the real one with those that pass the
+ * rules (`uploadableFile`). Pictures show in galleries, a .svg is rasterized
+ * like an inline one, anything else (audio, video, documents) is attached.
  */
 export function renderAnswer(
   markdown: string,
@@ -142,26 +171,56 @@ export function renderAnswer(
       return undefined;
     },
   });
-  const approved = new Map<string, { name: string; abs: string }>();
+  const embeds = new Map<string, LocalEmbed>();
+  const files = new Map<string, string>();
   const used = new Set<string>();
-  for (const p of named) {
-    const abs = uploadableImage(p, opts.cwd, opts.denyRoots, opts.allowRoots);
-    if (!abs) continue;
-    const ext = extname(abs).toLowerCase();
-    const stem = basename(abs, extname(abs)).replace(/[^\w.-]+/g, "_").slice(0, 60) || "image";
+  const nameFor = (abs: string, ext: string): string => {
+    const stem = basename(abs, extname(abs)).replace(/[^\w.-]+/g, "_").slice(0, 60) || "file";
     let name = `${stem}${ext}`;
     for (let i = 2; used.has(name); i++) name = `${stem}-${i}${ext}`;
     used.add(name);
-    approved.set(p, { name, abs });
+    return name;
+  };
+  for (const p of named) {
+    const ext = extname(p).toLowerCase();
+    if (!ext) continue;
+    if (IMAGE_TYPES[ext]) {
+      const abs = uploadableImage(p, opts.cwd, opts.denyRoots, opts.allowRoots);
+      if (!abs) continue;
+      const name = nameFor(abs, extname(abs).toLowerCase());
+      files.set(name, abs);
+      embeds.set(p, { name });
+      continue;
+    }
+    const svg = ext === ".svg";
+    const r = uploadableFile(p, opts.cwd, opts.denyRoots, opts.allowRoots, undefined, svg ? MAX_SVG_BYTES : MAX_FILE_BYTES);
+    if (!r) continue;
+    if ("tooBig" in r) {
+      embeds.set(p, { name: basename(p), kind: "too-big" });
+      continue;
+    }
+    if (svg) {
+      let source: string;
+      try {
+        source = readFileSync(r.abs, "utf8");
+      } catch {
+        continue;
+      }
+      const name = nameFor(r.abs, ".webp");
+      const fallbackName = nameFor(r.abs, ".svg");
+      files.set(fallbackName, r.abs);
+      embeds.set(p, { name, kind: "svg", source, fallbackName });
+      continue;
+    }
+    const name = nameFor(r.abs, extname(r.abs).toLowerCase() || ext);
+    files.set(name, r.abs);
+    embeds.set(p, { name, kind: "file" });
   }
   const result = renderMarkdown(markdown, {
     ...(opts.emoji ? { emoji: opts.emoji } : {}),
-    localImage: (p) => {
-      const a = approved.get(p);
-      return a ? { name: a.name } : undefined;
-    },
+    localImage: (p) => embeds.get(p),
   }, renderOpts);
-  return { ...result, files: new Map([...approved.values()].map((a) => [a.name, a.abs])) };
+  return { ...result, files };
 }
 
 /** A rendered message ready to send: its components and the files they name. */
@@ -187,19 +246,36 @@ async function filesFor(
 ): Promise<PreparedMessage> {
   let components = m.components;
   const files: UploadFile[] = [];
+  // Past Discord's ten files a message, the rest are named in a note.
+  const full = (name: string): boolean => {
+    if (files.length < MAX_FILES_PER_MESSAGE) return false;
+    components = withoutAttachment(components, name, `-# ${name} didn't fit in this message.`);
+    return true;
+  };
   for (const a of m.attachments) {
+    if (full(a.name)) continue;
     const abs = localFiles.get(a.name);
     const data = abs ? await readFile(abs).catch(() => null) : null;
     if (data) files.push({ name: a.name, data: new Uint8Array(data), contentType: IMAGE_TYPES[extname(a.name).toLowerCase()] });
     else components = withoutAttachment(components, a.name, "");
   }
   for (const job of m.rasterJobs) {
+    if (full(job.name)) continue;
     const data =
       job.kind === "svg"
         ? await svgToWebp(job.source).catch(rasterError("svg", log))
         : await mermaidToWebp(job.source).catch(rasterError("mermaid", log));
-    if (data) files.push({ name: job.name, data, contentType: "image/webp" });
-    else components = withoutAttachment(components, job.name, job.kind === "svg" ? job.fallback : fence("mermaid", job.source));
+    if (data) {
+      files.push({ name: job.name, data, contentType: "image/webp" });
+      continue;
+    }
+    // A local .svg that won't rasterize goes up as itself.
+    const own = job.fallbackFile ? localFiles.get(job.fallbackFile.name) : undefined;
+    const raw = own ? await readFile(own).catch(() => null) : null;
+    if (raw && job.fallbackFile) {
+      files.push({ name: job.fallbackFile.name, data: new Uint8Array(raw), contentType: "image/svg+xml" });
+      components = withoutAttachment(components, job.name, { type: ComponentType.File, file: { url: `attachment://${job.fallbackFile.name}` } });
+    } else components = withoutAttachment(components, job.name, job.kind === "svg" ? job.fallback : fence("mermaid", job.source));
   }
   return { components, files };
 }
@@ -217,21 +293,29 @@ export async function prepareRendered(
   return out;
 }
 
-/** Drop `attachment://<name>` from galleries and thumbnails; a gallery left empty becomes `fallback` text. */
+/** Drop `attachment://<name>` from galleries, thumbnails and files; a gallery or file left empty becomes `fallback` (text, or a component). */
 export function withoutAttachment(
   components: APIMessageTopLevelComponent[],
   name: string,
-  fallback: string,
+  fallback: string | APIMessageTopLevelComponent,
 ): APIMessageTopLevelComponent[] {
   const url = `attachment://${name}`;
   const others = components.reduce((n, c) => n + componentChars(c), 0);
   const room = Math.max(0, LIMITS.text - others - 1);
   const out: APIMessageTopLevelComponent[] = [];
+  const instead = () => {
+    if (typeof fallback !== "string") out.push(fallback);
+    else if (fallback && room > 0) out.push(textDisplay(clipFence(fallback, room)));
+  };
   for (const c of components) {
     if (c.type === ComponentType.MediaGallery && c.items.some((i) => i.media.url === url)) {
       const items = c.items.filter((i) => i.media.url !== url);
       if (items.length > 0) out.push({ ...c, items });
-      else if (fallback && room > 0) out.push(textDisplay(clipFence(fallback, room)));
+      else instead();
+      continue;
+    }
+    if (c.type === ComponentType.File && c.file.url === url) {
+      instead();
       continue;
     }
     if (c.type === ComponentType.Section && c.accessory.type === ComponentType.Thumbnail && c.accessory.media.url === url) {
@@ -316,8 +400,7 @@ export async function postAnswer(opts: {
     // Only the first message notifies (a reply that pings the prompter); the rest of it is silent.
     const first = ids.length === 0;
     const body: RESTPostAPIChannelMessageJSONBody = {
-      flags: first ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-      components: m.components,
+      ...messageBody(m.components, first ? 0 : SUPPRESS_NOTIFICATIONS),
       allowed_mentions: {
         parse: [],
         replied_user: first && !target.noReplyPing,
@@ -330,8 +413,7 @@ export async function postAnswer(opts: {
   }
   if (separateFooter && footer) {
     const sent = await rest.send(target.channelId, {
-      flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-      components: [footer],
+      ...messageBody([footer], SUPPRESS_NOTIFICATIONS),
       allowed_mentions: { parse: [] },
     });
     ids.push(sent.id);
@@ -342,8 +424,7 @@ export async function postAnswer(opts: {
 /** A failed turn that said nothing: a short silent note. */
 export async function postErrorNote(rest: DiscordRest, target: AnswerTarget, error: string, warning = "⚠️"): Promise<string> {
   const sent = await rest.send(target.channelId, {
-    flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-    components: [errorNote(error, warning)],
+    ...messageBody([errorNote(error, warning)], SUPPRESS_NOTIFICATIONS),
     allowed_mentions: { parse: [] },
     ...(target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
   });

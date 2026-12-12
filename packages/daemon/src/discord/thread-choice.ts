@@ -30,7 +30,8 @@ import type { SubmitOptions } from "./commands/host.ts";
 import { describe, type Trigger } from "./presence.ts";
 import { actionRow, textDisplay } from "./render/components.ts";
 import { escapeText } from "./render/inline.ts";
-import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { messageBody } from "./render/plain.ts";
 import type { DiscordRest } from "./rest.ts";
 import type { DiscordStore, ScopeRow, ThreadChoiceRow } from "./store.ts";
 import { carryModel } from "./commands/models.ts";
@@ -166,8 +167,7 @@ export class ThreadChoices {
     const head = o.fromAnswer ? "that answer is from a session" : "this channel has a session going";
     try {
       const sent = await host.rest.send(o.threadId, {
-        flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-        components: [textDisplay(`-# ${head}. what should this thread do?`), actionRow(choices.map((c) => button(o.threadId, c)))],
+        ...messageBody([textDisplay(`-# ${head}. what should this thread do?`), actionRow(choices.map((c) => button(o.threadId, c)))], SUPPRESS_NOTIFICATIONS),
         allowed_mentions: { parse: [] },
       });
       if (!host.store.threadChoice(o.threadId)) return void (await host.rest.remove(o.threadId, sent.id).catch(() => {}));
@@ -331,8 +331,11 @@ export class ThreadChoices {
 
   private async editControl(row: ThreadChoiceRow, line: string): Promise<void> {
     if (!row.controlMessageId) return;
+    // Standard since plain messages went in; one posted before that is Components V2, and stays so.
+    const id = row.controlMessageId;
     await this.host.rest
-      .edit(row.threadId, row.controlMessageId, { components: [textDisplay(line)] })
+      .edit(row.threadId, id, { content: line, components: [] })
+      .catch(() => this.host.rest.edit(row.threadId, id, { components: [textDisplay(line)] }))
       .catch((err: unknown) => this.host.log(`discord: thread choice edit failed: ${describe(err)}`));
   }
 

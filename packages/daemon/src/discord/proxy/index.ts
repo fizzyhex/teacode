@@ -31,7 +31,6 @@
 import type { RawFile } from "@discordjs/rest";
 import {
   ChannelType,
-  ComponentType,
   PermissionFlagsBits,
   type APIChannel,
   type APIGuildMember,
@@ -40,16 +39,13 @@ import {
   type APIRole,
   type APIUser,
 } from "discord-api-types/v10";
-import { extname } from "node:path";
-import { readFile } from "node:fs/promises";
 import type { Author, DaemonEvent } from "@teacode/protocol";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import { mayRespond } from "../../models/native/permissions.ts";
-import { renderAnswer } from "../answer.ts";
+import { prepareRendered, renderAnswer } from "../answer.ts";
 import { DISCORD_AUTHOR_PREFIX } from "../access.ts";
-import { svgToWebp } from "../raster.ts";
-import { textDisplay } from "../render/components.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../render/markdown-v2.ts";
+import { asPlain, isV2, messageBody } from "../render/plain.ts";
 import type { UploadFile } from "../rest.ts";
 import type { DiscordProxyContext } from "../service.ts";
 import { CapRegistry, cardSignal, type Cap, type Prompter } from "./caps.ts";
@@ -970,8 +966,7 @@ export class DiscordProxy {
     for (const m of prepared) {
       const first = ids.length === 0;
       const payload = {
-        flags: first && notify ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-        components: m.components,
+        ...messageBody(m.components, first && notify ? 0 : SUPPRESS_NOTIFICATIONS),
         allowed_mentions: first && notify ? { parse: ["users"], replied_user: true } : { parse: [], replied_user: false },
         ...(first && replyTo ? { message_reference: { message_id: replyTo, fail_if_not_exists: false } } : {}),
       };
@@ -1010,13 +1005,23 @@ export class DiscordProxy {
       throw new ProxyError(400, `That's ${prepared.length} messages' worth; an edit has to fit in one. Shorten it, or send a new message.`);
     }
     const m = prepared[0]!;
+    // The V2 flag can't come off a message, nor can a standard one take V2's layouts: the edit keeps the format.
+    let format: Record<string, unknown>;
+    if (isV2(existing.flags)) format = { flags: IS_COMPONENTS_V2, components: m.components };
+    else {
+      const plain = asPlain(m.components);
+      if (!plain || m.files.length) {
+        throw new ProxyError(400, `${target.messageId} is a plain message: it can't take pictures, diagrams or separators. Send a new message instead.`);
+      }
+      format = { content: plain.content, components: plain.components };
+    }
     await this.must(
       cap,
       ctx,
       {
         method: "PATCH",
         route: `/channels/${target.channelId}/messages/${target.messageId}`,
-        body: { flags: IS_COMPONENTS_V2, components: m.components, allowed_mentions: { parse: [] }, ...(m.files.length ? {} : { attachments: [] }) },
+        body: { ...format, allowed_mentions: { parse: [] }, ...(m.files.length ? {} : { attachments: [] }) },
         files: m.files,
       },
       waitMs,
@@ -1082,23 +1087,8 @@ export class DiscordProxy {
     allowRoots?: readonly string[],
   ): Promise<{ components: APIMessageTopLevelComponent[]; files: UploadFile[] }[]> {
     const rendered = renderAnswer(markdown, { cwd, denyRoots: this.opts.denyRoots, ...(allowRoots ? { allowRoots } : {}) });
-    const out: { components: APIMessageTopLevelComponent[]; files: UploadFile[] }[] = [];
-    for (const m of rendered.messages) {
-      let components = m.components;
-      const files: UploadFile[] = [];
-      for (const a of m.attachments) {
-        const abs = rendered.files.get(a.name);
-        const data = abs ? await readFile(abs).catch(() => null) : null;
-        if (data) files.push({ name: a.name, data: new Uint8Array(data), contentType: IMAGE_TYPES[extname(a.name).toLowerCase()] });
-        else components = withoutAttachment(components, a.name, "");
-      }
-      for (const job of m.rasterJobs) {
-        const data = job.kind === "svg" ? await svgToWebp(job.source).catch(() => null) : null;
-        if (data) files.push({ name: job.name, data, contentType: "image/webp" });
-        else components = withoutAttachment(components, job.name, job.kind === "svg" ? job.fallback : "```mermaid\n" + job.source + "\n```");
-      }
-      if (components.length > 0 || files.length > 0) out.push({ components, files });
-    }
+    // Pictures, rasterized SVGs and attached files go up as an answer's do.
+    const out = (await prepareRendered(rendered, this.log)).filter((m) => m.components.length > 0 || m.files.length > 0);
     const last = out[out.length - 1];
     if (rendered.overflow && last) {
       last.files.push({ name: "message.md", data: new TextEncoder().encode(rendered.overflow.markdown), contentType: "text/markdown" });
@@ -1110,13 +1100,6 @@ export class DiscordProxy {
 /** A card is on screen and the call waited its turn: the caller polls again. */
 class PendingSignal extends Error {}
 
-const IMAGE_TYPES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-};
 
 function decodeFiles(raw: unknown): UploadFile[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
@@ -1129,22 +1112,3 @@ function decodeFiles(raw: unknown): UploadFile[] | undefined {
   });
 }
 
-/** Drop `attachment://<name>` from galleries and thumbnails; an emptied gallery becomes `fallback` text. */
-function withoutAttachment(components: APIMessageTopLevelComponent[], name: string, fallback: string): APIMessageTopLevelComponent[] {
-  const url = `attachment://${name}`;
-  const out: APIMessageTopLevelComponent[] = [];
-  for (const c of components) {
-    if (c.type === ComponentType.MediaGallery && c.items.some((i) => i.media.url === url)) {
-      const items = c.items.filter((i) => i.media.url !== url);
-      if (items.length > 0) out.push({ ...c, items });
-      else if (fallback) out.push(textDisplay(fallback.slice(0, 3900)));
-      continue;
-    }
-    if (c.type === ComponentType.Section && c.accessory.type === ComponentType.Thumbnail && c.accessory.media.url === url) {
-      out.push(...c.components);
-      continue;
-    }
-    out.push(c);
-  }
-  return out;
-}

@@ -74,10 +74,10 @@ describe("mirroring", () => {
     expect(post.body).toMatchObject({
       username: "Owner Person",
       avatar_url: `https://cdn.discordapp.com/avatars/${OWNER.id}/abc123.png?size=128`,
-      flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+      flags: SUPPRESS_NOTIFICATIONS,
+      content: "Sent from **the app**",
       allowed_mentions: { parse: [] },
     });
-    expect(JSON.stringify(post.body.components)).toContain("Sent from **the app**");
     expect(h.server.discord.store!.message(post.id)).toMatchObject({ role: "mirror", sessionId, channelId: "C1" });
 
     // The trigger: the answer replies to it, and the working reaction went on it.
@@ -99,9 +99,9 @@ describe("mirroring", () => {
 
     expect(webhookPosts).toHaveLength(0);
     const fallback = h.posted.find((p) => JSON.stringify(p.body).includes("No webhook here"))!;
-    expect(fallback.body.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+    expect(fallback.body.flags).toBe(SUPPRESS_NOTIFICATIONS);
     expect(fallback.body.allowed_mentions).toEqual({ parse: [] });
-    expect(fallback.body.components[0]).toEqual({ type: 10, content: "-# Owner Person via teacode" });
+    expect(fallback.body.content).toBe("-# Owner Person via teacode\nNo webhook here");
     expect(h.server.discord.store!.message(fallback.id)).toMatchObject({ role: "mirror" });
     const answer = h.posted.find((p) => JSON.stringify(p.body).includes("Answered the app."))!;
     expect(answer.body.message_reference?.message_id).toBe(fallback.id);

@@ -190,7 +190,7 @@ describe("messages", () => {
     await setGuestModels(["mock/deep-test"]);
     const { reply } = await say("<@100> @Third what do you think?");
     expect(reply.body.flags & SUPPRESS_NOTIFICATIONS).toBeTruthy();
-    expect(textOf(reply.body.components)).toContain("-# Third Test is not in the models the owner allows: Deep Test.");
+    expect(textOf(reply.body.content)).toContain("-# Third Test is not in the models the owner allows: Deep Test.");
     await sleep(100);
     expect(answeredBy()).toEqual([]);
   });

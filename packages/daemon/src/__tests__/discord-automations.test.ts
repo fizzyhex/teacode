@@ -497,7 +497,7 @@ describe("limits", () => {
 describe("/teacode automations", () => {
   const command = (user: { id: string }, options: unknown[] = [], roles: string[] = []) =>
     h.interaction(2, { id: "cmd", name: "teacode", type: 1, options: [{ type: 1, name: "automations", options }] }, { user, roles });
-  const textOf = (cb: Record<string, any>) => JSON.stringify(cb.data?.components ?? cb.data?.content ?? "");
+  const textOf = (cb: Record<string, any>) => JSON.stringify([cb.data?.content ?? "", cb.data?.components ?? ""]);
 
   test("the owner sees all and can pause; others see their own; strangers are refused", async () => {
     h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");

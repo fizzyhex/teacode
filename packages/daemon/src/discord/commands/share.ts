@@ -30,6 +30,7 @@ import { prepareRendered, renderAnswer, type PreparedMessage } from "../answer.t
 import { catalogKey } from "../glyphs.ts";
 import { actionRow, componentChars, componentCost, LIMITS, textDisplay } from "../render/components.ts";
 import { IS_COMPONENTS_V2 } from "../render/markdown-v2.ts";
+import { messageBody } from "../render/plain.ts";
 import { multipart, type UploadFile } from "../rest.ts";
 import type { CommandHost } from "./host.ts";
 import type { Responder, Where } from "./interaction.ts";
@@ -147,7 +148,8 @@ export class ShareCommands {
       components = [...head, ...preview, button];
       store.addPaste({ pasteId, sessionId: clip.sessionId, sectionIds: clip.sectionIds, userId: where.user.id });
     }
-    const id = await r.reply({ flags: IS_COMPONENTS_V2, components, allowed_mentions: { parse: [] } }, files);
+    // Never edited (View Response opens its own pager): standard when it can be.
+    const id = await r.reply({ ...messageBody(components), allowed_mentions: { parse: [] } }, files);
     const ephemeral = ((r.postedFlags ?? 0) & MessageFlags.Ephemeral) !== 0;
     if (id && !ephemeral) {
       store.recordMessage({ messageId: id, channelId: where.channelId, sessionId: clip.sessionId, role: "paste", turnId: null, userId: where.user.id });

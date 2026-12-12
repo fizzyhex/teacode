@@ -316,6 +316,8 @@ const HELPER_ROLE = "70013";
 /** Above Helper: Helper can't hand it out. */
 const SENIOR_ROLE = "70014";
 const OWN_MESSAGE = "80009";
+/** teacode's own message, sent as Components V2. */
+const OWN_V2_MESSAGE = "80010";
 /** A channel only Mods (and the bot) can see. */
 const PRIVATE = "70004";
 /** A server the people in these tests aren't in (only the bot is). */
@@ -420,7 +422,8 @@ beforeEach(async () => {
     id: c.params.m,
     channel_id: c.params.id,
     content: "a message",
-    author: c.params.m === OWN_MESSAGE ? BOT : STRANGER,
+    author: c.params.m === OWN_MESSAGE || c.params.m === OWN_V2_MESSAGE ? BOT : STRANGER,
+    ...(c.params.m === OWN_V2_MESSAGE ? { flags: IS_COMPONENTS_V2 } : {}),
     timestamp: "2026-12-11T10:00:00Z",
     attachments: [],
     embeds: [],
@@ -710,7 +713,7 @@ describe("output and verbs", () => {
     expect(msg.out).toContain('<untrusted source="discord">Mallory (@stranger)</untrusted>');
   }, 30_000);
 
-  test("tc discord send renders Components V2, silently; --notify pings", async () => {
+  test("tc discord send: just markdown goes standard, layouts as Components V2; silently; --notify pings", async () => {
     const { cap } = await startTurn();
     posted.length = 0;
     const { out, code, err } = await tc(cap, "send", "here", "**Done**: the roles are set.");
@@ -718,11 +721,15 @@ describe("output and verbs", () => {
     expect(code).toBe(0);
     expect(out).toContain("Sent 1 message");
     expect(posted).toHaveLength(1);
-    expect(posted[0]!.body.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
-    expect(JSON.stringify(posted[0]!.body.components)).toContain("**Done**");
+    expect(posted[0]!.body.flags).toBe(SUPPRESS_NOTIFICATIONS);
+    expect(posted[0]!.body.content).toBe("**Done**: the roles are set.");
     expect(posted[0]!.body.allowed_mentions).toEqual({ parse: [], replied_user: false });
     await tc(cap, "send", "here", "--notify", "ping");
-    expect(posted[1]!.body.flags).toBe(IS_COMPONENTS_V2);
+    expect(posted[1]!.body.flags).toBeUndefined();
+    // A separator needs Components V2.
+    await tc(cap, "send", "here", "above\n\n---\n\nbelow");
+    expect(posted[2]!.body.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+    expect(JSON.stringify(posted[2]!.body.components)).toContain('"type":14');
   }, 30_000);
 
   test("edit rewrites teacode's own messages only; react and upload", async () => {
@@ -734,7 +741,18 @@ describe("output and verbs", () => {
     const mine = await tc(cap, "edit", OWN_MESSAGE, "new *text*");
     expect(mine.code).toBe(0);
     expect(patched[0]!.message).toBe(OWN_MESSAGE);
-    expect(patched[0]!.body.flags).toBe(IS_COMPONENTS_V2);
+    // The edit keeps the message's format: a standard message stays standard...
+    expect(patched[0]!.body.flags).toBeUndefined();
+    expect(patched[0]!.body.content).toBe("new *text*");
+    // ...and can't take a layout only V2 has.
+    const layout = await tc(cap, "edit", OWN_MESSAGE, "above\n\n---\n\nbelow");
+    expect(layout.code).not.toBe(0);
+    expect(layout.err).toContain("is a plain message");
+    expect(patched).toHaveLength(1);
+    // A V2 message stays V2, even for plain text.
+    expect((await tc(cap, "edit", OWN_V2_MESSAGE, "plain")).code).toBe(0);
+    expect(patched[1]!.body.flags).toBe(IS_COMPONENTS_V2);
+    expect(patched[1]!.body.components).toEqual([{ type: 10, content: "plain" }]);
 
     const reacted = await tc(cap, "react", OWN_MESSAGE, "👍");
     expect(reacted.code).toBe(0);

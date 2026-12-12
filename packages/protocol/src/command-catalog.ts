@@ -14,7 +14,7 @@ export type CommandLevel = "owner" | "drive" | "chat" | "view";
 /** Where it shows: the composer's `/` menu, or Discord. */
 export type CommandSurface = "composer" | "discord";
 
-export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "role" | "mentionable";
+export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "role" | "mentionable" | "attachment";
 
 /** What an option's autocomplete offers. */
 export type AutocompleteSource =
@@ -93,6 +93,10 @@ const promptOptions: readonly CommandOption[] = [
   { name: "effort", description: "Reasoning effort", type: "string", autocomplete: "effort" },
   { name: "folder", description: "The session's working folder", type: "string", autocomplete: "folder", level: "owner" },
   { name: "sandbox", description: "Run in the sandbox (the default) or outside it", type: "boolean", level: "owner" },
+  { name: "attachment0", description: "A picture to go with it", type: "attachment" },
+  { name: "attachment1", description: "Another picture", type: "attachment" },
+  { name: "attachment2", description: "Another picture", type: "attachment" },
+  { name: "attachment3", description: "Another picture", type: "attachment" },
 ];
 
 export const COMMAND_CATALOG: readonly CatalogCommand[] = [

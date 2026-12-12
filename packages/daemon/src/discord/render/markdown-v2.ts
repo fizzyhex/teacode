@@ -213,12 +213,23 @@ function imageRow(kids: Token[], ctx: RenderContext): Block[] | null {
 
   const media: { url: string; description?: string; label: string; assets?: Assets }[] = [];
   const fallback: string[] = [];
+  const more: Block[] = [];
   for (const t of imgs) {
     const src = t.attrGet("src") ?? "";
     const alt = inlineToPlain(t.children ?? []);
     const path = fileLinkPath(src);
     const local = path ? ctx.localImage?.(path) : undefined;
-    if (local && path) {
+    if (local?.kind === "file" && path) {
+      more.push({ t: "file", name: local.name, attachments: [{ name: local.name, path }] });
+    } else if (local?.kind === "too-big" && path) {
+      fallback.push(`-# ${escapeText(fileBaseName(path))} is too big to attach.`);
+    } else if (local?.kind === "svg" && path) {
+      more.push({
+        t: "gallery",
+        items: [{ url: `attachment://${local.name}`, description: alt || "SVG image" }],
+        rasterJobs: [{ name: local.name, kind: "svg", source: local.source, fallback: "", fallbackFile: { name: local.fallbackName, path } }],
+      });
+    } else if (local && path) {
       media.push({ url: `attachment://${local.name}`, description: alt || undefined, label: alt || fileBaseName(path), assets: { attachments: [{ name: local.name, path }] } });
     } else if (isWebImage(src)) {
       media.push({ url: src.trim(), description: alt || undefined, label: alt || src.trim() });
@@ -241,6 +252,7 @@ function imageRow(kids: Token[], ctx: RenderContext): Block[] | null {
       });
     }
   }
+  out.push(...more);
   out.push(...text(fallback.filter(Boolean).join("\n")));
   return out;
 }

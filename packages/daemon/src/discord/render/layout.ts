@@ -18,6 +18,8 @@ export type Block = (
   | { t: "row"; buttons: Parameters<typeof actionRow>[0] }
   | { t: "gallery"; items: { url: string; description?: string }[] }
   | { t: "section"; text: string; url: string; description?: string }
+  /** A file attached and shown as one (`attachment://<name>`). */
+  | { t: "file"; name: string }
 ) &
   Assets;
 
@@ -60,6 +62,8 @@ export class Packer {
         return this.addComp(gallery(block.items), block);
       case "section":
         return this.addComp(thumbnailSection(block.text.slice(0, LIMITS.text), block.url, block.description), block);
+      case "file":
+        return this.addComp({ type: ComponentType.File, file: { url: `attachment://${block.name}` } }, block);
     }
   }
 

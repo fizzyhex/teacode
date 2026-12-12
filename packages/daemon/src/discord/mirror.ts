@@ -26,7 +26,8 @@ import { catalogKey } from "./glyphs.ts";
 import type { Trigger } from "./presence.ts";
 import { componentChars, componentCost, gallery, LIMITS, textDisplay } from "./render/components.ts";
 import { escapeText } from "./render/inline.ts";
-import { IS_COMPONENTS_V2, renderMarkdown, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { renderMarkdown, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { messageBody } from "./render/plain.ts";
 import { multipart, type DiscordRest, type UploadFile } from "./rest.ts";
 import type { DiscordStore } from "./store.ts";
 
@@ -293,8 +294,7 @@ export class Mirror {
       body: {
         username: clipName(who.name),
         ...(who.avatarUrl ? { avatar_url: who.avatarUrl } : {}),
-        flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-        components: page.components,
+        ...messageBody(page.components, SUPPRESS_NOTIFICATIONS),
         allowed_mentions: { parse: [] },
         ...(raw.length ? { attachments } : {}),
       },
@@ -313,7 +313,7 @@ export class Mirror {
     for (const page of out) {
       const sent = await this.deps.rest.send(
         dest.channelId,
-        { flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS, components: page.components, allowed_mentions: { parse: [] } },
+        { ...messageBody(page.components, SUPPRESS_NOTIFICATIONS), allowed_mentions: { parse: [] } },
         page.files,
       );
       ids.push(sent.id);

@@ -265,7 +265,7 @@ function message(over: Record<string, unknown> = {}) {
 
 const sends = (channel?: string) => posted.filter((p) => !channel || p.channel === channel);
 const answers = (channel: string) => sends(channel).filter((p) => p.body.message_reference || JSON.stringify(p.body).includes("Hello from"));
-const textOf = (p: { body: Record<string, any> }) => JSON.stringify(p.body.components ?? p.body.content ?? []);
+const textOf = (p: { body: Record<string, any> }) => JSON.stringify([p.body.content ?? "", p.body.components ?? []]);
 const reactions = (messageId: string) =>
   fake.callsTo("PUT", `/channels/:c/messages/${messageId}/reactions/:e/@me`).map((c) => decodeURIComponent(c.path.split("/")[6]!));
 
@@ -301,6 +301,12 @@ describe("registration", () => {
     expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "sandbox", "resume"]);
     const prompt = body.find((x) => x.name === "prompt")!;
     expect(prompt.options.find((o: any) => o.name === "model")).toMatchObject({ type: 3, autocomplete: true });
+    // Four optional attachments on each prompt command.
+    for (const name of ["prompt", "thread"]) {
+      const cmd = body.find((x) => x.name === name)!;
+      expect(cmd.options.filter((o: any) => o.type === 11).map((o: any) => o.name)).toEqual(["attachment0", "attachment1", "attachment2", "attachment3"]);
+      expect(cmd.options.some((o: any) => o.type === 11 && o.required)).toBe(false);
+    }
     expect(body).toEqual(applicationCommands() as Record<string, any>[]);
 
     // A restart with the same commands doesn't send them again.
@@ -318,11 +324,10 @@ describe("/prompt", () => {
     const id = command("prompt", { text: "fix the bug", model: "mock/deep-test", effort: "high" });
     const cb = await firstCallback(id);
     expect(cb.type).toBe(4);
-    expect(cb.data.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
-    expect(cb.data.components).toEqual([
-      { type: 10, content: "> fix the bug" },
-      { type: 10, content: "-# Deep Test (high)" },
-    ]);
+    // Just text: a standard message, not Components V2.
+    expect(cb.data.flags).toBe(SUPPRESS_NOTIFICATIONS);
+    expect(cb.data.content).toBe("> fix the bug\n-# Deep Test (high)");
+    expect(cb.data.components).toEqual([]);
     expect(fake.callsTo("POST", `/interactions/${id}/:token/callback`)[0]!.query.get("with_response")).toBe("true");
     const echo = posted.find((p) => p.body === cb.data)!;
     const answer = await until(() => sends("C1").find((p) => p.body.message_reference?.message_id === echo.id), "answer");
@@ -366,8 +371,7 @@ describe("/prompt", () => {
       ],
     });
     const echoCb = await firstCallback(submit);
-    expect(echoCb.data.components[0].content).toBe("> from the form");
-    expect(echoCb.data.components[1].content).toBe("-# Deep Test (low)");
+    expect(echoCb.data.content).toBe("> from the form\n-# Deep Test (low)");
     const session = await until(async () => (await engine.listSessions())[0], "session");
     await until(() => sends("C1").find((p) => p.body.message_reference), "answer");
     const msg = (await engine.getSession(session.id))!.messages[0]!;
@@ -377,6 +381,43 @@ describe("/prompt", () => {
     // A form is used once.
     const again = interaction(5, { custom_id: form.custom_id, components: [] });
     expect(await note(again)).toBe("-# That form expired. Run /prompt again.");
+  });
+
+  test("attachments: pictures go to the session as a message's do; with no text they are the prompt", async () => {
+    await configured();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 1, 2]);
+    fake.route("GET", "/cdn/:name", () => new Response(png, { headers: { "content-type": "image/png" } }));
+    const att = (id: string, filename: string, contentType: string) => ({
+      id,
+      filename,
+      size: png.byteLength,
+      url: `${fake.api}/cdn/${filename}`,
+      proxy_url: "",
+      content_type: contentType,
+    });
+    const resolved = { attachments: { a1: att("a1", "one.png", "image/png"), a2: att("a2", "two.png", "image/png") } };
+    const id = command("prompt", { text: "what's this", attachment0: "a1", attachment2: "a2" }, { resolved });
+    const cb = await firstCallback(id);
+    expect(cb.data.content).toBe("> what's this\n-# 📎 one.png, two.png");
+    const session = await until(async () => (await engine.listSessions())[0], "session");
+    await until(() => sends("C1").find((p) => p.body.message_reference), "answer");
+    const msg = (await engine.getSession(session.id))!.messages[0]!;
+    expect(msg.text).toBe("what's this");
+    expect(msg.attachments?.map((a) => a.kind)).toEqual(["image", "image"]);
+
+    // No text: the pictures are the prompt (no form).
+    const bare = command("prompt", { attachment1: "a1" }, { resolved: { attachments: { a1: att("a1", "one.png", "image/png") } } });
+    const bareCb = await firstCallback(bare);
+    expect(bareCb.type).toBe(4);
+    expect(bareCb.data.content).toBe("-# 📎 one.png");
+    await until(async () => (await engine.getSession(session.id))!.messages[1], "second prompt");
+    const second = (await engine.getSession(session.id))!.messages[1]!;
+    expect(second.text).toBe("");
+    expect(second.attachments).toHaveLength(1);
+
+    // Only a file that isn't a picture, and no text: refused.
+    const doc = command("prompt", { attachment0: "d1" }, { resolved: { attachments: { d1: att("d1", "notes.txt", "text/plain") } } });
+    expect(await note(doc)).toBe("-# Only pictures can go with a prompt.");
   });
 
   test("an unknown model or a guest's folder is refused before anything is posted", async () => {
@@ -400,7 +441,7 @@ describe("/thread", () => {
     expect(made.body).toMatchObject({ name: "Crash" });
     const thread = `T${echo.id}`;
     // Nothing moves until a button is pressed (see discord-thread-choice.test.ts for the rest).
-    const control = await until(() => sends(thread).find((p) => JSON.stringify(p.body.components).includes("what should this thread do")), "buttons");
+    const control = await until(() => sends(thread).find((p) => textOf(p).includes("what should this thread do")), "buttons");
     expect(store().scope(thread)).toBeNull();
     expect(store().scope("C1")?.sessionId).toBe(shared.id);
     await firstCallback(interaction(3, { custom_id: `tc:t:${thread}:c`, component_type: 2 }, { channel: { id: thread, type: 11 } }));
@@ -434,7 +475,7 @@ describe("/thread", () => {
 
     const dm = command("thread", { text: "hi from a DM" }, { dm: true, channel: { id: "D1", type: 1 } });
     const cb = await firstCallback(dm);
-    expect(cb.data.components[0].content).toBe("> hi from a DM");
+    expect(cb.data.content).toBe("> hi from a DM");
     await until(() => sends("D1").find((p) => p.body.message_reference), "DM answer");
     expect(fake.callsTo("POST", "/channels/D1/threads")).toHaveLength(0);
   });

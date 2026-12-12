@@ -509,8 +509,8 @@ export class StatusCards {
     if (answer === "folder") {
       await this.host.rest
         .send(card.channelId, {
-          flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-          components: [textDisplay(`-# allowed \`${card.ask.host.replace(/`/g, "")}\` for this folder.`)],
+          content: `-# allowed \`${card.ask.host.replace(/`/g, "")}\` for this folder.`,
+          flags: SUPPRESS_NOTIFICATIONS,
           allowed_mentions: { parse: [] },
         })
         .catch((err: unknown) => this.host.log(`discord: network note failed: ${describe(err)}`));

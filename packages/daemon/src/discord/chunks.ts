@@ -5,12 +5,13 @@
 // @silent (silent ones read as a separate block in the chat; user,
 // 2026-12-11). Before each later line the channel shows typing for a beat that
 // grows with the line. A reply from a turn that ran tools ends with its Details
-// button beside the last line (the turn's time and tool count are in there).
+// button under the last line (the turn's time and tool count are in there):
+// every line is a standard message, the button an action row.
 
-import { ComponentType, type APIMessageTopLevelComponent, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
+import { ComponentType, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
 import { detailsCustomId, type AnswerTarget, type TurnSummary } from "./answer.ts";
-import { textDisplay } from "./render/components.ts";
-import { IS_COMPONENTS_V2, detailsButton, renderMarkdown } from "./render/markdown-v2.ts";
+import { actionRow } from "./render/components.ts";
+import { detailsButton, renderMarkdown } from "./render/markdown-v2.ts";
 import type { DiscordRest } from "./rest.ts";
 
 export const SHORT_MAX_CHARS = 600;
@@ -99,40 +100,15 @@ export async function postChunks(opts: {
       ? { parse: [], replied_user: !target.noReplyPing, ...(target.pingUsers?.length ? { users: target.pingUsers } : {}) }
       : { parse: [] };
     const lead = first && target.lead ? target.lead : undefined;
-    let body: RESTPostAPIChannelMessageJSONBody;
     const detailsId = last && turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
-    if (detailsId) {
-      body = {
-        flags: IS_COMPONENTS_V2,
-        components: withDetails(line, lead, detailsId, opts.emoji),
-        allowed_mentions: allowed,
-        ...reply,
-      };
-    } else {
-      body = {
-        content: lead ? `${lead}\n${line}` : line,
-        allowed_mentions: allowed,
-        ...reply,
-      };
-    }
+    const body: RESTPostAPIChannelMessageJSONBody = {
+      content: lead ? `${lead}\n${line}` : line,
+      ...(detailsId ? { components: [actionRow([detailsButton(detailsId, opts.emoji)])] } : {}),
+      allowed_mentions: allowed,
+      ...reply,
+    };
     const sent = await rest.send(target.channelId, body);
     ids.push(sent.id);
   }
   return ids;
-}
-
-/** The last line with the turn's Details button beside it. */
-function withDetails(
-  line: string,
-  lead: string | undefined,
-  detailsId: string,
-  emoji: ((key: string) => string | undefined) | undefined,
-): APIMessageTopLevelComponent[] {
-  return [
-    {
-      type: ComponentType.Section,
-      components: [...(lead ? [textDisplay(lead)] : []), textDisplay(line)],
-      accessory: detailsButton(detailsId, emoji),
-    },
-  ];
 }

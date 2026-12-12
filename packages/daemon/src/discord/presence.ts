@@ -5,6 +5,9 @@
 // model reasons, `ui:working` (a spinner) otherwise. Each state stays up at least
 // DWELL_MS and quick flips in between coalesce, so reactions stay within Discord's
 // rate limits; with the unicode fallback (🍵 for both) nothing is swapped at all.
+// Only the session's latest trigger wears it: a steer or queued message takes it
+// over from the one before (one unreact, one react), and the turn's end takes it
+// off wherever it is.
 
 import type { DiscordRest } from "./rest.ts";
 
@@ -32,7 +35,7 @@ export interface Trigger {
 
 interface Working {
   triggers: Trigger[];
-  /** The reaction each trigger has now (`name:id`, or unicode), so the same one comes off. */
+  /** The reaction on the trigger wearing it (the latest; `name:id`, or unicode), so the same one comes off. */
   reacted: Map<Trigger, string>;
   typing: Map<string, ReturnType<typeof setInterval>>;
   /** What the reaction shows, what the turn is doing now, and when the reaction last changed. */
@@ -82,8 +85,7 @@ export class Presence {
     const next = this.reaction(w.want);
     w.shown = w.want;
     w.shownAt = Date.now();
-    for (const t of w.triggers) {
-      const old = w.reacted.get(t);
+    for (const [t, old] of [...w.reacted]) {
       // Both the same (the 🍵 fallback): nothing to swap.
       if (old === next) continue;
       w.reacted.set(t, next);
@@ -113,11 +115,27 @@ export class Presence {
       this.sessions.set(sessionId, w);
     }
     w.triggers.push(trigger);
-    const working = this.reaction(w.shown);
-    w.reacted.set(trigger, working);
-    this.quietly("react", this.rest.react(trigger.channelId, trigger.messageId, working));
+    this.wear(w, trigger);
     const channel = trigger.answerChannelId ?? trigger.channelId;
     if (!w.typing.has(channel)) this.startTyping(w, channel);
+  }
+
+  /** `trigger` takes the reaction over from whichever trigger wore it. */
+  private wear(w: Working, trigger: Trigger): void {
+    const next = this.reaction(w.shown);
+    for (const [t, old] of [...w.reacted]) {
+      if (t === trigger) continue;
+      w.reacted.delete(t);
+      // The same message again (a held prompt sent on): it keeps what it has.
+      if (t.channelId === trigger.channelId && t.messageId === trigger.messageId && old === next) {
+        w.reacted.set(trigger, next);
+        return;
+      }
+      this.quietly("unreact", this.rest.unreact(t.channelId, t.messageId, old));
+    }
+    if (w.reacted.get(trigger) === next) return;
+    w.reacted.set(trigger, next);
+    this.quietly("react", this.rest.react(trigger.channelId, trigger.messageId, next));
   }
 
   private startTyping(w: Working, channelId: string): void {
@@ -146,10 +164,8 @@ export class Presence {
     this.sessions.delete(sessionId);
     clearTimeout(w.swap);
     for (const t of w.typing.values()) clearInterval(t);
-    for (const t of w.triggers) {
-      this.quietly("unreact", this.rest.unreact(t.channelId, t.messageId, w.reacted.get(t) ?? this.reaction("working")));
-      if (failed) this.quietly("react", this.rest.react(t.channelId, t.messageId, this.reaction("warning")));
-    }
+    for (const [t, emoji] of w.reacted) this.quietly("unreact", this.rest.unreact(t.channelId, t.messageId, emoji));
+    if (failed) for (const t of w.triggers) this.quietly("react", this.rest.react(t.channelId, t.messageId, this.reaction("warning")));
     return w.triggers;
   }
 
@@ -159,9 +175,15 @@ export class Presence {
     const i = w ? w.triggers.indexOf(trigger) : -1;
     if (!w || i < 0) return;
     w.triggers.splice(i, 1);
-    this.quietly("unreact", this.rest.unreact(trigger.channelId, trigger.messageId, w.reacted.get(trigger) ?? this.reaction("working")));
-    w.reacted.delete(trigger);
+    const worn = w.reacted.get(trigger);
+    if (worn) {
+      this.quietly("unreact", this.rest.unreact(trigger.channelId, trigger.messageId, worn));
+      w.reacted.delete(trigger);
+    }
     if (failed) this.quietly("react", this.rest.react(trigger.channelId, trigger.messageId, this.reaction("warning")));
+    // It wore the reaction: the latest one left takes it back.
+    const latest = w.triggers.at(-1);
+    if (worn && latest) this.wear(w, latest);
     if (w.triggers.length === 0) {
       clearTimeout(w.swap);
       for (const t of w.typing.values()) clearInterval(t);

@@ -114,9 +114,9 @@ export class Responder {
       }
       if (this.state === "deferred") {
         this.state = "replied";
-        // Ephemeral was settled by the defer; other flags (Components V2) still apply.
+        // Ephemeral was settled by the defer (and an edit notifies no one); Components V2 still applies.
         const { flags, ...rest } = data;
-        const kept = (flags ?? 0) & ~MessageFlags.Ephemeral;
+        const kept = (flags ?? 0) & ~MessageFlags.Ephemeral & ~MessageFlags.SuppressNotifications;
         const edit = kept ? { ...rest, flags: kept } : rest;
         const msg = (await this.rest.patch(Routes.webhookMessage(this.applicationId, token, "@original"), {
           body: edit,

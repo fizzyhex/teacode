@@ -75,11 +75,11 @@ describe("network cards", () => {
       expect(await pending).toBe(want);
       await until(() => h.deleted.includes(card.id), "card deleted");
       expect(h.server.discord.store!.message(card.id)).toBeNull();
-      const notes = h.posted.slice(before).filter((p) => json(p.body.components ?? []).includes("allowed"));
+      const notes = h.posted.slice(before).filter((p) => json([p.body.content ?? "", p.body.components ?? []]).includes("allowed"));
       if (want === "folder") {
         expect(notes).toHaveLength(1);
-        expect(json(notes[0]!.body.components)).toContain(`-# allowed \`${host}\` for this folder.`);
-        expect(notes[0]!.body.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+        expect(notes[0]!.body.content).toBe(`-# allowed \`${host}\` for this folder.`);
+        expect(notes[0]!.body.flags).toBe(SUPPRESS_NOTIFICATIONS);
       } else expect(notes).toHaveLength(0);
       // A second press finds it answered.
       expect((await h.callback(h.press(id, OWNER))).data.content).toBe("-# That's already been answered.");

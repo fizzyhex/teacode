@@ -16,6 +16,7 @@ import {
   Routes,
   TextInputStyle,
   type APIApplicationCommandInteraction,
+  type APIAttachment,
   type APIApplicationCommandAutocompleteInteraction,
   type APIChatInputApplicationCommandInteractionData,
   type APIInteraction,
@@ -25,7 +26,7 @@ import {
   type APIModalSubmissionComponent,
   type APISelectMenuOption,
 } from "discord-api-types/v10";
-import type { ApprovalMode, Mention, ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import type { ApprovalMode, MediaAttachmentInput, Mention, ModelInfo, ReasoningLevel } from "@teacode/protocol";
 import {
   catalogCommand,
   COMMAND_CATALOG,
@@ -41,7 +42,8 @@ import { commandLevel, displayName, type Speaker } from "../access.ts";
 import type { Trigger } from "../presence.ts";
 import { textDisplay } from "../render/components.ts";
 import { escapeText } from "../render/inline.ts";
-import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../render/markdown-v2.ts";
+import { SUPPRESS_NOTIFICATIONS } from "../render/markdown-v2.ts";
+import { messageBody } from "../render/plain.ts";
 import { cleanContent } from "../router.ts";
 import { autocomplete } from "./autocomplete.ts";
 import { routedSession, scopeKindOf, type CommandHost, type Place } from "./host.ts";
@@ -80,7 +82,12 @@ interface PromptInput {
   threadName?: string;
   /** The owner's choice for the session's sandbox; unset: leave it (new sessions are sandboxed). */
   sandbox?: boolean;
+  /** Files given in the `attachment0`…`attachment3` options. */
+  attachments?: APIAttachment[];
 }
+
+/** The prompt commands' attachment options (catalog: promptOptions). */
+const ATTACHMENT_OPTIONS = ["attachment0", "attachment1", "attachment2", "attachment3"] as const;
 
 export interface CommandsOptions {
   /** A handler still busy after this long is deferred (Discord allows 3 s). */
@@ -221,9 +228,9 @@ export class DiscordCommands {
 
     switch (cmd.name) {
       case "prompt":
-        return this.prompt(where, speaker, r, this.promptInput(p), false, data);
+        return this.prompt(where, speaker, r, this.promptInput(p, data), false, data);
       case "thread":
-        return this.prompt(where, speaker, r, { ...this.promptInput(p), threadName: str(p, "name") }, true, data);
+        return this.prompt(where, speaker, r, { ...this.promptInput(p, data), threadName: str(p, "name") }, true, data);
       case "personal":
         return this.personal(where, speaker, r, bool(p, "off"));
       case "fork":
@@ -237,14 +244,19 @@ export class DiscordCommands {
     }
   }
 
-  private promptInput(p: ParsedOptions): PromptInput {
+  private promptInput(p: ParsedOptions, data: APIChatInputApplicationCommandInteractionData): PromptInput {
     const sandbox = p.values.get("sandbox");
-  return {
+    const resolved = data.resolved?.attachments ?? {};
+    const attachments = ATTACHMENT_OPTIONS.map((name) => str(p, name))
+      .map((id) => (id ? resolved[id] : undefined))
+      .filter((a): a is APIAttachment => Boolean(a));
+    return {
       text: str(p, "text"),
       model: str(p, "model"),
       effort: str(p, "effort"),
       folder: str(p, "folder"),
       ...(typeof sandbox === "boolean" ? { sandbox } : {}),
+      ...(attachments.length ? { attachments } : {}),
     };
   }
 
@@ -308,7 +320,20 @@ export class DiscordCommands {
       }
     }
 
-    if (!input.text) {
+    // Attachments go to the session as a message's do (pictures only, the same limits);
+    // with no text they are the whole prompt. A slow download defers the echo, publicly.
+    const given = input.attachments ?? [];
+    let images: MediaAttachmentInput[] = [];
+    if (given.length) {
+      if (!input.text && !given.some((a) => a.content_type?.startsWith("image/"))) {
+        return void (await r.note("-# Only pictures can go with a prompt."));
+      }
+      r.armDefer(false);
+      images = await this.host.images(given);
+      if (!input.text && images.length === 0) return void (await r.note("-# Those pictures couldn't be read (too big?)."));
+    }
+
+    if (!input.text && images.length === 0) {
       if (inChannel) {
         r.armDefer(true);
         return this.standaloneThread(where, speaker, r, input.threadName, folder, mention, input.sandbox);
@@ -322,16 +347,19 @@ export class DiscordCommands {
       : mention?.reasoning && effort
         ? mention.reasoning
         : undefined;
-    const line = [picked, folder ? `in ${showPath(folder)}` : undefined].filter(Boolean);
+    const attached = images.length ? `📎 ${images.map((a) => escapeText(a.name ?? "picture")).join(", ")}` : undefined;
+    const line = [picked, folder ? `in ${showPath(folder)}` : undefined, attached].filter(Boolean);
     const echoId = await r.reply({
-      flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-      components: [textDisplay(clipQuote(input.text)), ...(line.length ? [textDisplay(`-# ${line.join(", ")}`)] : [])],
+      ...messageBody(
+        [...(input.text ? [textDisplay(clipQuote(input.text))] : []), ...(line.length ? [textDisplay(`-# ${line.join(", ")}`)] : [])],
+        SUPPRESS_NOTIFICATIONS,
+      ),
       allowed_mentions: { parse: [] },
     });
     if (!echoId) throw new Error("Discord didn't say which message it posted.");
 
     const users = Object.values(data?.resolved?.users ?? {});
-    const text = cleanContent({ content: input.text, mentions: users as never }, "0", this.host.names);
+    const text = input.text ? cleanContent({ content: input.text, mentions: users as never }, "0", this.host.names) : "";
     let sessionId: string;
     let answerChannelId: string | undefined;
     if (inChannel) {
@@ -344,7 +372,7 @@ export class DiscordCommands {
         sandbox: input.sandbox,
         folder,
         mention,
-        prompt: { text, ...(mention ? { mentions: [mention] } : {}), trigger },
+        prompt: { text, ...(mention ? { mentions: [mention] } : {}), ...(images.length ? { attachments: images } : {}), trigger },
       });
       // The channel had a session: the thread's buttons hold the prompt until one is pressed.
       if (!started) return;
@@ -361,7 +389,16 @@ export class DiscordCommands {
       userId: where.user.id,
       ...(answerChannelId ? { answerChannelId } : {}),
     };
-    await this.host.submit({ sessionId, speaker, text, ...(mention ? { mentions: [mention] } : {}), trigger, guildId: where.guildId, record: true });
+    await this.host.submit({
+      sessionId,
+      speaker,
+      text,
+      ...(images.length ? { attachments: images } : {}),
+      ...(mention ? { mentions: [mention] } : {}),
+      trigger,
+      guildId: where.guildId,
+      record: true,
+    });
   }
 
   /** The owner's `sandbox` choice for a session: only a change is made. */

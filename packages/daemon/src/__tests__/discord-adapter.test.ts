@@ -186,7 +186,7 @@ function message(over: Record<string, unknown> = {}) {
 
 const sends = (channel?: string) => posted.filter((p) => !channel || p.channel === channel);
 const body = (c: RestCall | (typeof posted)[number]) => c.body as Record<string, any>;
-const textOf = (c: RestCall | (typeof posted)[number]) => JSON.stringify(body(c).components ?? body(c).content ?? []);
+const textOf = (c: RestCall | (typeof posted)[number]) => JSON.stringify([body(c).content ?? "", body(c).components ?? []]);
 const reactions = (method: "PUT" | "DELETE", messageId: string) =>
   fake.callsTo(method, `/channels/:c/messages/${messageId}/reactions/:e/@me`).map((c) => decodeURIComponent(c.path.split("/")[6]!));
 
@@ -319,16 +319,18 @@ describe("discord.configure", () => {
 });
 
 describe("talking to teacode", () => {
-  test("a mention makes the channel's session; the answer is a V2 reply that pings the prompter", async () => {
+  test("a mention makes the channel's session; the answer is a standard reply that pings the prompter", async () => {
     await configured();
-    // Structured (a list): one Components V2 message, not line by line.
+    // Structured (a list): one message, not line by line; just markdown, so not Components V2.
     adapter.plan = () => text("Hello from **teacode**\n\n- one\n- two");
     const trigger = message();
     fake.dispatch("MESSAGE_CREATE", trigger);
     const answer = await until(() => sends("C1")[0], "answer");
     const [session] = await sessionsTitled("#general");
     expect(session).toBeDefined();
-    expect(body(answer).flags).toBe(IS_COMPONENTS_V2);
+    expect(body(answer).flags).toBeUndefined();
+    expect(body(answer).content).toBe("Hello from **teacode**\n\n- one\n- two");
+    expect(body(answer).components).toEqual([]);
     expect(body(answer).message_reference).toEqual({ message_id: trigger.id, fail_if_not_exists: false });
     expect(body(answer).allowed_mentions).toEqual({ parse: [], replied_user: true });
     expect(textOf(answer)).toContain("Hello from **teacode**");
@@ -370,8 +372,8 @@ describe("talking to teacode", () => {
     const trigger = message();
     fake.dispatch("MESSAGE_CREATE", trigger);
     const note = await until(() => sends("C1")[0], "note");
-    expect(body(note).flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
-    expect(textOf(note)).toContain("model exploded");
+    expect(body(note).flags).toBe(SUPPRESS_NOTIFICATIONS);
+    expect(body(note).content).toContain("model exploded");
     await until(() => reactions("PUT", trigger.id).includes("⚠️"), "warning reaction");
   });
 
@@ -523,8 +525,9 @@ describe("the Details button", () => {
     press(customId, OWNER, "i1");
     const cb = await until(() => fake.callsTo("POST", "/interactions/i1/:token/callback")[0], "callback");
     expect(body(cb).type).toBe(4);
-    expect(body(cb).data.flags).toBe(EPHEMERAL | IS_COMPONENTS_V2);
-    const shown = JSON.stringify(body(cb).data.components);
+    // Just text: a standard ephemeral message.
+    expect(body(cb).data.flags).toBe(EPHEMERAL);
+    const shown = JSON.stringify(body(cb).data.content);
     expect(shown).toMatch(/"-# 1 tool call in [^"\n]+\\n/);
     expect(shown).toContain("Say hi");
     expect(shown).toContain("```sh\\necho hi\\n```");
@@ -576,7 +579,7 @@ describe("short replies, line by line", () => {
     expect(chunkDelayMs(500)).toBe(5_000);
   });
 
-  test("with tools, the last line carries the Details button in a Section", async () => {
+  test("with tools, the last line carries the Details button in an action row under it", async () => {
     await chunked();
     adapter.plan = (i) =>
       i === 0
@@ -588,21 +591,25 @@ describe("short replies, line by line", () => {
     fake.dispatch("MESSAGE_CREATE", message());
     const last = await until(() => sends("C1").find((p) => textOf(p).includes("All good.")), "last line");
     expect(sends("C1")[0]!.body.content).toBe("Ran it.");
-    expect(body(last).flags).toBe(IS_COMPONENTS_V2);
-    const [section] = body(last).components;
-    expect(section.type).toBe(9);
-    expect(section.components.map((t: { content: string }) => t.content)).toEqual(["All good."]);
-    expect(section.accessory.custom_id).toMatch(/^tc:d:/);
+    expect(body(last).flags).toBeUndefined();
+    expect(body(last).content).toBe("All good.");
+    const [row] = body(last).components;
+    expect(row.type).toBe(1);
+    expect(row.components).toHaveLength(1);
+    expect(row.components[0].label).toBe("Details");
+    expect(row.components[0].custom_id).toMatch(/^tc:d:/);
   });
 
-  test("structured or long replies keep one V2 message", async () => {
+  test("structured or long replies keep one message", async () => {
     await chunked();
     adapter.plan = () => text("Here:\n\n```sh\nls\n```");
     fake.dispatch("MESSAGE_CREATE", message());
     const answer = await until(() => sends("C1")[0], "answer");
     await sleep(100);
     expect(sends("C1")).toHaveLength(1);
-    expect(body(answer).flags).toBe(IS_COMPONENTS_V2);
+    // A code block is markdown Discord renders: a standard message.
+    expect(body(answer).flags).toBeUndefined();
+    expect(body(answer).content).toBe("Here:\n\n```sh\nls\n```");
   });
 
   test("a new turn in the session stops the lines still to come", async () => {

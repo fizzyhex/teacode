@@ -27,6 +27,7 @@ const OPTION_TYPES: Record<CommandOptionType, ApplicationCommandOptionType> = {
   user: ApplicationCommandOptionType.User,
   role: ApplicationCommandOptionType.Role,
   mentionable: ApplicationCommandOptionType.Mentionable,
+  attachment: ApplicationCommandOptionType.Attachment,
 };
 
 /** Server installs and user installs. */

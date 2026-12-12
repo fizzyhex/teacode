@@ -27,7 +27,8 @@ import { renderToolDetails, turnTools } from "./details.ts";
 import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
 import { describe, Presence, type Trigger } from "./presence.ts";
 import { escapeText } from "./render/inline.ts";
-import { IS_COMPONENTS_V2, renderNote, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { renderNote, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { messageBody } from "./render/plain.ts";
 import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
 import { cleanContent, routeMessage } from "./router.ts";
 import { checkToken, installUrl } from "./setup.ts";
@@ -705,8 +706,7 @@ export class DiscordService {
   private async quietNote(r: Running, trigger: Trigger, text: string): Promise<void> {
     await r.rest
       .send(trigger.answerChannelId ?? trigger.channelId, {
-        flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-        components: [renderNote(escapeText(text))],
+        ...messageBody([renderNote(escapeText(text))], SUPPRESS_NOTIFICATIONS),
         allowed_mentions: { parse: [] },
         message_reference: { message_id: trigger.messageId, fail_if_not_exists: false },
       })
@@ -1005,10 +1005,7 @@ export class DiscordService {
       return;
     }
     const details = this.engine ? await turnTools(this.engine.store, ref.sessionId, ref.turnId).catch(() => null) : null;
-    await reply({
-      flags: MessageFlags.Ephemeral | IS_COMPONENTS_V2,
-      components: details ? renderToolDetails(details) : [renderNote("That turn's details are gone.")],
-    });
+    await reply(messageBody(details ? renderToolDetails(details) : [renderNote("That turn's details are gone.")], MessageFlags.Ephemeral));
   }
 
   // --- engine events: a turn's answer -------------------------------------------

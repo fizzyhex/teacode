@@ -63,12 +63,10 @@ describe("/paste", () => {
     const id = paste("look at this", { channel: { id: "C2", type: 0 } });
     const cb = await h.callback(id);
     expect(cb.type).toBe(4);
-    expect(cb.data.flags).toBe(IS_COMPONENTS_V2);
-    expect(cb.data.components).toEqual([
-      { type: 10, content: `-# shared by <@${OWNER.id}>` },
-      { type: 10, content: "look at this" },
-      { type: 10, content: "Short and **sweet**." },
-    ]);
+    // Just text: a standard message.
+    expect(cb.data.flags).toBeUndefined();
+    expect(cb.data.content).toBe(`-# shared by <@${OWNER.id}>\nlook at this\nShort and **sweet**.`);
+    expect(cb.data.components).toEqual([]);
     expect(cb.data.allowed_mentions).toEqual({ parse: [] });
     const pasted = h.posted.find((p) => p.body === cb.data)!;
     expect(h.server.discord.store!.message(pasted.id)).toMatchObject({ role: "paste", channelId: "C2" });
@@ -140,7 +138,7 @@ describe("/paste", () => {
     const elsewhere = { absent: true, guild: "G9", channel: { id: "C9", type: 0 } };
     const cb = await h.callback(paste(undefined, elsewhere));
     expect(cb.type).toBe(4);
-    expect(json(cb.data.components)).toContain("Short.");
+    expect(cb.data.content).toContain("Short.");
     expect(h.fake.callsTo("POST", "/channels/C9/messages")).toHaveLength(0);
 
     // External apps not allowed: Discord makes the response ephemeral.

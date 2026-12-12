@@ -47,11 +47,11 @@ async function channelSession(): Promise<string> {
 }
 
 const controlIn = (thread: string) =>
-  until(() => h.posted.find((p) => p.channel === thread && json(p.body.components ?? []).includes("what should this thread do")), `buttons in ${thread}`);
+  until(() => h.posted.find((p) => p.channel === thread && json([p.body.content ?? "", p.body.components ?? []]).includes("what should this thread do")), `buttons in ${thread}`);
 const buttons = (body: Record<string, any>): { label: string; custom_id: string; style: number }[] =>
   (body.components as any[]).flatMap((c) => (c.type === 1 ? c.components : []));
 const lastEdit = (messageId: string) => until(() => h.edits.get(messageId)?.at(-1), `edit of ${messageId}`);
-const editText = (e: Record<string, any>) => e.components[0].content as string;
+const editText = (e: Record<string, any>) => e.content as string;
 const answerIn = (thread: string) => until(() => h.posted.find((p) => p.channel === thread && json(p.body).includes("Hello from")), `answer in ${thread}`);
 const texts = async (sessionId: string) => (await h.engine.getSession(sessionId))!.messages.map((m) => m.text);
 
@@ -81,7 +81,7 @@ describe("/thread in a channel with a session", () => {
     await h.configured();
     const sid = await channelSession();
     const { thread, control } = await threadWithText();
-    expect(json(control.body.components)).toContain("-# this channel has a session going. what should this thread do?");
+    expect(control.body.content).toContain("-# this channel has a session going. what should this thread do?");
     expect(buttons(control.body).map((b) => b.label)).toEqual(["Continue", "Fork", "New session"]);
     expect(buttons(control.body).every((b) => b.style === 2)).toBe(true);
     expect(store().scope(thread)).toBeNull();
@@ -306,7 +306,7 @@ describe("a thread made with Discord's own Create Thread", () => {
     const m = h.message({ channel_id: answer.id, content: `<@100> dig into that` });
     h.fake.dispatch("MESSAGE_CREATE", m);
     const control = await controlIn(answer.id);
-    expect(json(control.body.components)).toContain("-# that answer is from a session. what should this thread do?");
+    expect(control.body.content).toContain("-# that answer is from a session. what should this thread do?");
     expect(store().scope(answer.id)).toBeNull();
     expect(h.posted.filter((p) => p.channel === answer.id && json(p.body).includes("Hello from"))).toHaveLength(0);
 
@@ -326,7 +326,7 @@ describe("a thread made with Discord's own Create Thread", () => {
     threads.set("5555", "C1");
     h.fake.dispatch("MESSAGE_CREATE", h.message({ channel_id: "5555", content: `<@100> start here` }));
     const control = await controlIn("5555");
-    expect(json(control.body.components)).toContain("-# this channel has a session going. what should this thread do?");
+    expect(control.body.content).toContain("-# this channel has a session going. what should this thread do?");
     await h.callback(press("5555", "f"));
     expect(editText(await lastEdit(control.id))).toBe("-# forked from #general's session.");
     expect(store().scope("5555")?.sessionId).not.toBe(sid);
