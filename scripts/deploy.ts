@@ -1,5 +1,5 @@
 /**
- * `bun run stack deploy <ssh-alias> [--no-build] [--no-ui] [--shot <file.png>]`
+ * `bun run stack deploy <ssh-alias> [--no-build] [--no-ui] [--sandbox] [--shot <file.png>]`
  *
  * Deploys this checkout to another Windows machine that already runs teacode
  * (installed with `peer.install`) and restarts it there:
@@ -33,6 +33,7 @@ import {
   powershellCommand,
   prepareUploadScript,
   PROBE_WINDOWS_SCRIPT,
+  planRemoteSandbox,
   psQuote,
   remotePlatform,
   scpArgv,
@@ -391,6 +392,8 @@ export interface DeployOptions {
   ui?: boolean;
   /** Capture the remote's UI with an in-app automation run and copy it here. */
   shot?: string;
+  /** Also run `teacode-daemon sandbox install` there after the swap (the remote's SSH account must be an administrator). */
+  sandbox?: boolean;
   port?: number;
 }
 
@@ -412,6 +415,8 @@ export interface DeployResult {
   ui: { pid: number; session: number; how: string } | null;
   peers: string[];
   shot: string | null;
+  /** The remote's sandbox status (always read; null when the daemon there couldn't say). */
+  sandbox: string | null;
 }
 
 function lastLine(s: string): string {
@@ -449,6 +454,19 @@ async function defaultFetchHealth(url: string): Promise<HealthResponse | null> {
 function describe(h: HealthResponse | null): string {
   if (!h) return "not answering";
   return `teacode ${h.version ?? "?"}${h.commit ? ` @ ${h.commit}` : " (no commit stamp)"}, ${h.deviceName ?? "?"} ${h.deviceId ?? ""}`.trim();
+}
+
+/** One line for a remote's `sandbox status --json`. */
+export function sandboxStatusLine(statusStdout: string): string | null {
+  const line = statusStdout.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+  try {
+    const s = JSON.parse(line ?? "") as { installed?: boolean; outdated?: boolean; elevated?: boolean | null; desktopSession?: boolean | null };
+    if (s.installed) return "installed";
+    const why = s.outdated ? "installed by another release, needs `sandbox install`" : "not installed";
+    return `${why}${s.elevated === false ? "; its SSH account isn't elevated, so run `teacode-daemon sandbox install` there once" : ""}`;
+  } catch {
+    return null;
+  }
 }
 
 export async function deploy(opts: DeployOptions, deps: DeployDeps = {}): Promise<DeployResult> {
@@ -543,6 +561,18 @@ export async function deploy(opts: DeployOptions, deps: DeployDeps = {}): Promis
   const peers = peersOut.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l !== "none");
   log(`peers: ${peers.length ? peers.join("; ") : "none"}`);
 
+  // 8b. the sandbox: installed on request, its status always reported
+  const sandboxCmd = (args: string[]) => ssh(powershellCommand(selfCommandScript(p, ["sandbox", ...args])), 10 * 60_000);
+  if (opts.sandbox) {
+    const plan = planRemoteSandbox((await sandboxCmd(["status", "--json"])).stdout);
+    if (plan.action === "install") {
+      const res = await sandboxCmd(["install", "--json"]);
+      log(`sandbox install: ${res.code === 0 ? "done" : `failed (${detail(res) || lastLine(res.stdout) || `exit ${res.code}`})`}`);
+    } else log(`sandbox install: ${plan.message}`);
+  }
+  const sandbox = sandboxStatusLine((await sandboxCmd(["status", "--json"])).stdout);
+  log(`sandbox: ${sandbox ?? "this build can't say"}`);
+
   // 9. optional capture of the remote UI (in-app automation only)
   let shot: string | null = null;
   if (opts.shot && art.ui) {
@@ -557,7 +587,7 @@ export async function deploy(opts: DeployOptions, deps: DeployDeps = {}): Promis
     log(`screenshot: ${said}${shot ? ` -> ${shot}` : ` (copy failed: ${detail(back)})`}`);
   }
 
-  return { commit, before, local, tailnetUrl, tailnet, ui, peers, shot };
+  return { commit, before, local, tailnetUrl, tailnet, ui, peers, shot, sandbox };
 }
 
 function flagValue(args: string[], name: string): string | undefined {
@@ -569,12 +599,13 @@ function flagValue(args: string[], name: string): string | undefined {
 export async function runDeployCli(args: string[]): Promise<void> {
   const shot = flagValue(args, "--shot");
   const alias = args.find((a, i) => !a.startsWith("-") && a !== "deploy" && args[i - 1] !== "--shot");
-  if (!alias) throw new Error("Usage: bun run stack deploy <ssh-alias> [--no-build] [--no-ui] [--shot <file.png>]");
+  if (!alias) throw new Error("Usage: bun run stack deploy <ssh-alias> [--no-build] [--no-ui] [--sandbox] [--shot <file.png>]");
   const started = Date.now();
   const r = await deploy({
     alias,
     build: !args.includes("--no-build"),
     ui: !args.includes("--no-ui"),
+    sandbox: args.includes("--sandbox"),
     shot: shot ? path.resolve(shot) : undefined,
   });
   console.log(`[deploy] ${alias} is on ${r.commit} (${((Date.now() - started) / 1000).toFixed(0)}s)`);

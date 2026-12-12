@@ -263,6 +263,9 @@ function isAgentPathAbsolute(path: string): boolean {
 /** Marks the MCP tools index note as delivered (once per compaction, like the skills index). */
 const MCP_INDEX_MACRO_ID = "__mcp_index__";
 
+/** What a sandboxed session's `tc browser` says. */
+export const SANDBOX_BROWSER_REFUSAL = "The browser isn't available in a sandboxed session; use web fetch instead.";
+
 export class SessionEngine {
   readonly store: SessionStore;
   readonly registry: ModelRegistry;
@@ -4936,6 +4939,9 @@ export class SessionEngine {
       return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
     }
     const sandboxed = opts.sandboxed === true || meta.sandbox?.enabled === true;
+    // The desktop's webview can't intercept subresource requests, so the network rules can't
+    // hold for a page: a sandboxed session has no browser at all (web fetch is the way).
+    if (sandboxed) return { ok: false, output: SANDBOX_BROWSER_REFUSAL, isError: true };
 
     let targetTabId = opts.tabId?.trim() || undefined;
     if (!targetTabId && opts.action !== "new") {

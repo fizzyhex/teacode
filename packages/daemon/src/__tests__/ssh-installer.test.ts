@@ -10,6 +10,7 @@ import {
   type ExecResult,
   type ExecRunner,
   PeerInstaller,
+  planRemoteSandbox,
   posixCommand,
   powershellCommand,
   prepareUploadScript,
@@ -59,6 +60,8 @@ interface FakeOptions {
   serveUrl?: string | null;
   /** Resolve this promise before answering the scp (to hold an install mid-flight). */
   holdScp?: Promise<void>;
+  /** What `sandbox status --json` says there. */
+  sandbox?: { installed?: boolean; elevated?: boolean | null };
 }
 
 /** A remote machine behind a fake ssh/scp. Records every argv. */
@@ -96,6 +99,10 @@ function fakeRemote(opts: FakeOptions) {
     if (script.includes("mint-device")) {
       return ok(`${JSON.stringify({ token: TOKEN, deviceId: "dev-forus", identity: IDENTITY })}\r\n`);
     }
+    if (script.includes("'sandbox' 'status'")) {
+      return ok(`${JSON.stringify({ platform: "win32", installed: false, elevated: true, ...opts.sandbox })}\r\n`);
+    }
+    if (script.includes("'sandbox' 'install'")) return ok(`${JSON.stringify({ ok: true, message: "The sandbox is installed." })}\r\n`);
     if (script.includes("available-to-devices")) return ok("on\n");
     if (script.includes("serve-url")) return opts.serveUrl === null ? fail(1, "") : ok(`${opts.serveUrl ?? URL_}\n`);
     if (script.includes("Register-ScheduledTask")) return ok("task\n");
@@ -316,6 +323,41 @@ describe("ssh installer: the install", () => {
     expect(remote.scripts.find((s) => s.includes("mint-device"))).toContain("'--peer-id' 'dev-laptop'");
     for (const s of remote.scripts) expect(s).not.toMatch(POWER_ACTIONS);
     expect(inst.isRunning("coi-sim")).toBe(false);
+  });
+
+  test("sandbox: true runs sandbox install there after the token; off by default", async () => {
+    const without = fakeRemote({ shell: "cmd" });
+    const a = installer(without);
+    a.inst.start({ target: "coi-sim" });
+    await a.inst.wait("coi-sim");
+    expect(without.scripts.some((s) => s.includes("'sandbox'"))).toBe(false);
+
+    const remote = fakeRemote({ shell: "cmd" });
+    const { inst, events } = installer(remote);
+    inst.start({ target: "coi-sim", sandbox: true });
+    expect(await inst.wait("coi-sim")).not.toBeNull();
+    const sandboxScripts = remote.scripts.filter((s) => s.includes("'sandbox'"));
+    expect(sandboxScripts.map((s) => /'(status|install)'/.exec(s)![1])).toEqual(["status", "install"]);
+    expect(remote.scripts.findIndex((s) => s.includes("'sandbox' 'install'"))).toBeGreaterThan(remote.scripts.findIndex((s) => s.includes("mint-device")));
+    expect(events.some((e) => e.step === "configure" && e.message === "sandbox: The sandbox is installed.")).toBe(true);
+  });
+
+  test("sandbox: true on a remote whose SSH account isn't elevated skips with a note, and the install still completes", async () => {
+    const remote = fakeRemote({ shell: "cmd", sandbox: { elevated: false } });
+    const { inst, events } = installer(remote);
+    inst.start({ target: "coi-sim", sandbox: true });
+    expect(await inst.wait("coi-sim")).not.toBeNull();
+    expect(remote.scripts.some((s) => s.includes("'sandbox' 'install'"))).toBe(false);
+    const note = events.find((e) => e.status === "skipped" && e.message?.startsWith("sandbox:"));
+    expect(note?.message).toContain("teacode-daemon sandbox install");
+  });
+
+  test("planRemoteSandbox: install, done, skip", () => {
+    expect(planRemoteSandbox('{"platform":"win32","installed":false,"elevated":true}')).toEqual({ action: "install" });
+    expect(planRemoteSandbox('{"platform":"linux","installed":false,"elevated":null}')).toEqual({ action: "install" });
+    expect(planRemoteSandbox('{"platform":"win32","installed":true}').action).toBe("done");
+    expect(planRemoteSandbox('{"platform":"win32","installed":false,"elevated":false}').action).toBe("skip");
+    expect(planRemoteSandbox("'sandbox' is not recognized").action).toBe("skip");
   });
 
   test("PowerShell login shell is detected and treated as Windows", async () => {

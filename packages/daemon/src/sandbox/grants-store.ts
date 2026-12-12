@@ -131,6 +131,16 @@ export class SandboxGrantsStore {
       .map((r) => ({ cwd: r.cwd, host: r.host, port: r.port, createdAt: r.created_at, lastUsedAt: r.last_used_at, by: r.by }));
   }
 
+  /** Every live grant (not idle for 7 days), newest first. */
+  all(): NetworkGrant[] {
+    return this.db
+      .query<{ cwd: string; host: string; port: number | null; created_at: number; last_used_at: number; by: string | null }, [number]>(
+        "SELECT * FROM grants WHERE last_used_at > ? ORDER BY created_at DESC",
+      )
+      .all(this.now() - GRANT_IDLE_MS)
+      .map((r) => ({ cwd: r.cwd, host: r.host, port: r.port, createdAt: r.created_at, lastUsedAt: r.last_used_at, by: r.by }));
+  }
+
   /** Removes every grant unused for 7 days. Returns how many went. */
   sweep(): number {
     return this.db.query("DELETE FROM grants WHERE last_used_at <= ?").run(this.now() - GRANT_IDLE_MS).changes;

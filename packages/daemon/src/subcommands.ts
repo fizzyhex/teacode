@@ -18,6 +18,8 @@ import { writeSettings } from "./storage/settings.ts";
  *   mcp-bash                       the stdio MCP server agents get (tools/mcp-bash-server.ts)
  *   tc <args…>                     the `tc` CLI (tools/teacode-cli.ts)
  *   run-script <file> <args…>      run a .ts/.js script (no bun on this machine)
+ *   sandbox install|status|uninstall [--json]
+ *                                  the optional sandbox (sandbox-runtime) for Discord friends
  *   sandbox-worker                 a sandboxed session's host process (sandbox/worker-main.ts)
  *   mint-device --name <n>         add an owner device (kind "daemon"); prints JSON
  *                                  { token, deviceId, identity }
@@ -31,6 +33,7 @@ export const SUBCOMMANDS = [
   "tc",
   "run-script",
   "sandbox-worker",
+  "sandbox",
   "mint-device",
   "available-to-devices",
   "serve-url",
@@ -45,6 +48,8 @@ With no subcommand, runs the daemon (TEACODE_PORT, TEACODE_HOME, TEACODE_PWA_DIR
   mcp-bash                       run teacode's stdio MCP server
   tc <args...>                   run the tc CLI
   run-script <file> [args...]    run a .ts/.js script
+  sandbox install|status|uninstall [--json]
+                                 set up, check or remove the sandbox for Discord friends
   sandbox-worker                 host a sandboxed session (started by the daemon)
   mint-device --name <name>      add an owner device for linking; prints {token, deviceId, identity}
   available-to-devices on|off    serve on the tailnet from startup
@@ -87,6 +92,11 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
       argv.splice(2, 1);
       await import("./tools/teacode-cli.ts");
       return true;
+    case "sandbox": {
+      const { runSandboxCommand } = await import("./sandbox/install.ts");
+      process.exitCode = await runSandboxCommand(rest);
+      return true;
+    }
     case "sandbox-worker": {
       const { runSandboxWorker } = await import("./sandbox/worker-main.ts");
       await runSandboxWorker();

@@ -34,8 +34,16 @@ import { buildCliBundle } from "../tools/bin-shims.ts";
 
 /** The pinned sandbox-runtime release (package.json pins it exactly). */
 export const SRT_VERSION = "0.0.83";
-/** What the user runs once, elevated, to install the sandbox on Windows. */
+/** From source: what the user runs once, elevated, to install the sandbox on Windows. */
 export const SRT_INSTALL_COMMAND = `npx @anthropic-ai/sandbox-runtime@${SRT_VERSION} windows-install --skip-profile-grant`;
+
+/**
+ * The command that installs (or upgrades) the sandbox: the daemon's own
+ * subcommand when compiled (no node needed), srt's npx form from source.
+ */
+export function sandboxInstallCommand(compiled = isCompiled()): string {
+  return compiled ? "teacode-daemon sandbox install" : SRT_INSTALL_COMMAND;
+}
 
 /** Where staged files and sandboxed sessions' folders live. TEACODE_SANDBOX_ROOT overrides (tests). */
 export function sandboxRoot(): string {

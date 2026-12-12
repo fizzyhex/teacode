@@ -1,11 +1,17 @@
 // Can sandboxed sessions run on this device right now? Fail closed: any
 // doubt is a "no" with a reason the user can act on.
 
-import { SRT_INSTALL_COMMAND, stageSrtWin } from "./staging.ts";
+import { sandboxInstallCommand, stageSrtWin } from "./staging.ts";
 import type { SandboxAvailability } from "./types.ts";
 
 export const NO_DESKTOP_REASON = "the sandbox needs teacode running in a signed-in desktop session";
-export const NOT_INSTALLED_REASON = `the sandbox isn't installed on this device: run \`${SRT_INSTALL_COMMAND}\` once from an elevated (administrator) terminal`;
+export function notInstalledReason(command = sandboxInstallCommand()): string {
+  return `the sandbox isn't installed on this device: run \`${command}\` once (Windows asks for permission)`;
+}
+export function outdatedReason(command = sandboxInstallCommand()): string {
+  return `the sandbox was installed by another teacode release: run \`${command}\` once more (Windows asks for permission)`;
+}
+export const NOT_INSTALLED_REASON = notInstalledReason();
 
 /**
  * Windows: the session this process runs in (0: services, SSH and other
@@ -40,21 +46,23 @@ export function availabilityFromCheck(check: { errors: string[]; warnings: strin
     return {
       ok: false,
       code: "outdated",
-      reason: `the sandbox was installed by another release: run \`${SRT_INSTALL_COMMAND}\` once more from an elevated (administrator) terminal`,
+      reason: outdatedReason(),
     };
   }
   if (/not provisioned|not installed|windows-install|install the sandbox|no sandbox user|credential/i.test(all)) {
-    return { ok: false, code: "not-installed", reason: NOT_INSTALLED_REASON };
+    return { ok: false, code: "not-installed", reason: notInstalledReason() };
   }
   return { ok: false, code: "error", reason: `the sandbox can't run: ${check.errors[0]!.split(/\r?\n/)[0]!.slice(0, 300)}` };
 }
 
-/** The real check: srt's own, plus the desktop session on Windows. */
-export async function probeAvailability(): Promise<SandboxAvailability> {
+/**
+ * srt's own install check without the desktop-session test: what `sandbox
+ * status` reports, and what holds over SSH too (an install is there or not
+ * whichever session asks).
+ */
+export async function probeInstall(): Promise<SandboxAvailability> {
   try {
     if (process.platform === "win32") {
-      const session = windowsSessionId();
-      if (session === 0) return { ok: false, code: "no-desktop-session", reason: NO_DESKTOP_REASON };
       const srtWin = await stageSrtWin();
       if (!srtWin) return { ok: false, code: "unsupported-os", reason: `the sandbox has no build for Windows on ${process.arch}` };
       const srt = await import("@anthropic-ai/sandbox-runtime");
@@ -78,4 +86,12 @@ export async function probeAvailability(): Promise<SandboxAvailability> {
   } catch (err) {
     return { ok: false, code: "error", reason: `the sandbox check failed: ${err instanceof Error ? err.message : String(err)}` };
   }
+}
+
+/** The real check: srt's own, plus the desktop session on Windows. */
+export async function probeAvailability(): Promise<SandboxAvailability> {
+  if (process.platform === "win32" && windowsSessionId() === 0) {
+    return { ok: false, code: "no-desktop-session", reason: NO_DESKTOP_REASON };
+  }
+  return probeInstall();
 }

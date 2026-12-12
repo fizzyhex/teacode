@@ -174,6 +174,9 @@ export const METHOD_RULES = {
   "discord.automations.remove": owner,
   "discord.automations.setEnabled": owner,
   "discord.guestModels.set": owner,
+  // Network grants let sandboxed code reach hosts: the owner's alone.
+  "sandbox.grants.list": owner,
+  "sandbox.grants.revoke": owner,
   // The prose lab runs agents with tools on, and writes a source file: the owner's alone.
   "proseLab.get": owner,
   "proseLab.save": owner,

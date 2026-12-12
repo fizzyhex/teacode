@@ -60,6 +60,7 @@ export type {
   ProseLabRunResult,
   ProseLabTool,
   RpcMethodName,
+  SandboxGrantInfo,
   RpcRequest,
   RpcResponse,
   ScheduledMessage,

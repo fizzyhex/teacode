@@ -1482,6 +1482,16 @@ export const DiscordConfigureResultSchema = z.object({
 });
 export type DiscordConfigureResult = z.infer<typeof DiscordConfigureResultSchema>;
 
+/** One folder network grant of a sandboxed session (`sandbox.grants.list`). */
+export const SandboxGrantInfoSchema = z.object({
+  cwd: z.string(),
+  host: z.string(),
+  port: z.number().nullable(),
+  createdAt: z.number(),
+  lastUsedAt: z.number(),
+});
+export type SandboxGrantInfo = z.infer<typeof SandboxGrantInfoSchema>;
+
 /** `discord.status` / `discord.disable`. */
 export const DiscordStatusSchema = z.object({
   enabled: z.boolean(),
@@ -1496,6 +1506,17 @@ export const DiscordStatusSchema = z.object({
   installUrl: z.string().optional(),
   /** The models guests may use from Discord, in order (the first is their default): the owner's list, else the daemon's default model. */
   guestModels: z.array(z.string()).optional(),
+  /** Whether sandboxed sessions can run on this device (the daemon the sheet talks to). */
+  sandbox: z
+    .object({
+      available: z.boolean(),
+      /** When not available: why, with the command to fix it. */
+      reason: z.string().optional(),
+      code: z.string().optional(),
+      /** Folder network grants in force. */
+      grants: z.number().int(),
+    })
+    .optional(),
 });
 export type DiscordStatus = z.infer<typeof DiscordStatusSchema>;
 
@@ -2128,6 +2149,14 @@ export const RpcMethods = {
    * their default). An empty list: just the daemon's default model. Result: DiscordStatus.
    */
   "discord.guestModels.set": z.object({ models: z.array(z.string().min(1).max(200)).max(100) }),
+  /** The folder network grants of sandboxed sessions (owner only). Result: { grants: SandboxGrantInfo[] }. */
+  "sandbox.grants.list": z.object({}),
+  /** Revoke one folder grant (port null: the any-port grant). Result: { revoked: boolean, grants: SandboxGrantInfo[] }. */
+  "sandbox.grants.revoke": z.object({
+    cwd: z.string().min(1).max(4096),
+    host: z.string().min(1).max(300),
+    port: z.number().int().min(1).max(65535).nullable(),
+  }),
 
   // --- Prose lab (owner only): the Discord writing guide tried on real turns (discord/prose-lab.ts) ---
   /** Result: ProseLabInfo. */
@@ -2193,6 +2222,8 @@ export const RpcMethods = {
   "peer.install": z.object({
     target: z.string().min(1).max(255),
     upgrade: z.boolean().optional(),
+    /** Also set up the sandbox for Discord friends there (needs an administrator account on Windows). */
+    sandbox: z.boolean().optional(),
   }),
   /**
    * Peer-side link handshake, sent by another daemon *before* auth.hello. Accepted only on

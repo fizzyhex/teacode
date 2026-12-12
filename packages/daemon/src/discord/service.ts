@@ -21,7 +21,7 @@ import type { APIAttachment } from "discord-api-types/v10";
 import { ModelPolicyError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
-import type { SandboxControl } from "../sandbox/types.ts";
+import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
 import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
 import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
@@ -337,6 +337,26 @@ export class DiscordService {
     };
   }
 
+  /** `status()` with this device's sandbox: whether it can run, and how many folder grants are in force. */
+  async statusWithSandbox(status: DiscordStatus = this.status()): Promise<DiscordStatus> {
+    const sb = this.sandbox();
+    if (!sb) return { ...status, sandbox: { available: false, reason: NO_SANDBOX, code: "error", grants: 0 } };
+    const a = await sb.availability().catch((err: unknown) => ({ ok: false as const, reason: describe(err), code: "error" as const }));
+    const grants = sb.listGrants?.().length ?? 0;
+    return { ...status, sandbox: a.ok ? { available: true, grants } : { available: false, reason: a.reason, code: a.code, grants } };
+  }
+
+  /** `sandbox.grants.list`: the live folder network grants. */
+  grants(): { grants: NetworkGrantInfo[] } {
+    return { grants: this.sandbox()?.listGrants?.() ?? [] };
+  }
+
+  /** `sandbox.grants.revoke`. */
+  revokeGrant(cwd: string, host: string, port: number | null): { revoked: boolean; grants: NetworkGrantInfo[] } {
+    const revoked = this.sandbox()?.revokeGrant?.(cwd, host, port) ?? false;
+    return { revoked, ...this.grants() };
+  }
+
   async disable(): Promise<DiscordStatus> {
     const d = readSettings(this.opts.home).discord;
     if (d) writeSettings(this.opts.home, { discord: { ...d, enabled: false } });
@@ -404,6 +424,11 @@ export class DiscordService {
           const t = running.presence.triggers(sessionId).at(-1);
           return t ? (t.askedBy ?? t.userId) : null;
         },
+        replyTargetOf: (sessionId) => {
+          const t = running.presence.triggers(sessionId).at(-1);
+          return t && !t.answerChannelId ? t.messageId : null;
+        },
+        isTurnRunning: (sessionId) => this.sandbox()?.isTurnRunning(sessionId) ?? false,
         track: (p) => this.track(p),
         log: this.log,
         throttleMs: this.opts.statusThrottleMs,
@@ -429,6 +454,8 @@ export class DiscordService {
       gateway: this.gatewayFor(() => running, settings.token, restClient, GATEWAY_INTENTS | (this.automations?.intents() ?? 0)),
     };
     this.running = running;
+    // Network asks of sandboxed sessions become cards here.
+    this.sandbox()?.setNetworkAsker((ask) => running.status.askNetwork(ask));
     void this.track(running.commands.register()).catch((err: unknown) =>
       this.log(`discord: registering commands failed: ${describe(err)}`),
     );
@@ -461,6 +488,7 @@ export class DiscordService {
     this.running = null;
     this.automations?.stopped();
     r.presence.stopAll();
+    this.sandbox()?.setNetworkAsker(null);
     r.status.stop();
     r.choices.stop();
     await r.gateway.destroy().catch((err: unknown) => this.log(`discord: gateway close failed: ${describe(err)}`));
@@ -930,6 +958,11 @@ export class DiscordService {
       channelName: (id) => this.channelName(running(), id),
       offerThreadChoice: (offer) => running().choices.offer(offer),
       guestModels: () => this.guestModels(),
+      sandbox: {
+        availability: async () => this.sandbox()?.availability() ?? { ok: false, reason: NO_SANDBOX, code: "error" },
+        listGrants: () => this.sandbox()?.listGrants?.() ?? [],
+        revokeGrant: (cwd, host, port) => this.sandbox()?.revokeGrant?.(cwd, host, port) ?? false,
+      },
       setGuestModels: (keys) => void this.setGuestModels(keys),
       submit: (opts) => this.submit(running(), opts),
       images: (list) => this.images(list),

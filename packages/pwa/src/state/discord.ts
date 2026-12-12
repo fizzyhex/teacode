@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import type { DiscordConfigureResult, DiscordStatus, ModelInfo } from "../lib/protocol.ts";
+import type { DiscordConfigureResult, DiscordStatus, ModelInfo, SandboxGrantInfo } from "../lib/protocol.ts";
 import { approvalsSheetOpen } from "./approvals.ts";
 import { daemonIdentity, daemonSettings, devicesSheetOpen, isOwner, mcpSheetOpen, models, peers, rpc, runOnSheetOpen, showToast } from "./store.ts";
 
@@ -36,6 +36,33 @@ export async function setGuestModels(keys: string[]): Promise<void> {
   }
 }
 
+/** The folder network grants of sandboxed sessions (`sandbox.grants.list`), once asked. */
+export const sandboxGrants = signal<SandboxGrantInfo[]>([]);
+
+export async function loadSandboxGrants(): Promise<void> {
+  try {
+    sandboxGrants.value = (await rpc.call<{ grants: SandboxGrantInfo[] }>("sandbox.grants.list", {})).grants;
+  } catch {
+    // An older daemon has none.
+  }
+}
+
+/** Takes one folder grant away. */
+export async function revokeSandboxGrant(g: Pick<SandboxGrantInfo, "cwd" | "host" | "port">): Promise<void> {
+  try {
+    sandboxGrants.value = (await rpc.call<{ grants: SandboxGrantInfo[] }>("sandbox.grants.revoke", { cwd: g.cwd, host: g.host, port: g.port })).grants;
+    if (discordStatus.value?.sandbox) discordStatus.value = { ...discordStatus.value, sandbox: { ...discordStatus.value.sandbox, grants: sandboxGrants.value.length } };
+  } catch (err) {
+    showToast(err instanceof Error && err.message ? err.message : "Could not revoke it.");
+  }
+}
+
+/** A folder's last two parts, for a list. */
+export function shortFolder(cwd: string): string {
+  const parts = cwd.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : parts.join("/") || cwd;
+}
+
 /** The device that runs the bot, by name; null when this one does. */
 export function discordHostName(status: DiscordStatus): string | null {
   if (status.isHost || !status.hostDeviceId) return null;
@@ -50,6 +77,7 @@ export function openDiscordSheet(): void {
   runOnSheetOpen.value = false;
   discordSheetOpen.value = true;
   void loadDiscordStatus();
+  void loadSandboxGrants();
 }
 
 export function closeDiscordSheet(): void {

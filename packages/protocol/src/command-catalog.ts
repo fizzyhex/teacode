@@ -294,6 +294,14 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
           },
         ],
       },
+      {
+        name: "sandbox",
+        description: "The sandbox sessions run in",
+        subcommands: [
+          { name: "status", description: "Whether the sandbox is ready on this device", level: "owner" },
+          { name: "grants", description: "The hosts allowed for folders, with a way to revoke", level: "owner" },
+        ],
+      },
     ],
     subcommands: [
       {

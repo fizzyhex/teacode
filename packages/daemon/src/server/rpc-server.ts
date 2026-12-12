@@ -1989,11 +1989,15 @@ export class DaemonRpcServer implements UiCommandRouter {
         return result;
       }
       case "discord.status":
-        return this.discord.status();
+        return this.discord.statusWithSandbox();
+      case "sandbox.grants.list":
+        return this.discord.grants();
+      case "sandbox.grants.revoke":
+        return this.discord.revokeGrant(params.cwd as string, params.host as string, (params.port as number | null) ?? null);
       case "discord.disable": {
         const status = await this.discord.disable();
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
-        return status;
+        return this.discord.statusWithSandbox(status);
       }
       case "discord.enable": {
         const result = await this.discord.enable();
@@ -2003,12 +2007,12 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "discord.forget": {
         const status = await this.discord.forget();
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
-        return status;
+        return this.discord.statusWithSandbox(status);
       }
       case "discord.guestModels.set": {
         const status = this.discord.setGuestModels(params.models as string[]);
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
-        return status;
+        return this.discord.statusWithSandbox(status);
       }
       case "proseLab.get":
         return this.proseLab.get();
@@ -2107,7 +2111,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           localName: this.device.name,
           localDeviceId: this.device.id,
           emit: (p) => this.broadcastEvent({ type: "peer.install.progress", ...p }),
-        })).start(params as { target: string; upgrade?: boolean });
+        })).start(params as { target: string; upgrade?: boolean; sandbox?: boolean });
 
       // --- MCP servers (mcp/mcp-hub.ts) ------------------------------------------
       case "mcp.list":

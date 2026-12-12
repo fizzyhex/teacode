@@ -461,6 +461,43 @@ export interface InstallerDeps {
 export interface InstallParams {
   target: string;
   upgrade?: boolean;
+  /** Also set up the sandbox for Discord friends there (`teacode-daemon sandbox install`). */
+  sandbox?: boolean;
+}
+
+/** What the remote's `sandbox status --json` prints (the fields the installer reads). */
+interface RemoteSandboxStatus {
+  platform?: string;
+  installed?: boolean;
+  outdated?: boolean;
+  elevated?: boolean | null;
+  reason?: string;
+}
+
+export type RemoteSandboxPlan = { action: "install" } | { action: "done" | "skip"; message: string };
+
+/**
+ * Whether to run `sandbox install` there, from its `sandbox status --json`.
+ * Windows needs an elevated process (an SSH session on an administrator
+ * account is one); with no one at that screen to answer a permission prompt,
+ * anything else is left for a one-time elevated run on that machine.
+ */
+export function planRemoteSandbox(statusStdout: string): RemoteSandboxPlan {
+  const line = statusStdout.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+  let status: RemoteSandboxStatus;
+  try {
+    status = JSON.parse(line ?? "") as RemoteSandboxStatus;
+  } catch {
+    return { action: "skip", message: "that teacode is too old to set up the sandbox; update it and try again" };
+  }
+  if (status.installed) return { action: "done", message: "sandbox already installed" };
+  if (status.platform === "win32" && status.elevated === false) {
+    return {
+      action: "skip",
+      message: "the sandbox needs an administrator: run `teacode-daemon sandbox install` once on that PC and accept the Windows prompt",
+    };
+  }
+  return { action: "install" };
 }
 
 async function defaultFetchHealth(url: string, signal: AbortSignal): Promise<HealthResponse | null> {
@@ -664,6 +701,7 @@ class InstallRun {
       "Couldn't turn on serving to your devices",
     );
     this.emit("configure", "done", `device token for ${this.deps.localName}`);
+    if (this.params.sandbox) await this.installSandbox(platform);
 
     // 6. start at logon
     this.emit("autostart", "running");
@@ -731,6 +769,30 @@ class InstallRun {
     return result;
   }
 
+  /** The optional sandbox. Never fails the install: a problem is reported on the step. */
+  private async installSandbox(platform: RemotePlatform): Promise<void> {
+    this.emit("configure", "running", "sandbox");
+    try {
+      const run = (args: string[]) => this.ssh(remoteScript(platform, selfCommandScript(platform, args)), 10 * 60_000);
+      const plan = planRemoteSandbox((await run(["sandbox", "status", "--json"])).stdout);
+      if (plan.action !== "install") {
+        this.emit("configure", plan.action === "done" ? "done" : "skipped", `sandbox: ${plan.message}`);
+        return;
+      }
+      const res = await run(["sandbox", "install", "--json"]);
+      const line = res.stdout.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+      let message = "";
+      try {
+        message = (JSON.parse(line ?? "") as { message?: string }).message ?? "";
+      } catch {}
+      if (res.code === 0) this.emit("configure", "done", `sandbox: ${message || "installed"}`);
+      else this.emit("configure", "skipped", `sandbox: ${message || detail(res) || `exit ${res.code}`}`);
+    } catch (err) {
+      if (err instanceof InstallCancelled) throw err;
+      this.emit("configure", "skipped", `sandbox: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   private async windowsPlatform(shell: RemoteShell): Promise<RemotePlatform> {
     const out = await this.sshOk(powershellCommand(PROBE_WINDOWS_SCRIPT), "Couldn't read the remote's Windows settings", 30_000);
     const [arch = "", localAppData = ""] = lastLine(out).split("|");
@@ -770,7 +832,7 @@ export class PeerInstaller {
     if (!validSshTarget(target)) throw new Error(`"${params.target}" isn't an SSH host or alias.`);
     if (this.running.has(target)) throw new Error(`teacode is already being installed on ${target}.`);
     const controller = new AbortController();
-    const run = new InstallRun({ target, upgrade: params.upgrade }, this.deps, controller.signal);
+    const run = new InstallRun({ target, upgrade: params.upgrade, sandbox: params.sandbox }, this.deps, controller.signal);
     const done = run
       .run()
       .catch((err) => {

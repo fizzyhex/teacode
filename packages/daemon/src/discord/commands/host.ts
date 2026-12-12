@@ -3,6 +3,7 @@
 
 import type { MediaAttachmentInput, Mention, ModelInfo } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
+import type { NetworkGrantInfo, SandboxAvailability } from "../../sandbox/types.ts";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordAccess, Speaker } from "../access.ts";
 import type { EmojiSet } from "../emoji/sync.ts";
@@ -56,6 +57,12 @@ export interface CommandHost {
   guestModels(): ModelInfo[];
   /** The owner's list of models for guests (`provider/id`, in order). */
   setGuestModels(keys: string[]): void;
+  /** The sandbox core's availability and folder network grants (`/teacode sandbox`). */
+  readonly sandbox: {
+    availability(): Promise<SandboxAvailability>;
+    listGrants(): NetworkGrantInfo[];
+    revokeGrant(cwd: string, host: string, port: number | null): boolean;
+  };
   /** Image attachments, downloaded for the session's media. */
   images(attachments: readonly APIAttachment[]): Promise<MediaAttachmentInput[]>;
   log(msg: string): void;

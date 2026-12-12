@@ -101,7 +101,7 @@ fn run(mode: Mode, exe: PathBuf, footer: Option<payload::Footer>) -> i32 {
             };
             let Some(footer) = footer else { return 1 };
             if silent {
-                let opts = engine::InstallOptions { launch_at_login: login.then_some(true), desktop_shortcut: desktop };
+                let opts = engine::InstallOptions { launch_at_login: login.then_some(true), desktop_shortcut: desktop, sandbox: engine::SandboxStep::Skip };
                 log_line(&format!("installing {} into {}", engine::VERSION, layout.dir.display()));
                 match engine::install(&layout, &exe, &footer, &opts, &|_, _| {}) {
                     Ok(out) => {

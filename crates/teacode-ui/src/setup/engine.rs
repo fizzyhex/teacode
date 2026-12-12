@@ -8,6 +8,9 @@
 //! 3. swap them in; write `bin\tc.cmd`, `bin\teacode.cmd` and `install.json`
 //! 4. the Apps entry, `bin` on the user PATH, the Start-menu shortcut (and the
 //!    desktop one when asked), launch at sign-in when asked
+//! 5. the sandbox for Discord friends, only when asked (or, on an update, when an
+//!    earlier release's install needs upgrading): `teacode-daemon sandbox install`,
+//!    which makes Windows ask for permission once. It never fails the install.
 //!
 //! Nothing in `~/.teacode`, `~/.chat` or the sessions folders is touched, so an
 //! upgrade keeps every session, setting, endpoint, paired device and peer link.
@@ -29,6 +32,49 @@ pub struct InstallOptions {
     /// Launch at sign-in: Some to set it, None to leave the current choice (updates).
     pub launch_at_login: Option<bool>,
     pub desktop_shortcut: bool,
+    pub sandbox: SandboxStep,
+}
+
+/// What the install does about the optional sandbox (srt, for Discord friends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxStep {
+    /// Leave it alone (silent installs).
+    #[default]
+    Skip,
+    /// Install it: the user ticked the box.
+    Install,
+    /// Upgrade it when an earlier release installed it and the setup version moved on; never add it.
+    UpgradeIfStale,
+}
+
+impl SandboxStep {
+    /// The `teacode-daemon sandbox …` arguments, None for nothing to do.
+    pub fn args(self) -> Option<&'static [&'static str]> {
+        match self {
+            SandboxStep::Skip => None,
+            SandboxStep::Install => Some(&["sandbox", "install", "--json"]),
+            SandboxStep::UpgradeIfStale => Some(&["sandbox", "install", "--if-outdated", "--json"]),
+        }
+    }
+}
+
+/// The note to show for a `sandbox install --json` run: Some(message) when it needs saying
+/// (it failed, or the user declined the prompt), None when it went fine or had nothing to do.
+pub fn sandbox_note(step: SandboxStep, code: i32, stdout: &str) -> Option<String> {
+    let message = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string));
+    match code {
+        0 => None,
+        3 => Some("The sandbox wasn't set up: the Windows prompt was declined. Run `teacode-daemon sandbox install` when you're ready.".into()),
+        _ if step == SandboxStep::UpgradeIfStale => {
+            Some(format!("The sandbox needs an upgrade and it didn't finish: {} Run `teacode-daemon sandbox install`.", message.unwrap_or_default()))
+        }
+        _ => Some(format!("The sandbox wasn't set up: {} Run `teacode-daemon sandbox install` to try again.", message.unwrap_or_default())),
+    }
 }
 
 /// Progress: how far (0..1) and what's happening, for the window or the log.
@@ -46,6 +92,8 @@ pub struct Stopped {
 pub struct Outcome {
     pub exe: PathBuf,
     pub stopped: Stopped,
+    /// Something to tell the user about the optional sandbox step (it failed or was declined).
+    pub sandbox_note: Option<String>,
 }
 
 /// Closes teacode-ui and stops the daemon, both only when they run from `layout.dir`.
@@ -350,6 +398,19 @@ pub fn install(layout: &Layout, setup: &Path, footer: &Footer, opts: &InstallOpt
         set_launch_at_login(layout, on).map_err(|e| format!("Couldn't set launch at sign-in: {e}"))?;
     }
 
+    // 5. the optional sandbox (never in a test sandbox install)
+    let mut note = None;
+    if let (Some(args), false) = (opts.sandbox.args(), layout.sandbox) {
+        report(0.94, "Setting up the sandbox");
+        let daemon = layout.daemon();
+        if daemon.exists() {
+            match win::run_capture_hidden(&daemon, args) {
+                Some((code, out)) => note = sandbox_note(opts.sandbox, code, &out),
+                None => note = Some("The sandbox wasn't set up: teacode-daemon didn't start. Run `teacode-daemon sandbox install` to try again.".into()),
+            }
+        }
+    }
+
     if stopped.task_was_running {
         if let Some(task) = layout.task.as_deref() {
             report(0.97, "Starting teacode");
@@ -357,7 +418,7 @@ pub fn install(layout: &Layout, setup: &Path, footer: &Footer, opts: &InstallOpt
         }
     }
     report(1.0, "Done");
-    Ok(Outcome { exe, stopped })
+    Ok(Outcome { exe, stopped, sandbox_note: note })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -469,6 +530,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_sandbox_step_runs_only_when_asked_and_upgrades_never_add() {
+        assert_eq!(SandboxStep::default(), SandboxStep::Skip);
+        assert_eq!(SandboxStep::Skip.args(), None);
+        assert_eq!(SandboxStep::Install.args(), Some(&["sandbox", "install", "--json"][..]));
+        assert_eq!(SandboxStep::UpgradeIfStale.args(), Some(&["sandbox", "install", "--if-outdated", "--json"][..]));
+    }
+
+    #[test]
+    fn the_sandbox_note_says_what_went_wrong_and_only_then() {
+        assert_eq!(sandbox_note(SandboxStep::Install, 0, "{\"ok\":true,\"message\":\"The sandbox is installed.\"}"), None);
+        assert!(sandbox_note(SandboxStep::Install, 3, "").unwrap().contains("declined"));
+        let failed = sandbox_note(SandboxStep::Install, 1, "{\"ok\":false,\"message\":\"boom\"}").unwrap();
+        assert!(failed.contains("boom") && failed.contains("teacode-daemon sandbox install"));
+        assert!(sandbox_note(SandboxStep::UpgradeIfStale, 1, "").unwrap().contains("needs an upgrade"));
+    }
+
+    #[test]
     fn staged_paths_sit_beside_the_live_ones() {
         let dir = Path::new(r"C:\x\teacode");
         assert_eq!(staged_path(dir, "teacode-daemon.exe"), dir.join("teacode-daemon.exe.new"));
@@ -520,7 +598,7 @@ mod tests {
         std::fs::create_dir_all(layout.dir.join("pwa")).unwrap();
         std::fs::write(layout.dir.join("pwa").join("stale.js"), b"old").unwrap();
 
-        let out = install(&layout, &setup, &footer, &InstallOptions { launch_at_login: None, desktop_shortcut: true }, &|_, _| {}).unwrap();
+        let out = install(&layout, &setup, &footer, &InstallOptions { launch_at_login: None, desktop_shortcut: true, sandbox: SandboxStep::Skip }, &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(&out.exe).unwrap(), app);
         assert_eq!(std::fs::read(layout.daemon()).unwrap(), b"daemon");
         assert!(layout.dir.join("pwa").join("index.html").is_file());

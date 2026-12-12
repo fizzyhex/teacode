@@ -3,7 +3,7 @@
 // and which turns are running.
 
 import type { SessionEngine } from "../../engine/session-engine.ts";
-import type { NetworkAsker, SandboxAvailability, SandboxControl } from "../../sandbox/types.ts";
+import type { NetworkAsker, NetworkGrantInfo, SandboxAvailability, SandboxControl } from "../../sandbox/types.ts";
 
 export class FakeSandbox implements SandboxControl {
   readonly sandboxed = new Set<string>();
@@ -13,6 +13,8 @@ export class FakeSandbox implements SandboxControl {
   readonly forks: { from: string; id: string; title?: string }[] = [];
   state: SandboxAvailability = { ok: true };
   asker: NetworkAsker | null = null;
+  /** The folder network grants listGrants shows. */
+  grants: NetworkGrantInfo[] = [];
 
   constructor(private readonly engine: Pick<SessionEngine, "forkSession">) {}
 
@@ -38,5 +40,14 @@ export class FakeSandbox implements SandboxControl {
   }
   setNetworkAsker(asker: NetworkAsker | null): void {
     this.asker = asker;
+  }
+  listGrants(): NetworkGrantInfo[] {
+    return [...this.grants];
+  }
+  revokeGrant(cwd: string, host: string, port: number | null): boolean {
+    const at = this.grants.findIndex((g) => g.cwd === cwd && g.host === host && g.port === port);
+    if (at < 0) return false;
+    this.grants.splice(at, 1);
+    return true;
   }
 }

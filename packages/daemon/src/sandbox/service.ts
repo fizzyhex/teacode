@@ -25,7 +25,7 @@ import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/path
 import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { probeAvailability } from "./availability.ts";
-import { SandboxGrantsStore, grantFolderKey } from "./grants-store.ts";
+import { SandboxGrantsStore, grantFolderKey, type NetworkGrant } from "./grants-store.ts";
 import { processTransport, SandboxHost, type SandboxedProc, type WorkerTransport } from "./host.ts";
 import type { WorkerPolicy } from "./protocol.ts";
 import { pythonPathDirs, SharedPython, SHARED_PYTHON_PACKAGES, PYTHON_VERSION } from "./python.ts";
@@ -665,7 +665,7 @@ export class SandboxService implements SandboxControl {
       `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,
       `- Network: ${DEFAULT_NETWORK_ALLOWLIST.join(", ")} and teacode itself are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
       python,
-      "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, `tc browser` and web fetches follow the same network rules (private tabs, http and https only), MCP servers are off, and tips can't carry commands. Subagents and `tc switch` take only models that run on teacode's tools.",
+      "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only), `tc browser` is off (use web fetch), MCP servers are off, and tips can't carry commands. Subagents and `tc switch` take only models that run on teacode's tools.",
       ...(process.platform === "win32"
         ? ["- Tools on Windows' own TLS stack (System32 curl.exe, Invoke-WebRequest, .NET) can't make HTTPS requests here: use Python, Node or Git Bash's curl."]
         : []),
@@ -689,6 +689,19 @@ export class SandboxService implements SandboxControl {
   grants(): SandboxGrantsStore {
     this.grantsDb ??= new SandboxGrantsStore(this.dbPath(), this.now);
     return this.grantsDb;
+  }
+
+  /** Every live folder grant (the owner's list in /discord). Nothing when the store was never made. */
+  listGrants(): NetworkGrant[] {
+    return this.dbExists() ? this.grants().all() : [];
+  }
+
+  /** Revokes one folder grant; false when there was none. */
+  revokeGrant(cwd: string, host: string, port: number | null): boolean {
+    if (!this.dbExists()) return false;
+    const had = this.grants().all().some((g) => g.cwd === grantFolderKey(cwd) && g.host === host.trim().toLowerCase().replace(/\.$/, "") && g.port === port);
+    this.grants().remove(cwd, host, port);
+    return had;
   }
 
   /** Gives a newly sandboxed session a folder of its own when it has none fit to write. */

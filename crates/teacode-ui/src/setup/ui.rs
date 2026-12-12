@@ -16,7 +16,7 @@ use gpui::{
     WindowBounds, WindowControlArea, WindowOptions,
 };
 
-use super::engine::{self, InstallOptions, Outcome, UninstallOptions, VERSION};
+use super::engine::{self, InstallOptions, Outcome, SandboxStep, UninstallOptions, VERSION};
 use super::layout::{self, Existing, Layout};
 use super::payload::Footer;
 use crate::icons::{icon, Icon};
@@ -24,7 +24,7 @@ use crate::theme::{colors, leaf_glow, mix, scale, tint, MONO_FONT};
 use crate::widgets::{div, toggle_switch, StatefulHoverDiv};
 
 pub const WINDOW_W: f32 = 520.0;
-pub const WINDOW_H: f32 = 440.0;
+pub const WINDOW_H: f32 = 488.0;
 const BAR_H: f32 = 36.0;
 const FOOTER_H: f32 = 68.0;
 /// The shortest the brewing shows: a flash of it reads as a glitch.
@@ -58,6 +58,8 @@ struct SetupView {
     existing: Existing,
     login: bool,
     desktop: bool,
+    /// Set up the sandbox for Discord friends (off unless asked: it needs Windows' permission).
+    sandbox: bool,
     purge: bool,
     shared: Arc<Mutex<Shared>>,
     /// What the bar shows: eases toward the real fraction.
@@ -133,6 +135,7 @@ impl SetupView {
             existing,
             login,
             desktop,
+            sandbox: false,
             purge: false,
             shared: Arc::new(Mutex::new(Shared::default())),
             shown: 0.0,
@@ -160,7 +163,8 @@ impl SetupView {
         match &self.start {
             Start::Install { layout, setup, footer, .. } => {
                 let (layout, setup, footer) = (layout.clone(), setup.clone(), *footer);
-                let opts = InstallOptions { launch_at_login: Some(self.login), desktop_shortcut: self.desktop };
+                let sandbox = if self.sandbox { SandboxStep::Install } else { SandboxStep::UpgradeIfStale };
+                let opts = InstallOptions { launch_at_login: Some(self.login), desktop_shortcut: self.desktop, sandbox };
                 std::thread::spawn(move || {
                     let report = |f: f32, step: &str| {
                         let mut s = shared.lock().unwrap();
@@ -215,7 +219,7 @@ impl SetupView {
                 let removing = matches!(self.start, Start::Uninstall { .. });
                 self.stage = if removing { Stage::Removed } else { Stage::Ready };
                 self.outcome = outcome;
-                if self.is_update() {
+                if self.is_update() && !self.outcome.as_ref().is_some_and(|o| o.sandbox_note.is_some()) {
                     // An update reopens teacode and gets out of the way.
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(1400)).await;
@@ -307,6 +311,7 @@ impl SetupView {
             match id {
                 "login" => this.login = !this.login,
                 "desktop" => this.desktop = !this.desktop,
+                "sandbox" => this.sandbox = !this.sandbox,
                 "purge" => this.purge = !this.purge,
                 _ => {}
             }
@@ -344,6 +349,14 @@ impl SetupView {
                 self.option_row("login", "Start teacode when I sign in", Some("It waits in the tray, ready for your devices."), self.login, cx)
                     .into_any_element(),
                 self.option_row("desktop", "Add a desktop shortcut", None, self.desktop, cx).into_any_element(),
+                self.option_row(
+                    "sandbox",
+                    "Sandbox for Discord friends (recommended if you'll share the bot)",
+                    Some("Adds a hidden srt-sandbox Windows user with no access to your profile. Windows asks once."),
+                    self.sandbox,
+                    cx,
+                )
+                .into_any_element(),
             ],
             Stage::ConfirmRemove => vec![self
                 .option_row(
@@ -457,7 +470,7 @@ impl SetupView {
                 };
                 buttons = buttons.child(primary("install", label).on_click(cx.listener(|this, _, _, cx| this.begin(cx))));
             }
-            Stage::Ready if !self.is_update() => {
+            Stage::Ready if !self.is_update() || self.outcome.as_ref().is_some_and(|o| o.sandbox_note.is_some()) => {
                 buttons = buttons
                     .child(secondary("close", "Close").on_click(cx.listener(|_, _, _, cx| cx.quit())))
                     .child(primary("open", "Open teacode").on_click(cx.listener(|this, _, _, cx| this.open_teacode(cx))));
@@ -572,7 +585,10 @@ fn danger(id: &'static str, label: &'static str) -> StatefulHoverDiv {
 
 impl Render for SetupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, sub) = self.headline();
+        let (title, mut sub) = self.headline();
+        if let (Stage::Ready, Some(note)) = (&self.stage, self.outcome.as_ref().and_then(|o| o.sandbox_note.clone())) {
+            sub = note;
+        }
         let error = match &self.stage {
             Stage::Failed(e) => Some(e.clone()),
             _ => None,

@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::mentions::model_label;
-use crate::protocol::{DiscordConfigureResult, DiscordStatus, ModelInfo};
+use crate::protocol::{DiscordConfigureResult, DiscordStatus, ModelInfo, SandboxGrantInfo, SandboxGrantsResult};
 
 const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
 
@@ -21,6 +21,8 @@ pub(super) struct DiscordUiState {
     pub confirm_disconnect: bool,
     /// Turn on / Run here is in flight.
     pub enabling: bool,
+    /// The folder network grants of sandboxed sessions.
+    pub grants: Vec<SandboxGrantInfo>,
 }
 
 impl DiscordUiState {
@@ -35,6 +37,7 @@ impl DiscordUiState {
             error: None,
             confirm_disconnect: false,
             enabling: false,
+            grants: Vec::new(),
         }
     }
 }
@@ -52,6 +55,7 @@ pub(super) struct DiscordSnapshot {
     token_ready: bool,
     /// Models for friends: the allowed ones in order, then the rest.
     guest_models: Vec<GuestModelRow>,
+    grants: Vec<SandboxGrantInfo>,
 }
 
 /// A chat model in the guests' list, with the list a tap on it would save.
@@ -99,6 +103,7 @@ impl TeaCodeApp {
     fn load_discord_status(&mut self, cx: &mut Context<Self>) {
         self.discord_ui.loading = self.discord_ui.status.is_none();
         self.client.call("discord.status", "discord.status", json!({}));
+        self.client.call("discord.sandbox.grants", "sandbox.grants.list", json!({}));
         cx.notify();
     }
 
@@ -135,6 +140,12 @@ impl TeaCodeApp {
         cx.notify();
     }
 
+    /// Take one folder network grant away.
+    fn revoke_sandbox_grant(&mut self, g: &SandboxGrantInfo, cx: &mut Context<Self>) {
+        self.client.call("discord.sandbox.revoke", "sandbox.grants.revoke", json!({ "cwd": g.cwd, "host": g.host, "port": g.port }));
+        cx.notify();
+    }
+
     /// Remove the stored token; the sheet goes back to the setup form.
     fn forget_discord(&mut self, cx: &mut Context<Self>) {
         self.discord_ui.confirm_disconnect = false;
@@ -148,6 +159,14 @@ impl TeaCodeApp {
                 self.discord_ui.loading = false;
                 if let Ok(status) = serde_json::from_value::<DiscordStatus>(val) {
                     self.discord_ui.status = Some(status);
+                }
+            }
+            ("discord.sandbox.grants" | "discord.sandbox.revoke", Ok(val)) => {
+                if let Ok(res) = serde_json::from_value::<SandboxGrantsResult>(val) {
+                    if let Some(sb) = self.discord_ui.status.as_mut().and_then(|s| s.sandbox.as_mut()) {
+                        sb.grants = res.grants.len() as u32;
+                    }
+                    self.discord_ui.grants = res.grants;
                 }
             }
             ("discord.configure" | "discord.enable", Ok(val)) => {
@@ -164,6 +183,7 @@ impl TeaCodeApp {
                         application_id: Some(res.application_id),
                         install_url: Some(res.install_url),
                         guest_models: self.discord_ui.status.as_ref().map(|s| s.guest_models.clone()).unwrap_or_default(),
+                        sandbox: self.discord_ui.status.as_ref().and_then(|s| s.sandbox.clone()),
                     });
                     self.discord_ui.token_input.update(cx, |input, cx| input.clear(cx));
                     self.load_discord_status(cx);
@@ -243,6 +263,7 @@ impl TeaCodeApp {
             guest_models: ui.status.as_ref().map(|s| self.guest_model_rows(s)).unwrap_or_default(),
             host: ui.status.as_ref().and_then(|s| self.discord_host_name(s)),
             status: ui.status.clone(),
+            grants: ui.grants.clone(),
             loading: ui.loading,
             connecting: ui.connecting,
             error: ui.error.clone(),
@@ -395,13 +416,15 @@ impl TeaCodeApp {
                 )
                 .child(actions)
                 .into_any_element();
-            if connected && !snap.guest_models.is_empty() {
+            let show_sandbox = connected && snap.host.is_none() && status.sandbox.is_some();
+            if connected && (!snap.guest_models.is_empty() || show_sandbox) {
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(card)
-                    .child(self.render_guest_models(snap, id_pfx, live, cx))
+                    .when(!snap.guest_models.is_empty(), |d| d.child(self.render_guest_models(snap, id_pfx, live, cx)))
+                    .when(show_sandbox, |d| d.child(self.render_sandbox(snap, id_pfx, live, cx)))
                     .into_any_element()
             } else {
                 card
@@ -545,6 +568,114 @@ impl TeaCodeApp {
                     .gap(px(8.0))
                     .children(rows),
             )
+            .into_any_element()
+    }
+}
+
+impl TeaCodeApp {
+    /// The sandbox Discord sessions run in: ready or not (with why, and the command that sets it up), and the hosts allowed for folders.
+    fn render_sandbox(&self, snap: &DiscordSnapshot, id_pfx: &str, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(sb) = snap.status.as_ref().and_then(|s| s.sandbox.as_ref()) else {
+            return div().into_any_element();
+        };
+        let (title, tone) = if sb.available {
+            ("Ready on this device", colors::ACCENT_GREEN())
+        } else {
+            ("Not ready on this device", colors::ACCENT_AMBER())
+        };
+        let sub = if sb.available {
+            "Discord sessions run in it, and friends can't start one outside it.".to_string()
+        } else {
+            sb.reason.clone().unwrap_or_else(|| "It can't run here.".into())
+        };
+        let status_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(title),
+                    )
+                    .child(pill(if sb.available { "On" } else { "Off" }.into(), tone)),
+            )
+            .child(div().text_size(px(11.0)).line_height(px(15.0)).text_color(colors::TEXT_MUTED()).child(sub));
+        let rows = snap.grants.iter().enumerate().map(|(i, g)| {
+            let grant = g.clone();
+            let host = match g.port {
+                Some(p) => format!("{}:{}", g.host, p),
+                None => g.host.clone(),
+            };
+            let parts: Vec<&str> = g.cwd.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+            let folder = if parts.len() > 2 { format!("\u{2026}/{}", parts[parts.len() - 2..].join("/")) } else { parts.join("/") };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(host),
+                        )
+                        .child(div().min_w_0().truncate().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(folder)),
+                )
+                .child(
+                    inline_action(SharedString::from(format!("{id_pfx}-grant-revoke-{i}")), "Revoke", ActionTone::Quiet).when(live, |d| {
+                        d.on_click(cx.listener(move |this, _ev, _w, cx| this.revoke_sandbox_grant(&grant, cx)))
+                    }),
+                )
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_label("Sandbox").px(px(2.0)))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(scale::RADIUS_CARD))
+                    .bg(colors::BG_SURFACE())
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(status_row)
+                    .children(rows),
+            )
+            .when(snap.grants.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(px(2.0))
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .child("No hosts are allowed for folders yet. They appear when someone picks Allow for this folder."),
+                )
+            })
             .into_any_element()
     }
 }

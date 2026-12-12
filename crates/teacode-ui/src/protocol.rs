@@ -1243,6 +1243,40 @@ pub struct DiscordStatus {
     /// The models guests may use from Discord (`provider/id`, the first is their default): the owner's list, else the daemon's default model.
     #[serde(default)]
     pub guest_models: Vec<String>,
+    /// Whether sandboxed sessions can run on this device, and the folder grants in force.
+    #[serde(default)]
+    pub sandbox: Option<DiscordSandbox>,
+}
+
+/// The sandbox part of `discord.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordSandbox {
+    pub available: bool,
+    /// When not available: why, with the command that sets it up.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub grants: u32,
+}
+
+/// One folder network grant (`sandbox.grants.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxGrantInfo {
+    pub cwd: String,
+    pub host: String,
+    /// None: any port.
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// `sandbox.grants.list` / `sandbox.grants.revoke`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxGrantsResult {
+    #[serde(default)]
+    pub grants: Vec<SandboxGrantInfo>,
 }
 
 /// `discord.configure` / `discord.enable`.

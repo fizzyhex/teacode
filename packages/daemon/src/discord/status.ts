@@ -29,6 +29,7 @@ import {
 } from "discord-api-types/v10";
 import type { AskInfo, AskQuestion, DaemonEvent, PermissionOption, PermissionRequest } from "@teacode/protocol";
 import type { SessionEngine } from "../engine/session-engine.ts";
+import type { NetworkAnswer, NetworkAsk } from "../sandbox/types.ts";
 import { mayRespond } from "../models/native/permissions.ts";
 import { DISCORD_AUTHOR_PREFIX, displayName, type DiscordAccess } from "./access.ts";
 import type { EmojiSet } from "./emoji/sync.ts";
@@ -60,6 +61,10 @@ export interface StatusHost {
   channelOf(sessionId: string): string | null;
   /** The Discord user whose message the session's turn answers now, if any. */
   prompterOf(sessionId: string): string | null;
+  /** The message a session's card replies to (its turn's trigger), when it's in the card's channel. */
+  replyTargetOf?(sessionId: string): string | null;
+  /** Whether the session has a turn running now (network cards asked during a turn go with it). */
+  isTurnRunning?(sessionId: string): boolean;
   track<T>(p: Promise<T>): Promise<T>;
   log(msg: string): void;
   throttleMs?: number;
@@ -79,6 +84,13 @@ interface AskCard extends Card {
   answers: Map<number, string[]>;
   /** A multi-select's picks waiting on its "Other" form. */
   held: Map<number, string[]>;
+}
+
+interface NetworkCard extends Card {
+  ask: NetworkAsk;
+  /** Asked while a turn ran: the card goes when the turn does. */
+  inTurn: boolean;
+  resolve: (answer: NetworkAnswer) => void;
 }
 
 interface Task {
@@ -103,6 +115,7 @@ const PERM = "tc:p:";
 const ASK = "tc:a:";
 const ASK_FORM = "tc:ao:";
 const STOP = "tc:b:";
+const NET = "tc:n:";
 
 /** A short humanised call: the command as code, a Discord call as its sentence, else the path. */
 export function humanCall(req: Pick<PermissionRequest, "kind" | "command" | "path" | "diff" | "reviewReason">): string {
@@ -139,10 +152,19 @@ function optionLabel(o: PermissionOption, all: PermissionOption[]): string {
   }
 }
 
+/** The last two parts of a folder path, for a card. */
+export function shortFolder(cwd: string): string {
+  const parts = cwd.replace(/\\/g, "/").split("/").filter(Boolean);
+  const tail = parts.slice(-2).join("/");
+  return (parts.length > 2 ? `…/${tail}` : tail || cwd).replace(/`/g, "");
+}
+
 export class StatusCards {
   private readonly perms = new Map<string, Card>();
   private readonly asks = new Map<string, AskCard>();
   private readonly widgets = new Map<string, Widget>();
+  /** Network cards by their short key (the button ids carry it). */
+  private readonly nets = new Map<string, NetworkCard>();
   /** Tool titles while they run, so a backgrounded one can be named. */
   private readonly tools = new Map<string, string>();
   /** Stop-button keys -> what they stop. */
@@ -157,6 +179,7 @@ export class StatusCards {
   stop(): void {
     this.stopped = true;
     for (const w of this.widgets.values()) clearTimeout(w.timer);
+    for (const key of [...this.nets.keys()]) this.closeNetwork(key, "deny");
   }
 
   // --- engine events ---------------------------------------------------------------
@@ -189,8 +212,12 @@ export class StatusCards {
         return this.addTask(e.sessionId, "subagent", e.subagentId, e.title?.trim() || e.displayName || e.model);
       case "subagent.finished":
         return this.removeTask(e.sessionId, `subagent:${e.subagentId}`);
+      case "turn.finished":
+        if (!e.subagentId) this.turnEnded(e.sessionId);
+        return;
       case "session.deleted": {
         for (const [k, w] of this.widgets) if (w.sessionId === e.sessionId) this.widgets.delete(k);
+        for (const [k, c] of this.nets) if (c.sessionId === e.sessionId) this.closeNetwork(k, "deny");
         return;
       }
       default:
@@ -380,6 +407,116 @@ export class StatusCards {
     ]);
   }
 
+  // --- network asks -------------------------------------------------------------------
+
+  /**
+   * A sandboxed session's command asked for a host nobody decided on: a card in its
+   * channel (replying to the turn's trigger, pinging whoever asked), answered by the
+   * prompter, a friend in the session or an owner. Not bound to Discord: denied.
+   */
+  askNetwork(ask: NetworkAsk): Promise<NetworkAnswer> {
+    const channelId = this.host.channelOf(ask.sessionId);
+    if (!channelId || this.stopped) return Promise.resolve("deny");
+    return new Promise<NetworkAnswer>((resolve) => {
+      const key = String(++this.nextKey);
+      const card: NetworkCard = {
+        sessionId: ask.sessionId,
+        channelId,
+        posted: Promise.resolve(null),
+        ask,
+        inTurn: this.host.isTurnRunning?.(ask.sessionId) ?? false,
+        resolve,
+      };
+      card.posted = this.host.track(
+        (async () => {
+          const ping = await this.pingFor(channelId, undefined, this.host.prompterOf(ask.sessionId));
+          const replyTo = this.host.replyTargetOf?.(ask.sessionId) ?? null;
+          const sent = await this.host.rest.send(channelId, {
+            flags: ping ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+            components: this.networkCard(key, card, ping),
+            allowed_mentions: ping ? { parse: [], users: [ping] } : { parse: [] },
+            ...(replyTo ? { message_reference: { message_id: replyTo, fail_if_not_exists: false } } : {}),
+          });
+          this.record(card, sent.id, `net:${key}`);
+          if (card.gone) await this.remove(channelId, sent.id);
+          return sent.id;
+        })().catch((err: unknown) => {
+          this.host.log(`discord: network card failed: ${describe(err)}`);
+          // Nobody can answer a card that never appeared.
+          this.closeNetwork(key, "deny");
+          return null;
+        }),
+      );
+      this.nets.set(key, card);
+    });
+  }
+
+  private networkCard(key: string, card: NetworkCard, ping: string | null): APIMessageTopLevelComponent[] {
+    const set = this.host.emoji();
+    const { host, port } = card.ask;
+    const where = (port === 443 || port === 80 ? host : `${host}:${port}`).replace(/`/g, "");
+    const allow = buttonEmoji(set, "allow");
+    const deny = buttonEmoji(set, "deny");
+    const button = (id: string, label: string, style: ButtonStyle, emoji?: { id?: string; name: string; animated?: boolean }): APIButtonComponent =>
+      ({
+        type: ComponentType.Button,
+        style,
+        label,
+        custom_id: `${NET}${key}:${id}`,
+        ...(emoji ? { emoji } : {}),
+      }) as APIButtonComponent;
+    const head = `${ping ? `<@${ping}> ` : ""}-# network\n**\`${where}\`** wants to connect`;
+    return [
+      textDisplay(`${head}\n-# allowing it for this folder remembers it for \`${shortFolder(card.ask.cwd)}\``),
+      actionRow([
+        button("f", "Allow for this folder", ButtonStyle.Primary, allow),
+        button("t", "Just this turn", ButtonStyle.Secondary),
+        button("d", "Deny", ButtonStyle.Secondary, deny),
+      ]),
+    ];
+  }
+
+  /** A turn ended: the cards its asks left unanswered go (the core denies those asks). */
+  private turnEnded(sessionId: string): void {
+    if (this.host.isTurnRunning?.(sessionId)) return;
+    for (const [key, c] of this.nets) if (c.sessionId === sessionId && c.inTurn) this.closeNetwork(key, "deny");
+  }
+
+  private closeNetwork(key: string, answer: NetworkAnswer): void {
+    const card = this.nets.get(key);
+    if (!card) return;
+    this.nets.delete(key);
+    card.gone = true;
+    card.resolve(answer);
+    void this.host.track(
+      card.posted.then(async (messageId) => {
+        if (messageId) await this.remove(card.channelId, messageId);
+      }),
+    );
+  }
+
+  private async onNetwork(i: APIMessageComponentInteraction, userId: string): Promise<void> {
+    const [key, which] = i.data.custom_id.slice(NET.length).split(":");
+    const card = key ? this.nets.get(key) : undefined;
+    if (!card || !key) return void (await this.ephemeral(i, "-# That's already been answered."));
+    // The person who asked, any friend in the session (friends can grant whatever) and an owner.
+    const allowed = this.host.access.isOwner(userId) || this.level(i, userId, card.sessionId) !== null;
+    if (!allowed) return void (await this.ephemeral(i, "-# Only the person who asked, a friend in this session or the owner can answer this."));
+    const answer: NetworkAnswer | null = which === "f" ? "folder" : which === "t" ? "turn" : which === "d" ? "deny" : null;
+    if (!answer) return void (await this.ephemeral(i, "-# That option is gone."));
+    await this.ack(i);
+    this.closeNetwork(key, answer);
+    if (answer === "folder") {
+      await this.host.rest
+        .send(card.channelId, {
+          flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+          components: [textDisplay(`-# allowed \`${card.ask.host.replace(/`/g, "")}\` for this folder.`)],
+          allowed_mentions: { parse: [] },
+        })
+        .catch((err: unknown) => this.host.log(`discord: network note failed: ${describe(err)}`));
+    }
+  }
+
   // --- background tasks -------------------------------------------------------------------
 
   private addTask(sessionId: string, kind: Task["kind"], id: string, title: string): void {
@@ -517,7 +654,7 @@ export class StatusCards {
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.MessageComponent) {
       const id = i.data.custom_id;
-      return id.startsWith(PERM) || id.startsWith(ASK) || id.startsWith(STOP);
+      return id.startsWith(PERM) || id.startsWith(ASK) || id.startsWith(STOP) || id.startsWith(NET);
     }
     return i.type === InteractionType.ModalSubmit && i.data.custom_id.startsWith(ASK_FORM);
   }
@@ -532,6 +669,7 @@ export class StatusCards {
       if (id.startsWith(PERM)) return await this.onPermission(i, user.id);
       if (id.startsWith(ASK)) return await this.onAsk(i, user.id, displayName(user, i.member));
       if (id.startsWith(STOP)) return await this.onStop(i, user.id);
+      if (id.startsWith(NET)) return await this.onNetwork(i, user.id);
     } catch (err) {
       this.host.log(`discord: card press failed: ${describe(err)}`);
       const m = describe(err).replace(/\s+/g, " ").trim();

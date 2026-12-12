@@ -164,6 +164,20 @@ pub fn output_hidden(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// A console tool run hidden to the end: its exit code and stdout (None if it couldn't start).
+pub fn run_capture_hidden(program: &std::path::Path, args: &[&str]) -> Option<(i32, String)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    Some((out.status.code().unwrap_or(1), String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
 // ---- Registry (HKCU) ----------------------------------------------------------------
 
 fn check(err: WIN32_ERROR) -> std::io::Result<()> {

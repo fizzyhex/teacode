@@ -52,4 +52,18 @@ export interface SandboxControl {
   isTurnRunning(sessionId: string): boolean;
   /** Register who answers a session's network asks (the Discord adapter). Returns an unregister function. */
   setNetworkAsker(asker: NetworkAsker | null): void;
+  /** The live folder network grants (the owner's list in /discord). */
+  listGrants?(): NetworkGrantInfo[];
+  /** Revoke one folder grant; whether there was one. */
+  revokeGrant?(cwd: string, host: string, port: number | null): boolean;
+}
+
+/** A remembered "allow for this folder". */
+export interface NetworkGrantInfo {
+  cwd: string;
+  host: string;
+  /** null: any port. */
+  port: number | null;
+  createdAt: number;
+  lastUsedAt: number;
 }

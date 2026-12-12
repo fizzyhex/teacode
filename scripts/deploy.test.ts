@@ -31,11 +31,12 @@ const health = (commit?: string) =>
 /** Forbidden anywhere in what a deploy sends. */
 const POWER_ACTIONS = /\b(shutdown|reboot|poweroff|logoff|Restart-Computer|Stop-Computer)\b/i;
 
-function fakeRemote(opts: { newCommit?: string; uiRunning?: boolean } = {}) {
+function fakeRemote(opts: { newCommit?: string; uiRunning?: boolean; sandbox?: "installed" | "missing" | "missing-unelevated" } = {}) {
   const steps: string[] = [];
   const scripts: string[] = [];
   const scps: string[][] = [];
   let swapped = false;
+  let sandboxInstalled = opts.sandbox === "installed";
   const exec: ExecRunner = async (argv) => {
     if (argv[0] === "scp") {
       scps.push(argv);
@@ -60,6 +61,12 @@ function fakeRemote(opts: { newCommit?: string; uiRunning?: boolean } = {}) {
     if (script.includes("Start-ScheduledTask -TaskName 'teacode-daemon'")) return steps.push("start"), ok("task\n");
     if (script.includes("make-shortcut.ps1")) return steps.push("shortcut"), ok("shortcut C:\\x\\teacode.lnk dev.teacode.ui\n");
     if (script.includes("explorer.exe")) return steps.push("launch"), ok("5120 1 shortcut\n");
+    if (script.includes("'sandbox' 'install'")) return (sandboxInstalled = true), steps.push("sandbox-install"), ok('{"ok":true,"message":"The sandbox is installed."}\n');
+    if (script.includes("'sandbox' 'status'")) {
+      steps.push("sandbox-status");
+      const elevated = opts.sandbox !== "missing-unelevated";
+      return ok(JSON.stringify({ platform: "win32", installed: sandboxInstalled, outdated: false, elevated, desktopSession: true }) + "\n");
+    }
     if (script.includes("serve-url")) return steps.push("serve-url"), ok("https://coi-sim.tail3129a7.ts.net\n");
     if (script.endsWith(PEERS_SCRIPT)) return steps.push("peers"), ok("cayd-pc dev-4c1f52a8a422 https://cayd-pc.tail3129a7.ts.net\n");
     throw new Error(`unexpected script:\n${script}`);
@@ -106,11 +113,41 @@ describe("stack deploy", () => {
       "launch",
       "serve-url",
       "peers",
+      "sandbox-status",
     ]);
+    expect(r.sandbox).toBe("not installed");
     expect(remote.scps.find((a) => a.includes("-r"))?.at(-1)).toContain("pwa.new");
     for (const s of remote.scripts) expect(s).not.toMatch(POWER_ACTIONS);
     // Nothing reads or writes teacode's home except the peers list, read-only.
     for (const s of remote.scripts.filter((x) => /\.teacode\\|\.chat\\/.test(x))) expect(s).toEndWith(PEERS_SCRIPT);
+  });
+
+  const run = (remote: ReturnType<typeof fakeRemote>, sandbox?: boolean) =>
+    deploy(
+      { alias: "coi-sim", ui: false, sandbox },
+      { exec: remote.exec, artifacts, commit: () => COMMIT, fetchHealth: async () => JSON.parse(health(COMMIT)), sleep: async () => {}, log: () => {} },
+    );
+
+  test("--sandbox installs the sandbox after the swap, and the status is read either way", async () => {
+    const remote = fakeRemote({ sandbox: "missing" });
+    const r = await run(remote, true);
+    expect(remote.steps.filter((s) => s.startsWith("sandbox"))).toEqual(["sandbox-status", "sandbox-install", "sandbox-status"]);
+    expect(remote.steps.indexOf("sandbox-install")).toBeGreaterThan(remote.steps.indexOf("start"));
+    expect(r.sandbox).toBe("installed");
+  });
+
+  test("without --sandbox only the status is read", async () => {
+    const remote = fakeRemote({ sandbox: "missing" });
+    const r = await run(remote);
+    expect(remote.steps.filter((s) => s.startsWith("sandbox"))).toEqual(["sandbox-status"]);
+    expect(r.sandbox).toBe("not installed");
+  });
+
+  test("--sandbox on a remote whose SSH account isn't elevated doesn't try, and says what to do", async () => {
+    const remote = fakeRemote({ sandbox: "missing-unelevated" });
+    const r = await run(remote, true);
+    expect(remote.steps).not.toContain("sandbox-install");
+    expect(r.sandbox).toContain("run `teacode-daemon sandbox install` there once");
   });
 
   test("fails when the daemon comes back without the new commit", async () => {

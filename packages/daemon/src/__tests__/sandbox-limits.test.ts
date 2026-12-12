@@ -258,19 +258,19 @@ describe("the browser in a sandboxed session", () => {
     expect(classifySandboxUrl("https://example.com/a", { allowBlank: true })).toEqual({ ok: true, host: "example.com", port: 443 });
   });
 
-  test("tc browser: file:// refused, an unknown host asks and a denial refuses", async () => {
+  test("tc browser is off in a sandboxed session, whatever the action", async () => {
     const token = await shellToken(boxed);
-    const file = (await (await post(token, "/api/browser", { action: "new", params: { url: "file:///etc/passwd" } })).json()) as { ok: boolean; output: string };
-    expect(file.ok).toBe(false);
-    expect(file.output).toMatch(/file: pages/);
     asks.length = 0;
-    const page = (await (await post(token, "/api/browser", { action: "page", params: { url: "https://unknown.example/x" } })).json()) as { ok: boolean; output: string };
-    expect(page.ok).toBe(false);
-    expect(asks.map((a) => [a.sessionId, a.host, a.port])).toEqual([[boxed, "unknown.example", 443]]);
-    expect(page.output).toMatch(/denied/);
-    // Another session's browser tab isn't its to drive.
-    const foreign = (await (await post(token, "/api/browser", { action: "snapshot", tabId: `${plain}:browser:b-1` })).json()) as { ok: boolean };
-    expect(foreign.ok).toBe(false);
+    for (const body of [
+      { action: "new", params: { url: "https://pypi.org/" } },
+      { action: "page", params: { url: "https://unknown.example/x" } },
+      { action: "snapshot" },
+    ]) {
+      const res = (await (await post(token, "/api/browser", body)).json()) as { ok: boolean; output: string };
+      expect(res.ok).toBe(false);
+      expect(res.output).toMatch(/browser isn't available in a sandboxed session; use web fetch instead/);
+    }
+    expect(asks).toEqual([]);
   });
 
   test("the policy web fetches use: default allowlist open, others asked, unsandboxed sessions untouched", async () => {

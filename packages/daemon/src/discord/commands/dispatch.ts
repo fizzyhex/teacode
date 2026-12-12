@@ -48,6 +48,7 @@ import { routedSession, scopeKindOf, type CommandHost, type Place } from "./host
 import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
 import { chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText } from "./models.ts";
 import { registerCommands } from "./register.ts";
+import { SandboxCommands } from "./sandbox.ts";
 import { ShareCommands } from "./share.ts";
 import { WorkspaceCommands } from "./workspace.ts";
 import { providerGlyph } from "../glyphs.ts";
@@ -142,6 +143,7 @@ export class DiscordCommands {
   private readonly forms = new Map<string, Form>();
   private readonly share: ShareCommands;
   private readonly workspace: WorkspaceCommands;
+  private readonly sandbox: SandboxCommands;
 
   constructor(
     private readonly host: CommandHost,
@@ -149,6 +151,7 @@ export class DiscordCommands {
   ) {
     this.share = new ShareCommands({ host, emoji: () => host.emoji(), now: opts.now });
     this.workspace = new WorkspaceCommands(host);
+    this.sandbox = new SandboxCommands(host);
   }
 
   /** Register the commands with Discord when they changed since last time. */
@@ -159,7 +162,7 @@ export class DiscordCommands {
   /** Whether `handle` takes this interaction (other component presses are the service's). */
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.ApplicationCommandAutocomplete) return true;
-    if (this.share.handles(i) || this.workspace.handles(i)) return true;
+    if (this.share.handles(i) || this.workspace.handles(i) || this.sandbox.handles(i)) return true;
     return i.type === InteractionType.ModalSubmit && i.data.custom_id.startsWith(FORM_PREFIX);
   }
 
@@ -174,6 +177,7 @@ export class DiscordCommands {
       if (i.type === InteractionType.ApplicationCommandAutocomplete) return await this.onAutocomplete(i, where, r);
       // A /workspace panel checks its user's access itself, on every press.
       if (i.type === InteractionType.MessageComponent && this.workspace.handles(i)) return await this.workspace.press(i);
+      if (i.type === InteractionType.MessageComponent && this.sandbox.handles(i)) return await this.sandbox.press(i);
       // View Response works wherever the paste is (anyone who sees it may read it).
       if (i.type === InteractionType.MessageComponent) return await this.share.view(i);
       // Share and /paste need no access, and /paste answers through its own response, bot or not.
@@ -672,6 +676,7 @@ export class DiscordCommands {
       return void (await r.note(`-# Approvals: ${mode === "auto" ? "auto review" : mode}`));
     }
     if (p.group === "models") return this.guestModels(r, p);
+    if (p.group === "sandbox") return this.sandbox.command(r, p);
     if (p.group !== "access") return;
     if (p.sub === "list") {
       const rows = store.listAccess(where.guildId);

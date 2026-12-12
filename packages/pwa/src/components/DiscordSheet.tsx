@@ -15,7 +15,10 @@ import {
   discordSheetOpen,
   discordStatus,
   guestModelKey,
+  revokeSandboxGrant,
+  sandboxGrants,
   setGuestModels,
+  shortFolder,
 } from "../state/discord.ts";
 import { openProseLab } from "../state/prose-lab.ts";
 import { daemonSettings, showToast } from "../state/store.ts";
@@ -192,6 +195,52 @@ function GuestModels() {
   );
 }
 
+/**
+ * The sandbox Discord sessions run in: whether it's ready on this device (else why,
+ * with the command that sets it up) and the hosts allowed for folders, each revocable.
+ */
+function SandboxSection() {
+  const sandbox = discordStatus.value?.sandbox;
+  const grants = sandboxGrants.value;
+  if (!sandbox) return null;
+  return (
+    <section class="mesh-section">
+      <h3 class="mesh-section-label">Sandbox</h3>
+      <div class="mesh-card">
+        <div class="mesh-row">
+          <div class="mesh-row-copy">
+            <div class="mesh-row-title-line">
+              <span class="mesh-row-title">{sandbox.available ? "Ready on this device" : "Not ready on this device"}</span>
+              <span class={sandbox.available ? "mesh-pill mesh-pill-green" : "mesh-pill"}>{sandbox.available ? "On" : "Off"}</span>
+            </div>
+            <div class="mesh-row-sub">
+              {sandbox.available
+                ? "Discord sessions run in it, and friends can't start one outside it."
+                : (sandbox.reason ?? "It can't run here.")}
+            </div>
+          </div>
+        </div>
+        {grants.map((g) => (
+          <div class="mesh-row" key={`${g.cwd}|${g.host}|${g.port ?? ""}`}>
+            <div class="mesh-row-copy">
+              <div class="mesh-row-title">{g.port === null ? g.host : `${g.host}:${g.port}`}</div>
+              <div class="mesh-row-sub" title={g.cwd}>
+                {shortFolder(g.cwd)}
+              </div>
+            </div>
+            <div class="mesh-inline-actions">
+              <button type="button" class="mesh-btn mesh-btn-quiet" onClick={() => void revokeSandboxGrant(g)}>
+                Revoke
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {grants.length === 0 && <p class="discord-lede">No hosts are allowed for folders yet. They appear when someone picks Allow for this folder.</p>}
+    </section>
+  );
+}
+
 /** Off, with the token still stored: turn it on again, or forget the token. */
 function TurnedOff() {
   const status = discordStatus.value;
@@ -273,6 +322,7 @@ export function DiscordSheet() {
             <>
               <Connected />
               <GuestModels />
+              {discordStatus.value?.isHost !== false && <SandboxSection />}
             </>
           ) : !discordStatus.value && discordLoading.value ? (
             <p class="mesh-empty">Loading…</p>
