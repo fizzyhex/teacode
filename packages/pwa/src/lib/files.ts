@@ -59,8 +59,12 @@ export function fileUnavailableFrom(status: number, body: unknown): FileUnavaila
       return "too-large";
     case "missing":
       return "missing";
+    case "unreachable":
+      // A linked device's session, and that device didn't answer this daemon.
+      return "unreachable";
   }
-  return status === 413 ? "too-large" : "missing";
+  if (status === 413) return "too-large";
+  return status >= 500 ? "unreachable" : "missing";
 }
 
 /** What a placeholder says: a short label, and the plain explanation shown on tap or hover. */

@@ -18,6 +18,8 @@ resvg = "0.45"
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Verifies the uBlock Origin Lite download (browser_blocking.rs); file refs for /files (app/session_files.rs).
+sha2 = "0.10"
 # The installer's payload (setup/payload.rs): zlib, already in the tree through image/png.
 flate2 = "1"
 smallvec = "1"
@@ -52,8 +54,6 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Foundat
 # `#[implement]` (the toast activator's COM objects) expands to `windows_core` paths.
 windows-core = "0.62"
 webview2-com = "0.39"
-# Verifies the uBlock Origin Lite download (browser_blocking.rs).
-sha2 = "0.10"
 # System tray. Windows only for now: on Linux tray-icon needs a GTK main loop, which GPUI doesn't run.
 tray-icon = { version = "0.28", default-features = false }
 

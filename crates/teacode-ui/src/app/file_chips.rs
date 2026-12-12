@@ -243,10 +243,22 @@ pub(super) struct FileLook {
     /// session folder, else its repository, else `~/…`, else in full, always
     /// with forward slashes (packages/protocol file-links `displayPath`).
     pub display: String,
+    /// The file is on another machine (a linked device's session): `path` is
+    /// the copy fetched from there, `full` where it is over there.
+    pub remote: bool,
+    /// On another machine, and still being fetched: not known to be gone.
+    pub pending: bool,
+}
+
+impl FileLook {
+    /// Known not to be there (a file still on its way isn't).
+    pub fn gone(&self) -> bool {
+        !self.exists && !self.pending
+    }
 }
 
 /// A path with `.` and `..` folded away, in forward slashes.
-fn lexical_slash(path: &str) -> String {
+pub(super) fn lexical_slash(path: &str) -> String {
     let p = path.replace('\\', "/");
     let (prefix, rest) = match p.strip_prefix('/') {
         Some(rest) => ("/", rest),
@@ -341,6 +353,16 @@ pub(super) fn look_up_file(raw: &str, cwd: Option<&str>, section_path: Option<&s
     look
 }
 
+/// `look_up_file` for a file `session_id`'s transcript names: a session on
+/// another machine (a linked device's) has it fetched from there instead
+/// (see `session_files`), since this disk doesn't hold it.
+pub(super) fn look_up_session_file(session_id: Option<&str>, raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> FileLook {
+    match session_id.filter(|id| super::session_files::is_remote_session(id)) {
+        Some(id) => super::session_files::look_up(id, raw, cwd),
+        None => look_up_file(raw, cwd, section_path),
+    }
+}
+
 /// Drops what's remembered about a file, so the next look reads the disk.
 pub(super) fn forget_file(raw: &str) {
     LOOKS.with(|m| m.borrow_mut().retain(|k, _| k.0 != raw));
@@ -362,7 +384,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
     };
     let missing = |path: PathBuf| {
         let (full, display) = names(&path);
-        FileLook { path, exists: false, dir: false, real_image: false, full, display }
+        FileLook { path, exists: false, dir: false, real_image: false, full, display, remote: false, pending: false }
     };
     if !local {
         return missing(primary);
@@ -381,7 +403,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
             let dir = path.is_dir();
             let real_image = !dir && is_image_extension(&path) && sniff_image(&path);
             let (full, display) = names(&path);
-            FileLook { path, exists: true, dir, real_image, full, display }
+            FileLook { path, exists: true, dir, real_image, full, display, remote: false, pending: false }
         }
         None => missing(primary),
     }
@@ -389,7 +411,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
 
 /// Whether a file's first bytes are a picture's (any format the app shows),
 /// so a `.png` that is really text gets a placeholder, not a broken frame.
-fn sniff_image(path: &Path) -> bool {
+pub(super) fn sniff_image(path: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 512];
     let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
@@ -535,7 +557,7 @@ impl TeaCodeApp {
     pub(super) fn linked_file_menu(&self, link: &LinkAction, url: &str, section_id: Option<&str>) -> Vec<MenuEntry> {
         let Some(target) = file_link_target(url) else { return Vec::new() };
         let (cwd, section_path) = self.link_base(section_id);
-        let look = look_up_file(&target.path, cwd.as_deref(), section_path.as_deref());
+        let look = look_up_session_file(self.active_session_id.as_deref(), &target.path, cwd.as_deref(), section_path.as_deref());
         let mut out = Vec::new();
         if look.exists {
             if look.dir {
@@ -548,7 +570,8 @@ impl TeaCodeApp {
             }
         }
         out.push(item("Copy path", None, MenuAction::CopyText(look.full.clone(), "path")));
-        if look.exists {
+        // A linked device's file has no folder here to show it in.
+        if look.exists && !look.remote {
             out.push(item("Reveal in file explorer", None, MenuAction::RevealInFolder(PathBuf::from(&look.full))));
         }
         out
@@ -566,7 +589,15 @@ impl TeaCodeApp {
         let (cwd, section_path) = self.link_base(section_id.as_deref());
         // Clicking always asks the disk afresh.
         forget_file(&target.path);
-        let look = look_up_file(&target.path, cwd.as_deref(), section_path.as_deref());
+        let session = self.active_session_id.clone();
+        if let Some(id) = session.as_deref() {
+            super::session_files::forget(id, &target.path);
+        }
+        let look = look_up_session_file(session.as_deref(), &target.path, cwd.as_deref(), section_path.as_deref());
+        if look.pending {
+            // On its way from the device that has it; the chip comes alive when it lands.
+            return;
+        }
         if !look.exists {
             self.toast(FileUnavailable::Missing.detail(), false, cx);
             cx.notify();

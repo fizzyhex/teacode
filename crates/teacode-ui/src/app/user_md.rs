@@ -85,7 +85,7 @@ impl TeaCodeApp {
                 continue;
             }
             let at = crate::input::file_token_lines(text, &r, &label);
-            let look = file_chips::look_up_file(&file.path, cwd, None);
+            let look = file_chips::look_up_session_file(self.active_session_id.as_deref(), &file.path, cwd, None);
             out.push((
                 r,
                 PillSpan {
@@ -99,8 +99,8 @@ impl TeaCodeApp {
                         image: file_chips::is_image_name(&file.path),
                     },
                     tip: Some(look.path.to_string_lossy().into_owned()),
-                    tip_hint: (!look.exists).then(|| file_chips::FileUnavailable::Missing.label()),
-                    missing: !look.exists,
+                    tip_hint: look.gone().then(|| file_chips::FileUnavailable::Missing.label()),
+                    missing: look.gone(),
                 },
             ));
         }

@@ -274,6 +274,24 @@ export class PeerLink {
     });
   }
 
+  /**
+   * An HTTP request to the peer's daemon (e.g. `/files/<id>/<ref>`), signed in
+   * with the same token as the link, at the address the link's WebSocket uses.
+   */
+  fetchHttp(path: string, init: { method?: string; signal?: AbortSignal } = {}): Promise<Response> {
+    if (!this.isOpen) {
+      return Promise.reject(new Error(`${this.identity?.deviceName ?? "The linked device"} is offline.`));
+    }
+    const target = (this.opts.connector ?? defaultConnector)(this.opts.url);
+    const base = target.wsUrl.replace(/^ws/i, "http").replace(/\/ws$/, "");
+    return fetch(`${base}${path}`, {
+      method: init.method ?? "GET",
+      headers: { ...target.headers, Authorization: `Bearer ${this.opts.token}` },
+      signal: init.signal ?? AbortSignal.timeout(this.opts.callTimeoutMs ?? 30_000),
+      redirect: "manual",
+    });
+  }
+
   call<T = unknown>(method: RpcMethodName, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
     const sock = this.sock;
     if (!sock || this.status !== "open") {

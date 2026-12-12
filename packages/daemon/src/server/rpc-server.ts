@@ -80,7 +80,9 @@ import { tokensEqual } from "../auth/tokens.ts";
 import {
   isWebSocketUpgrade,
   notFound,
+  peerFileRequest,
   PwaAssets,
+  relayPeerFile,
   serveMedia,
   serveSessionFile,
   withSecurityHeaders,
@@ -737,7 +739,26 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
 
     if (url.pathname.startsWith("/files/")) {
-      return serveSessionFile(req, url.pathname, {
+      // A linked device's session (`/files/@<device>/<id>/<ref>`, the id
+      // URL-encoded or not): that device's transcript names the file and its
+      // disk holds it, so it answers. Peer sessions are the owner's alone.
+      const peer = peerFileRequest(url.pathname, this.device.id);
+      if (peer?.deviceId) {
+        const principal = this.principalForToken(bearerToken(req), gateway);
+        if (principal?.kind !== "owner") {
+          return principal ? notFound() : new Response("Sign in to see this file.", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+        }
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+        }
+        server.timeout(req, 0);
+        const res = await this.mesh.fetchPeerFile(peer.deviceId, peer.sessionId, peer.ref, req.method);
+        if (!res) {
+          return Response.json({ reason: "unreachable" }, { status: 502, headers: { "Cache-Control": "no-store" } });
+        }
+        return relayPeerFile(res);
+      }
+      return serveSessionFile(req, peer ? `/files/${peer.sessionId}/${peer.ref}` : url.pathname, {
         source: { transcript: (sessionId) => this.fileTranscript(sessionId) },
         principal: this.principalForToken(bearerToken(req), gateway),
         onlySession,

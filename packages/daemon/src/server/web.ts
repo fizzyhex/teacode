@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpa
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_APP_ICON, appIconId, appIconIsTransparent, type Principal } from "@teacode/protocol";
+import { DEFAULT_APP_ICON, appIconId, appIconIsTransparent, localizeSessionRef, type Principal } from "@teacode/protocol";
 import {
   fileLinkPath,
   fileRefId,
@@ -809,6 +809,49 @@ export async function serveSessionFile(
   } finally {
     if (!handedOff) closeSync(fd);
   }
+}
+
+/**
+ * A `/files/` request for a namespaced session id (`@<deviceId>/<id>`, as
+ * written or URL-encoded): where it goes. `deviceId` null: this device's own
+ * session (`@<self>/<id>`). Null for anything else (a plain id, or no match).
+ */
+export function peerFileRequest(
+  pathname: string,
+  selfDeviceId: string,
+): { deviceId: string | null; sessionId: string; ref: string } | null {
+  const m = /^\/files\/(.+)\/([0-9a-f]{32})$/.exec(pathname);
+  if (!m) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(m[1]!);
+  } catch {
+    return null;
+  }
+  if (!id.startsWith("@")) return null;
+  const ref = localizeSessionRef(id, selfDeviceId);
+  return ref ? { deviceId: ref.deviceId, sessionId: ref.sessionId, ref: m[2]! } : null;
+}
+
+/** Headers of a linked device's /files answer passed on as they are. */
+const RELAYED_FILE_HEADERS = ["Content-Type", "Content-Length", "Content-Disposition", FILE_REFUSAL_HEADER];
+
+/** A linked device's /files answer, as this daemon's own: its status, body and file headers, and our policy headers. */
+export function relayPeerFile(res: Response): Response {
+  const headers = new Headers({
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": `${CONTENT_SECURITY_POLICY}; sandbox`,
+  });
+  for (const name of RELAYED_FILE_HEADERS) {
+    const v = res.headers.get(name);
+    if (v !== null) headers.set(name, v);
+  }
+  // A redirect (or anything else unexpected) is not passed on.
+  if (res.status >= 300 && res.status < 400) {
+    void res.body?.cancel().catch(() => {});
+    return Response.json({ reason: "missing" }, { status: 404, headers: { "Cache-Control": "no-store", [FILE_REFUSAL_HEADER]: "missing" } });
+  }
+  return new Response(res.body, { status: res.status, headers });
 }
 
 /** A folder as written and, when it exists, as the filesystem knows it. */

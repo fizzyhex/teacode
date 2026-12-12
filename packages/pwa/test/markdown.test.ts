@@ -10,6 +10,7 @@ import {
   fileUnavailableCopy,
   fileUnavailableFrom,
   probeSessionFile,
+  sessionFileUrl,
   type FileUnavailable,
 } from "../src/lib/files.ts";
 
@@ -26,6 +27,14 @@ describe("files the daemon won't hand out", () => {
     expect(fileUnavailableFrom(413, null)).toBe("too-large");
     expect(fileUnavailableFrom(404, null)).toBe("missing");
     expect(fileUnavailableFrom(403, { reason: 42 })).toBe("missing");
+    // A linked device's session whose device didn't answer.
+    expect(fileUnavailableFrom(502, { reason: "unreachable" })).toBe("unreachable");
+    expect(fileUnavailableFrom(502, null)).toBe("unreachable");
+  });
+
+  test("a linked device's session asks this daemon by its namespaced id, URL-encoded", () => {
+    const url = sessionFileUrl("@dev-coi/90f067f4", "./fish.svg")!;
+    expect(url.endsWith(`/files/%40dev-coi%2F90f067f4/${fileRefId("./fish.svg")}`)).toBe(true);
   });
 
   test("every reason has its own plain explanation", () => {

@@ -122,6 +122,7 @@ mod svg_stream;
 mod run_on;
 mod running_tasks;
 mod schedules;
+mod session_files;
 mod session_perf;
 mod session_removal;
 mod session_rename;
@@ -1151,6 +1152,7 @@ pub struct TeaCodeApp {
 
 impl TeaCodeApp {
     pub fn new(daemon_url: String, cx: &mut Context<Self>) -> Self {
+        session_files::set_daemon_url(&daemon_url);
         let (client, rx) = DaemonClient::spawn(daemon_url);
 
         let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
@@ -1575,6 +1577,10 @@ impl TeaCodeApp {
                     app.handle_inbox(msg, cx);
                 }
                 if app.drain_browser_ipc(cx) {
+                    changed = true;
+                }
+                // A linked device's file a reply names has landed.
+                if session_files::take_changed() {
                     changed = true;
                 }
                 if changed {
@@ -4770,7 +4776,8 @@ impl TeaCodeApp {
         let text = self.selection.borrow().block_text(&key)?;
         // Flattened as drawn: a path chip's label depends on what the disk says.
         let (cwd, section_path) = self.link_base(Some(sec_id));
-        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_file(&t.path, cwd.as_deref(), section_path.as_deref()));
+        let session = self.active_session_id.as_deref();
+        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_session_file(session, &t.path, cwd.as_deref(), section_path.as_deref()));
         // Find the block whose flattened text matches, then index its links.
         for block in parse_markdown(&content, false) {
             for spans in block.span_runs() {
@@ -6511,7 +6518,8 @@ impl TeaCodeApp {
     fn rich_text(&self, key: String, group: u8, spans: &[InlineSpan], cx: &mut Context<Self>) -> AnyElement {
         let section_id = section_id_from_key(&key);
         let (cwd, section_path) = self.link_base(section_id.as_deref());
-        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_file(&t.path, cwd.as_deref(), section_path.as_deref()));
+        let session = self.active_session_id.as_deref();
+        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_session_file(session, &t.path, cwd.as_deref(), section_path.as_deref()));
         let rich = rich_from_inlines_with(spans, &look);
         let (chips, dashed): (Vec<_>, Vec<_>) = rich.chips.into_iter().map(|(r, c, d)| ((r, c), d)).unzip();
         let icons = rich
@@ -6603,7 +6611,7 @@ impl TeaCodeApp {
         for block in blocks.iter() {
             if let MdBlock::Image { src, .. } = block {
                 if let Some(t) = file_chips::image_src_target(src) {
-                    let look = file_chips::look_up_file(&t.path, cwd, Some(section_path));
+                    let look = file_chips::look_up_session_file(Some(session_id), &t.path, cwd, Some(section_path));
                     seen_image_paths.insert(normalize_path_cmp(&look.path.to_string_lossy()));
                 }
             }
@@ -6721,7 +6729,7 @@ impl TeaCodeApp {
                 for (lidx, (label, url)) in linked.into_iter().enumerate() {
                     // Missing files say so on their chip; no preview for them.
                     let Some(target) = file_chips::file_link_target(&url) else { continue };
-                    let look = file_chips::look_up_file(&target.path, cwd, Some(section_path));
+                    let look = file_chips::look_up_session_file(Some(session_id), &target.path, cwd, Some(section_path));
                     if !look.exists || look.dir || !is_image_extension(&look.path) {
                         continue;
                     }
@@ -7599,7 +7607,7 @@ impl TeaCodeApp {
             .and_then(|d| d.folder())
             .or_else(|| self.active_detail().and_then(|d| d.folder()));
         let target = file_chips::image_src_target(src);
-        let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
+        let look = target.as_ref().map(|t| file_chips::look_up_session_file(Some(session_id), &t.path, cwd, Some(section_path)));
         let card_name = || {
             if !alt.is_empty() {
                 alt.to_string()
@@ -7607,6 +7615,14 @@ impl TeaCodeApp {
                 target.as_ref().map(|t| file_chips::file_base_name(&t.path)).unwrap_or_else(|| src.to_string())
             }
         };
+        // A picture still on its way from the linked device that has it: its name, quietly, until it lands.
+        if look.as_ref().is_some_and(|l| l.pending) {
+            return div()
+                .text_size(px(12.5))
+                .text_color(colors::TEXT_MUTED())
+                .child(card_name())
+                .into_any_element();
+        }
         // A local picture that isn't there, or isn't a picture: a quiet card that says so.
         if let Some(look) = look.as_ref().filter(|l| !l.dir) {
             let reason = if !look.exists {
@@ -8227,8 +8243,8 @@ impl TeaCodeApp {
             if crate::util::is_non_local_path(&file.path) {
                 continue;
             }
-            let look = file_chips::look_up_file(&file.path, cwd, None);
-            let accent = if look.exists { gpui::rgb(0xffffff) } else { colors::TEXT_MUTED() };
+            let look = file_chips::look_up_session_file(self.active_session_id.as_deref(), &file.path, cwd, None);
+            let accent = if !look.gone() { gpui::rgb(0xffffff) } else { colors::TEXT_MUTED() };
             text.push_str(&src[last..r.start]);
             last = r.end;
             let start = text.len();
@@ -8258,8 +8274,8 @@ impl TeaCodeApp {
                 suffix,
                 link: Some(LinkAction::OpenFile(PathBuf::from(&file.path), at.map(|(_, l)| l))),
                 icon: Some((icon_r, glyph)),
-                missing: !look.exists,
-                tip: Some((tip, (!look.exists).then_some(file_chips::FileUnavailable::Missing.label()))),
+                missing: look.gone(),
+                tip: Some((tip, look.gone().then_some(file_chips::FileUnavailable::Missing.label()))),
             });
         }
         text.push_str(&src[last..]);
@@ -14728,7 +14744,7 @@ fn flatten_inlines(
             InlineSpan::WebLink { label, url } => {
                 if let Some(target) = file_chips::file_link_target(url) {
                     let look = files(&target);
-                    let muted = look.as_ref().is_some_and(|l| !l.exists);
+                    let muted = look.as_ref().is_some_and(|l| l.gone());
                     let (name, suffix) = file_chips::chip_label(label, &target, look.as_ref().map(|l| l.display.as_str()));
                     let icon = if look.as_ref().is_some_and(|l| l.dir) || (look.is_none() && target.path.ends_with(['/', '\\'])) {
                         Icon::Folder

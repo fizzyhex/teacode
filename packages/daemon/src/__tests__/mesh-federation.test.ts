@@ -32,6 +32,7 @@ import { daemonIdentity } from "../mesh/device-identity.ts";
 import type { PeerConnector } from "../mesh/peer-link.ts";
 import { matchSshAlias, parseSshConfig, parseTailnet } from "../mesh/peer-discovery.ts";
 import { parseRemoteProvider, toRemoteRows } from "../mesh/remote-models.ts";
+import { fileRefId } from "@teacode/protocol/file-links";
 import { fakeTailnetState, type FakeNode } from "./fixtures/tailnet.ts";
 import { rpcErrorCode, sleep, TestClient } from "./support/rpc-client.ts";
 
@@ -941,6 +942,49 @@ describe("path chips on a linked device", () => {
     // Alpha's own disk has no such session: a plain id is still alpha's.
     expect(await rpcErrorCode(a.owner.call("files.stat", { sessionId: session.id, paths: ["notes.txt"] }))).toBe(-32000);
     expect(await rpcErrorCode(a.owner.call("files.stat", { sessionId: "@dev-nowhere/abc", paths: [] }))).toBe(-32000);
+  });
+
+  test("/files for a peer session is answered by that device, so its pictures show here", async () => {
+    // A Discord-made sandboxed session on coi-sim embeds `![fish](./fish.svg)`; the desktop
+    // and the phone app on another device ask their own daemon, which only knew its own disk.
+    const [a, b] = await linkedPair();
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4"/></svg>';
+    await writeFile(join(b.root, "fish.svg"), svg);
+    const session = await b.owner.call<SessionSummary>("session.create", { cwd: b.root });
+    // The transcript names the picture by a path relative to the session's folder.
+    const files = [{ label: "fish.svg", path: "./fish.svg" }];
+    await b.owner.call("chat.send", { sessionId: session.id, text: "see this", files, mentions: [] });
+    const ref = fileRefId("./fish.svg");
+    const ns = `@${b.id}/${session.id}`;
+    const ownerToken = a.server.access.getOwnerToken();
+    const httpOf = (d: Daemon) => d.url.replace(/^ws/, "http").replace(/\/ws$/, "");
+    const get = (path: string, token = ownerToken, method = "GET", d = a) =>
+      fetch(`${httpOf(d)}${path}`, { method, headers: { Authorization: `Bearer ${token}` } });
+
+    // Beta serves it itself; alpha had answered a plain 404 for the namespaced id.
+    await waitFor(async () => (await get(`/files/${session.id}/${ref}`, b.server.access.getOwnerToken(), "GET", b)).ok);
+
+    // Through alpha, by the namespaced id, URL-encoded (the PWA) or as written.
+    for (const id of [encodeURIComponent(ns), ns]) {
+      const res = await get(`/files/${id}/${ref}`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(svg);
+      const head = await get(`/files/${id}/${ref}`, ownerToken, "HEAD");
+      expect(head.status).toBe(200);
+    }
+    // A file the transcript doesn't name: beta's refusal, passed on with its reason.
+    const missing = await get(`/files/${encodeURIComponent(ns)}/${fileRefId("./other.svg")}`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ reason: "missing" });
+    // No token: sign in. A guest of a local session never reaches a peer's files.
+    expect((await get(`/files/${encodeURIComponent(ns)}/${ref}`, "")).status).toBe(401);
+    const mine = await a.owner.call<SessionSummary>("session.create", {});
+    const { token: guest } = await a.owner.call<{ token: string }>("invite.create", { sessionId: mine.id, level: "drive" });
+    expect((await get(`/files/${encodeURIComponent(ns)}/${ref}`, guest)).status).toBe(404);
+    // An unlinked device: unreachable.
+    const gone = await get(`/files/${encodeURIComponent(`@dev-nowhere/${session.id}`)}/${ref}`);
+    expect(gone.status).toBe(502);
+    expect(await gone.json()).toEqual({ reason: "unreachable" });
   });
 });
 

@@ -812,6 +812,26 @@ export class MeshService {
     return mapped;
   }
 
+  /**
+   * `/files/<sessionId>/<ref>` of a session on a linked peer, asked of that
+   * peer (its transcript names the file, its disk holds it). The peer's answer,
+   * refusals included, is passed on as it is; null when the peer can't be reached.
+   */
+  async fetchPeerFile(
+    deviceId: string,
+    sessionId: string,
+    ref: string,
+    method: "GET" | "HEAD",
+  ): Promise<Response | null> {
+    const link = this.store.get(deviceId) ? this.links.get(deviceId) : undefined;
+    if (!link?.isOpen || !SAFE_ID_RE.test(sessionId) || !/^[0-9a-f]{32}$/.test(ref)) return null;
+    try {
+      return await link.fetchHttp(`/files/${sessionId}/${ref}`, { method, signal: AbortSignal.timeout(300_000) });
+    } catch {
+      return null;
+    }
+  }
+
   /** A peer's event, re-emitted here with the namespaced session id. */
   private relay(deviceId: string, ev: DaemonEvent): void {
     if (ev.type === "models.updated") {
