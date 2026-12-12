@@ -183,6 +183,10 @@ export const METHOD_RULES = {
   "proseLab.run": owner,
   "proseLab.preview": owner,
   "proseLab.discard": owner,
+  // Fine Tune's pairs quote sessions' whole prompts: the owner's alone.
+  "finetune.list": owner,
+  "finetune.review": owner,
+  "finetune.export": owner,
 
   // Tips run commands on this machine when accepted: the owner's alone.
   "tips.list": owner,

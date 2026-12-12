@@ -1,6 +1,8 @@
 import type { Server, ServerWebSocket } from "bun";
 import { randomUUID } from "node:crypto";
 import { hostname as osHostname, release as osRelease } from "node:os";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   PROTOCOL_VERSION,
@@ -16,6 +18,9 @@ import {
   type DeviceInfo,
   type DaemonSettingsInfo,
   type FileSearchResult,
+  type FineTuneExportResult,
+  type FineTuneListResult,
+  type FineTuneStatus,
   type InviteInfo,
   type MediaAttachmentInput,
   type PairingCode,
@@ -70,6 +75,9 @@ import { DiscordService, type DiscordServiceOptions } from "../discord/service.t
 import { DISCORD_AUTHOR_PREFIX } from "../discord/access.ts";
 import { DiscordProxy } from "../discord/proxy/index.ts";
 import { ProseLab, type ProseLabOptions } from "../discord/prose-lab.ts";
+import { FineTuneStore } from "../finetune/store.ts";
+import { exportFileName, exportJsonl } from "../finetune/export.ts";
+import { pairInfo } from "../finetune/info.ts";
 import { DiscordAutomations, type DiscordAutomationsOptions } from "../discord/automations/index.ts";
 import { mayRespond } from "../models/native/permissions.ts";
 import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
@@ -270,6 +278,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   /** Agents' Discord access (`tc discord`, `/api/discord/*`): turn caps, permission mirroring, per-turn cards. */
   readonly discordProxy: DiscordProxy;
   readonly proseLab: ProseLab;
+  /** Fine Tune's pairs, opened on first use (`<home>/finetune.db`). */
+  private fineTuneDb: FineTuneStore | null = null;
   private detachDiscordProxy: (() => void) | null = null;
   /** Discord automations: scripts on gateway events or cron, under the grant their card approved. */
   readonly discordAutomations: DiscordAutomations;
@@ -504,6 +514,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       denyRoots: [this.home],
       inviteLabel: (inviteId) => this.access.getInvite(inviteId)?.label,
       settingsChanged: () => this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) }),
+      fineTune: () => this.fineTune,
     });
     this.detachDiscordProxy = this.discordProxy.attach();
     void this.proseLab.start().catch((err: unknown) => console.warn(`prose lab: cleanup failed: ${String(err)}`));
@@ -1468,6 +1479,15 @@ export class DaemonRpcServer implements UiCommandRouter {
     };
   }
 
+  /** `<home>/finetune.db`, opened on first use. */
+  private get fineTune(): FineTuneStore {
+    if (!this.fineTuneDb) {
+      mkdirSync(this.home, { recursive: true });
+      this.fineTuneDb = new FineTuneStore(join(this.home, "finetune.db"));
+    }
+    return this.fineTuneDb;
+  }
+
   private async dispatchRpc(
     ws: ServerWebSocket<ClientState>,
     method: RpcMethodName,
@@ -2035,6 +2055,29 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
         return this.discord.statusWithSandbox(status);
       }
+      case "finetune.list": {
+        const statuses = (params.status as FineTuneStatus[] | undefined) ?? ["pending", "accepted", "dropped"];
+        const model = typeof params.model === "string" && params.model ? params.model : undefined;
+        const db = this.fineTune;
+        return { pairs: db.list({ status: statuses, ...(model ? { model } : {}) }).map(pairInfo), ...db.summary() } satisfies FineTuneListResult;
+      }
+      case "finetune.review": {
+        const rec = this.fineTune.review(params.id as string, params.action as "keep" | "drop", {
+          ...(typeof params.chosen === "string" ? { chosen: params.chosen } : {}),
+          by: principal?.deviceId ? `device:${principal.deviceId}` : "owner",
+        });
+        await this.discord.fineTuneReviewed(rec);
+        return pairInfo(rec);
+      }
+      case "finetune.export": {
+        const model = typeof params.model === "string" && params.model ? params.model : undefined;
+        const out = exportJsonl(this.fineTune, {
+          ...(model ? { model } : {}),
+          includeThinking: params.includeThinking === true,
+          dropToolSteps: params.dropToolSteps === true,
+        });
+        return { ...out, fileName: exportFileName(model) } satisfies FineTuneExportResult;
+      }
       case "proseLab.get":
         return this.proseLab.get();
       case "proseLab.save":
@@ -2229,6 +2272,8 @@ export class DaemonRpcServer implements UiCommandRouter {
     await this.detachDiscord?.().catch(() => {});
     this.detachDiscord = null;
     this.discordAutomations.close();
+    this.fineTuneDb?.close();
+    this.fineTuneDb = null;
     this.unsubscribeEngine?.();
     this.unsubscribeEngine = null;
     this.engine.setUiCommandRouter(null);

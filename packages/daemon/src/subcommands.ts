@@ -26,6 +26,8 @@ import { writeSettings } from "./storage/settings.ts";
  *   available-to-devices on|off    keep the daemon served on the tailnet from startup
  *   serve-url                      print the tailnet URL this daemon is served at (exit 1 if none)
  *   update <version>               download that release's setup and open it (the update tip)
+ *   finetune export [--model <provider/id>] [--out <file>] [--thinking] [--no-tool-steps]
+ *                                  Fine Tune's accepted pairs as TRL DPO JSONL (finetune/export.ts)
  */
 export const SUBCOMMANDS = [
   "--version",
@@ -38,6 +40,7 @@ export const SUBCOMMANDS = [
   "available-to-devices",
   "serve-url",
   "update",
+  "finetune",
 ] as const;
 
 export const SUBCOMMAND_HELP = `teacode-daemon [subcommand]
@@ -54,7 +57,9 @@ With no subcommand, runs the daemon (TEACODE_PORT, TEACODE_HOME, TEACODE_PWA_DIR
   mint-device --name <name>      add an owner device for linking; prints {token, deviceId, identity}
   available-to-devices on|off    serve on the tailnet from startup
   serve-url                      print the tailnet URL this daemon is served at
-  update <version>               download that teacode release and open its installer`;
+  update <version>               download that teacode release and open its installer
+  finetune export [--model <provider/id>] [--out <file>] [--thinking] [--no-tool-steps]
+                                 write Fine Tune's accepted pairs as TRL DPO JSONL (stdout without --out)`;
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
@@ -145,6 +150,11 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
         return true;
       }
       console.log(publicHost(record.dnsName.replace(/\.$/, ""), record.httpsPort).origin);
+      return true;
+    }
+    case "finetune": {
+      const { runFineTuneCommand } = await import("./finetune/cli.ts");
+      process.exitCode = runFineTuneCommand(rest, teacodeHome());
       return true;
     }
     default:

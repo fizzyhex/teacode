@@ -71,6 +71,10 @@ export class DiscordRest {
     }) as Promise<APIMessage>;
   }
 
+  message(channelId: string, messageId: string): Promise<APIMessage> {
+    return this.rest.get(Routes.channelMessage(channelId, messageId)) as Promise<APIMessage>;
+  }
+
   /** Replace a message's content or components (status cards). */
   edit(channelId: string, messageId: string, body: Record<string, unknown>): Promise<APIMessage> {
     return this.rest.patch(Routes.channelMessage(channelId, messageId), { body }) as Promise<APIMessage>;

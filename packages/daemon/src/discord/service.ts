@@ -43,6 +43,7 @@ import { postChunks, shortReplyLines } from "./chunks.ts";
 import { planAnswer } from "./commands/answer-target.ts";
 import { DiscordCommands } from "./commands/dispatch.ts";
 import type { CommandHost, SubmitOptions } from "./commands/host.ts";
+import type { FineTuneRecord, FineTuneStore } from "../finetune/store.ts";
 import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedText } from "./commands/models.ts";
 
 /** How long after turn.finished the answer waits, so late section writes (file watcher) land. */
@@ -94,6 +95,8 @@ export interface DiscordAttachDeps {
   settingsChanged?: () => void;
   /** The sandbox core: every session this adapter makes runs in it. Absent: nothing can run (fails closed). */
   sandbox?: SandboxControl;
+  /** Fine Tune's pairs (`<home>/finetune.db`): "Apps → Fine Tune" saves there. */
+  fineTune?: () => FineTuneStore;
 }
 
 /** Why no session could be made or used: told to the user as a quiet note. */
@@ -370,6 +373,15 @@ export class DiscordService {
     writeSettings(this.opts.home, { discord: undefined });
     await this.restart();
     return this.status();
+  }
+
+  /** The owner reviewed a Fine Tune pair: its answer's shown rewrite follows (dropped: off; edited: as edited). */
+  async fineTuneReviewed(rec: FineTuneRecord): Promise<void> {
+    const r = this.running;
+    if (!r) return;
+    await this.track(r.commands.fineTune.reviewed(rec)).catch((err: unknown) =>
+      this.log(`discord: fine tune: updating the answer failed: ${describe(err)}`),
+    );
   }
 
   /** `setAuthorAccessCheck` for `discord:<id>` guests. Off: none of them may act. */
@@ -978,6 +990,7 @@ export class DiscordService {
       setGuestModels: (keys) => void this.setGuestModels(keys),
       submit: (opts) => this.submit(running(), opts),
       images: (list) => this.images(list),
+      fineTune: () => this.deps?.fineTune?.() ?? null,
       log: (msg) => this.log(msg),
     };
   }

@@ -29,6 +29,7 @@ import {
   setLabSettings,
   setProseDraft,
 } from "../state/prose-lab.ts";
+import { FineTuneReview } from "./FineTuneReview.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -549,8 +550,12 @@ function Conversation() {
   );
 }
 
-/** `#prose-lab`: the Discord writing guide (prose.md) on the left, a simulated channel on the right. Owner only. */
+/**
+ * `#prose-lab`: the Discord writing guide (prose.md) on the left, a simulated channel on the right;
+ * its Fine Tune tab reviews the rewrites sent from Discord. Owner only.
+ */
 export function ProseLab() {
+  const [tab, setTab] = useState<"guide" | "finetune">("guide");
   useEffect(() => {
     void loadProseLab();
     const onKey = (e: KeyboardEvent) => {
@@ -569,13 +574,25 @@ export function ProseLab() {
           <Icon name="arrow-left" />
         </button>
         <h1 class="lab-title">Prose lab</h1>
-        <span class="lab-sub">Try the Discord writing guide on real turns</span>
+        <span class="lab-sub">{tab === "guide" ? "Try the Discord writing guide on real turns" : "Better answers sent from Discord, for DPO"}</span>
+        <span class="lab-toolbar-end" role="tablist">
+          <button type="button" role="tab" aria-selected={tab === "guide"} class={tab === "guide" ? "lab-link lab-link-on" : "lab-link"} onClick={() => setTab("guide")}>
+            Guide
+          </button>
+          <button type="button" role="tab" aria-selected={tab === "finetune"} class={tab === "finetune" ? "lab-link lab-link-on" : "lab-link"} onClick={() => setTab("finetune")}>
+            Fine Tune
+          </button>
+        </span>
       </header>
       {labError.value && <p class="mesh-error-text lab-banner">{labError.value}</p>}
-      <div class="lab-panes">
-        <Editor />
-        <Conversation />
-      </div>
+      {tab === "guide" ? (
+        <div class="lab-panes">
+          <Editor />
+          <Conversation />
+        </div>
+      ) : (
+        <FineTuneReview />
+      )}
     </div>
   );
 }

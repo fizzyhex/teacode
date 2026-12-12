@@ -12,6 +12,7 @@ import type { DiscordRest } from "../rest.ts";
 import type { MentionNames } from "../router.ts";
 import type { ThreadOffer } from "../thread-choice.ts";
 import type { DiscordStore, ScopeKind, ScopeRow } from "../store.ts";
+import type { FineTuneStore } from "../../finetune/store.ts";
 
 export interface SubmitOptions {
   sessionId: string;
@@ -63,6 +64,8 @@ export interface CommandHost {
     listGrants(): NetworkGrantInfo[];
     revokeGrant(cwd: string, host: string, port: number | null): boolean;
   };
+  /** Fine Tune's pairs (`<home>/finetune.db`); null where the daemon didn't give one. */
+  fineTune(): FineTuneStore | null;
   /** Image attachments, downloaded for the session's media. */
   images(attachments: readonly APIAttachment[]): Promise<MediaAttachmentInput[]>;
   log(msg: string): void;

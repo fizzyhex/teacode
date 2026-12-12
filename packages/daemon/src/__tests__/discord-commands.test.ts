@@ -289,7 +289,7 @@ describe("registration", () => {
     const c = await configured();
     const put = await until(() => fake.callsTo("PUT", "/applications/555/commands")[0], "commands registered");
     const body = put.body as Record<string, any>[];
-    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "workspace", "paste", "Reply", "Share"]);
+    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "workspace", "paste", "Reply", "Share", "Fine Tune"]);
     for (const cmd of body) {
       expect(cmd.integration_types).toEqual([0, 1]);
       // /paste answers through its own response: group DMs too.
@@ -297,6 +297,7 @@ describe("registration", () => {
     }
     expect(body.find((x) => x.name === "Share")).toMatchObject({ type: 3 });
     expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
+    expect(body.find((x) => x.name === "Fine Tune")).toMatchObject({ type: 3 });
     const session = body.find((x) => x.name === "session")!;
     expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "sandbox", "resume"]);
     const prompt = body.find((x) => x.name === "prompt")!;

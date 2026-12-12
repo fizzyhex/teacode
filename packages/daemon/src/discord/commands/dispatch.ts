@@ -52,6 +52,7 @@ import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels
 import { registerCommands } from "./register.ts";
 import { SandboxCommands } from "./sandbox.ts";
 import { ShareCommands } from "./share.ts";
+import { FineTuneCommands } from "./finetune.ts";
 import { WorkspaceCommands } from "./workspace.ts";
 import { providerGlyph } from "../glyphs.ts";
 import type { HeldPrompt } from "../thread-choice.ts";
@@ -149,6 +150,8 @@ const errorText = (err: unknown): string => {
 export class DiscordCommands {
   private readonly forms = new Map<string, Form>();
   private readonly share: ShareCommands;
+  /** "Apps → Fine Tune" (finetune.ts); the service tells it about the owner's reviews. */
+  readonly fineTune: FineTuneCommands;
   private readonly workspace: WorkspaceCommands;
   private readonly sandbox: SandboxCommands;
 
@@ -157,6 +160,7 @@ export class DiscordCommands {
     private readonly opts: CommandsOptions = {},
   ) {
     this.share = new ShareCommands({ host, emoji: () => host.emoji(), now: opts.now });
+    this.fineTune = new FineTuneCommands({ host, store: () => host.fineTune(), now: opts.now });
     this.workspace = new WorkspaceCommands(host);
     this.sandbox = new SandboxCommands(host);
   }
@@ -170,7 +174,7 @@ export class DiscordCommands {
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.ApplicationCommandAutocomplete) return true;
     if (this.share.handles(i) || this.workspace.handles(i) || this.sandbox.handles(i)) return true;
-    return i.type === InteractionType.ModalSubmit && i.data.custom_id.startsWith(FORM_PREFIX);
+    return i.type === InteractionType.ModalSubmit && (i.data.custom_id.startsWith(FORM_PREFIX) || this.fineTune.handles(i.data.custom_id));
   }
 
   async handle(i: APIInteraction): Promise<void> {
@@ -201,10 +205,16 @@ export class DiscordCommands {
         return;
       }
       const speaker = this.host.access.speaker(where.user, where.guildId, where.member);
+      if (i.type === InteractionType.ModalSubmit && this.fineTune.handles(i.data.custom_id)) {
+        const need = catalogCommand("Fine Tune").level;
+        if (!speaker || !meetsLevel(commandLevel(speaker.level), need)) return void (await r.note(refusal(commandLevel(speaker?.level), need)));
+        r.armDefer(true);
+        return await this.fineTune.submit(i, where, speaker, r);
+      }
       if (i.type === InteractionType.ModalSubmit) return await this.onForm(i, where, speaker, r);
       if (i.type !== InteractionType.ApplicationCommand) return;
-      // /prompt and /thread answer at once with their public echo (or a form); the rest may take a while.
-      if (i.data.name !== "prompt" && i.data.name !== "thread") r.armDefer(true);
+      // /prompt and /thread answer at once with their public echo (or a form), Fine Tune with its form; the rest may take a while.
+      if (i.data.name !== "prompt" && i.data.name !== "thread" && i.data.name !== "Fine Tune") r.armDefer(true);
       await this.onCommand(i, where, speaker, r);
     } catch (err) {
       this.host.log(`discord: command failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -218,6 +228,7 @@ export class DiscordCommands {
     const have = commandLevel(speaker?.level);
     if (i.data.type === ApplicationCommandType.Message) {
       if (!speaker || !meetsLevel(have, cmd.level)) return void (await r.note(refusal(have, cmd.level)));
+      if (cmd.name === "Fine Tune") return this.fineTune.open(i.data as APIMessageApplicationCommandInteractionData, where, r);
       return this.reply(i.data as APIMessageApplicationCommandInteractionData, where, speaker, r);
     }
     if (i.data.type !== ApplicationCommandType.ChatInput) return;

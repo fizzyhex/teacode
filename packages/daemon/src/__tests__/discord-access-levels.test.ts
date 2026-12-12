@@ -64,8 +64,8 @@ describe("migration", () => {
       const insert = raw.query("INSERT INTO access (guild_id, kind, subject_id, level, created_at) VALUES (?, ?, ?, ?, ?)");
       for (const [n, level] of ["view", "chat", "drive"].entries()) insert.run("G1", "user", `u${n}`, level, "now");
       insert.run("G1", "role", "r1", "chat", "now");
-      // Back to just before the friend migration (the last ones after it are idempotent).
-      raw.exec(`PRAGMA user_version = ${version - 2}`);
+      // Back to just before the friend migration (the two after it, thread choices and Fine Tune, are idempotent).
+      raw.exec(`PRAGMA user_version = ${version - 3}`);
       raw.close();
 
       const migrated = new DiscordStore(path);

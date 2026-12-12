@@ -380,6 +380,8 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
   },
   { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message" },
   { name: "Share", description: "Copy this answer, to /paste it elsewhere", level: "view", surfaces: ["discord"], kind: "message" },
+  // A friend's rewrite waits for the owner's review (the Prose lab); the owner's is kept at once.
+  { name: "Fine Tune", description: "Write a better version of this answer", level: "chat", surfaces: ["discord"], kind: "message" },
 ];
 
 const RANK: Record<CommandLevel, number> = { view: 0, chat: 1, drive: 2, owner: 3 };

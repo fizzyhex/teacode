@@ -95,6 +95,25 @@ export interface ThreadChoiceRow {
   createdAt: number;
 }
 
+/**
+ * An answer's last Discord message as it was posted (`original`: its own body,
+ * so a rewrite shown under it can be swapped or taken off), and which Fine Tune
+ * record it shows (null: none now).
+ */
+export interface FineTuneShownRow {
+  sessionId: string;
+  turnId: string;
+  channelId: string;
+  messageId: string;
+  original: FineTuneOriginal;
+  recordId: string | null;
+}
+
+/** A posted message's body: `content` (a standard message) or Components V2, and its uploads to keep. */
+export type FineTuneOriginal =
+  | { v2: false; content: string }
+  | { v2: true; components: unknown[]; attachmentIds: string[] };
+
 /** A user grant with this guild id applies in every server and in DMs. */
 export const ANY_GUILD = "*";
 
@@ -193,6 +212,16 @@ const MIGRATIONS: string[] = [
      control_message_id TEXT,
      pending_json       TEXT,
      created_at         INTEGER NOT NULL
+   );`,
+  // Fine Tune: the rewrite an answer shows under its last message, and that message as it was posted.
+  `CREATE TABLE IF NOT EXISTS finetune_shown (
+     session_id    TEXT NOT NULL,
+     turn_id       TEXT NOT NULL,
+     channel_id    TEXT NOT NULL,
+     message_id    TEXT NOT NULL,
+     original_json TEXT NOT NULL,
+     record_id     TEXT,
+     PRIMARY KEY (session_id, turn_id)
    );`,
 ];
 
@@ -324,6 +353,7 @@ export class DiscordStore {
     this.db.query("DELETE FROM personal WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM session_prefs WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM answer_sections WHERE session_id = ?").run(sessionId);
+    this.db.query("DELETE FROM finetune_shown WHERE session_id = ?").run(sessionId);
   }
 
   /** The scope talks to no session (its next message makes a new one). */
@@ -494,6 +524,43 @@ export class DiscordStore {
       .query("SELECT section_ids FROM answer_sections WHERE session_id = ? AND turn_id = ?")
       .get(sessionId, turnId) as { section_ids: string } | null;
     return row ? parseIds(row.section_ids) : null;
+  }
+
+  /** A turn's answer messages, in the order they were posted. */
+  answerMessages(sessionId: string, turnId: string): MessageRow[] {
+    const rows = this.db
+      .query(
+        `SELECT message_id, channel_id, session_id, role, turn_id, user_id, ref FROM messages
+         WHERE session_id = ? AND turn_id = ? AND role = 'answer' ORDER BY rowid`,
+      )
+      .all(sessionId, turnId) as MessageDbRow[];
+    return rows.map(messageRow);
+  }
+
+  fineTuneShown(sessionId: string, turnId: string): FineTuneShownRow | null {
+    const r = this.db
+      .query("SELECT session_id, turn_id, channel_id, message_id, original_json, record_id FROM finetune_shown WHERE session_id = ? AND turn_id = ?")
+      .get(sessionId, turnId) as
+      | { session_id: string; turn_id: string; channel_id: string; message_id: string; original_json: string; record_id: string | null }
+      | null;
+    if (!r) return null;
+    let original: FineTuneOriginal;
+    try {
+      original = JSON.parse(r.original_json) as FineTuneOriginal;
+    } catch {
+      return null;
+    }
+    return { sessionId: r.session_id, turnId: r.turn_id, channelId: r.channel_id, messageId: r.message_id, original, recordId: r.record_id };
+  }
+
+  setFineTuneShown(row: FineTuneShownRow): void {
+    this.db
+      .query(
+        `INSERT INTO finetune_shown (session_id, turn_id, channel_id, message_id, original_json, record_id) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, turn_id) DO UPDATE SET channel_id = excluded.channel_id, message_id = excluded.message_id,
+           original_json = excluded.original_json, record_id = excluded.record_id`,
+      )
+      .run(row.sessionId, row.turnId, row.channelId, row.messageId, JSON.stringify(row.original), row.recordId);
   }
 
   setClipboard(row: ClipboardRow): void {

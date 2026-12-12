@@ -1577,6 +1577,82 @@ export const ProseLabPreviewSchema = z.discriminatedUnion("kind", [
 ]);
 export type ProseLabPreview = z.infer<typeof ProseLabPreviewSchema>;
 
+// --- Fine Tune: better versions of teapilot's answers, as DPO preference pairs (daemon finetune/) ---
+
+/**
+ * `pending`: a friend's, waiting for the owner's review. `accepted`: the owner's own, or kept in review
+ * (only these are exported). `dropped`: dropped in review. `replaced`: the same person rewrote the answer again.
+ */
+export const FineTuneStatusSchema = z.enum(["pending", "accepted", "dropped", "replaced"]);
+export type FineTuneStatus = z.infer<typeof FineTuneStatusSchema>;
+export const FineTuneLevelSchema = z.enum(["owner", "friend"]);
+export type FineTuneLevel = z.infer<typeof FineTuneLevelSchema>;
+/** `exact`: the prompt is the request the engine built for the turn; `approximate`: see the record's notes. */
+export const FineTuneContextSchema = z.enum(["exact", "approximate"]);
+export type FineTuneContext = z.infer<typeof FineTuneContextSchema>;
+
+/** A tool call as TRL's conversational format has it (`arguments` an object). */
+export interface FineTuneToolCall {
+  type: "function";
+  function: { name: string; arguments: Record<string, unknown> };
+}
+
+/**
+ * One message of TRL's conversational format: `system` / `user` / `assistant` (text, or
+ * `tool_calls`), and `tool` results (`name`, `content`). `thinking`: the model's reasoning on
+ * an assistant message (the key TRL's docs give it), kept out of exports unless asked for.
+ */
+export type FineTuneMessage =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content?: string; tool_calls?: FineTuneToolCall[]; thinking?: string }
+  | { role: "tool"; name: string; content: string };
+
+/** A tool the model was offered, as a JSON schema function (TRL's `tools` column). */
+export interface FineTuneTool {
+  type: "function";
+  function: { name: string; description: string; parameters: Record<string, unknown> };
+}
+
+/** A pair as the review list shows it. */
+export interface FineTunePairInfo {
+  id: string;
+  status: FineTuneStatus;
+  sessionId: string;
+  turnId: string;
+  model: string;
+  effort: string | null;
+  editor: { discordId: string; name: string; level: FineTuneLevel };
+  context: FineTuneContext;
+  contextNotes: string[];
+  /** The last messages before the answer (no system prompt), longest ones shortened. */
+  tail: FineTuneMessage[];
+  /** How many prompt messages there are (the system prompt included). */
+  promptMessages: number;
+  rejected: string;
+  chosen: string;
+  /** What the editor sent, when the owner's review changed it. */
+  submitted?: string;
+  hasThinking: boolean;
+  replaces: string | null;
+  replacedBy: string | null;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+export interface FineTuneListResult {
+  pairs: FineTunePairInfo[];
+  counts: Record<FineTuneStatus, number>;
+  /** Models with any pair, and how many of each are accepted (LoRA is per base model). */
+  models: { model: string; accepted: number }[];
+}
+
+export interface FineTuneExportResult {
+  /** One TRL conversational preference row per line: `prompt`, `chosen`, `rejected` (and `tools`). */
+  jsonl: string;
+  rows: number;
+  fileName: string;
+}
+
 /** `presence.get`: whether anyone is at this machine. */
 export const PresenceInfoSchema = z.object({
   unattended: z.boolean(),
@@ -2183,6 +2259,33 @@ export const RpcMethods = {
   "proseLab.preview": z.object({ sessionId: SafeIdSchema, turnId: z.string().min(1).max(100) }),
   /** Delete lab sessions (other sessions are left alone). Result: { discarded: number }. */
   "proseLab.discard": z.object({ sessionIds: z.array(SafeIdSchema).max(1000) }),
+
+  // --- Fine Tune (owner only): Discord rewrites of teapilot's answers, as DPO pairs (daemon finetune/) ---
+  /** Pairs by status (default pending and accepted and dropped), newest first. Result: FineTuneListResult. */
+  "finetune.list": z.object({
+    status: z.array(FineTuneStatusSchema).max(4).optional(),
+    model: z.string().max(300).optional(),
+  }),
+  /**
+   * Keep a pair (`chosen`: the owner's edit of the rewrite) or drop it. Dropping the rewrite an
+   * answer shows on Discord takes it off the message. Result: FineTunePairInfo.
+   */
+  "finetune.review": z.object({
+    id: z.string().min(1).max(100),
+    action: z.enum(["keep", "drop"]),
+    chosen: z.string().min(1).max(20_000).optional(),
+  }),
+  /**
+   * The accepted pairs as JSONL in TRL's conversational preference format, for DPOTrainer.
+   * `model`: only that model's (`provider/id`). `includeThinking`: the model's reasoning on its
+   * messages (default off). `dropToolSteps`: leave tool calls and results out of the prompt (default off).
+   * Result: FineTuneExportResult.
+   */
+  "finetune.export": z.object({
+    model: z.string().max(300).optional(),
+    includeThinking: z.boolean().optional(),
+    dropToolSteps: z.boolean().optional(),
+  }),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---
   /** Open tips, and any being run or just run. Result: TipInfo[]. */
