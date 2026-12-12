@@ -11,6 +11,7 @@ import { ComponentType, type APIMessageTopLevelComponent, type RESTPostAPIChanne
 import { componentChars, componentCost, LIMITS, textDisplay } from "./render/components.ts";
 import {
   SUPPRESS_NOTIFICATIONS,
+  isLinkedMedia,
   renderMarkdown,
   renderNote,
   detailsButton,
@@ -165,9 +166,14 @@ export function renderAnswer(
   renderOpts: RenderOptions = {},
 ): RenderResult & { files: Map<string, string> } {
   const named = new Set<string>();
+  const linked = new Set<string>();
   renderMarkdown(markdown, {
     localImage: (p) => {
       named.add(p);
+      return undefined;
+    },
+    linkedFile: (p) => {
+      if (isLinkedMedia(p)) linked.add(p);
       return undefined;
     },
   });
@@ -216,9 +222,28 @@ export function renderAnswer(
     files.set(name, r.abs);
     embeds.set(p, { name, kind: "file" });
   }
+  // Linked audio and video: attached by the same rules as an embedded file.
+  const links = new Map<string, Extract<LocalEmbed, { kind: "file" | "too-big" }>>();
+  for (const p of linked) {
+    const known = embeds.get(p);
+    if (known?.kind === "file" || known?.kind === "too-big") {
+      links.set(p, known);
+      continue;
+    }
+    const r = uploadableFile(p, opts.cwd, opts.denyRoots, opts.allowRoots, undefined, MAX_FILE_BYTES);
+    if (!r) continue;
+    if ("tooBig" in r) {
+      links.set(p, { name: basename(p), kind: "too-big" });
+      continue;
+    }
+    const name = nameFor(r.abs, extname(r.abs).toLowerCase());
+    files.set(name, r.abs);
+    links.set(p, { name, kind: "file" });
+  }
   const result = renderMarkdown(markdown, {
     ...(opts.emoji ? { emoji: opts.emoji } : {}),
     localImage: (p) => embeds.get(p),
+    linkedFile: (p) => links.get(p),
   }, renderOpts);
   return { ...result, files };
 }

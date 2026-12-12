@@ -131,7 +131,11 @@ function link(open: Token, inner: Token[], ctx: RenderContext): string {
   const href = open.attrGet("href") ?? "";
   const r = resolveLink(href);
   const label = inlineToPlain(inner);
-  if (r.kind === "file") return codeSpan(label || fileBaseName(r.path!));
+  if (r.kind === "file") {
+    // Linked audio or video that goes up with the message: just its words.
+    if (ctx.linkedFile?.(r.path!)) return inlineToDiscord(inner, ctx, true) || escapeText(fileBaseName(r.path!));
+    return codeSpan(label || fileBaseName(r.path!));
+  }
   const url = r.kind === "web" ? httpUrl(r) : undefined;
   if (!url) return inlineToDiscord(inner, ctx, true) || escapeText(r.url ?? href);
   // A bare autolink is just the URL; Discord links it itself.

@@ -148,6 +148,51 @@ describe("local files an answer embeds", () => {
   });
 });
 
+describe("local audio and video an answer links to", () => {
+  test("the files go up; the links keep their words; other files' links stay as they were", async () => {
+    writeFileSync(join(root, "song.mp3"), new Uint8Array([0x49, 0x44, 0x33, 3]));
+    writeFileSync(join(root, "clip.mp4"), new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70]));
+    writeFileSync(join(root, "notes.txt"), "hi");
+    const [m] = await answer("Listen to [the song](./song.mp3) and watch [this clip](./clip.mp4); see [notes](./notes.txt).");
+    expect(m!.files.map((f) => f.name)).toEqual(["song.mp3", "clip.mp4"]);
+    expect(m!.body.flags).toBeUndefined();
+    expect(m!.body.content).toBe("Listen to the song and watch this clip; see `notes`.");
+  });
+
+  test("in a list, the file goes up after it; one linked twice goes up once", async () => {
+    writeFileSync(join(root, "take.wav"), new Uint8Array([0x52, 0x49, 0x46, 0x46]));
+    const [m] = await answer("Takes:\n\n- [first](./take.wav)\n- [again](./take.wav)\n\nThat's all.");
+    expect(m!.files.map((f) => f.name)).toEqual(["take.wav"]);
+    // A file between text: V2, the File component right after the list.
+    expect(m!.body.flags).toBe(IS_COMPONENTS_V2);
+    const kinds = m!.body.components.map((c: any) => (c.type === ComponentType.TextDisplay ? c.content : c.type));
+    expect(kinds).toEqual(["Takes:\n\n- first\n- again", ComponentType.File, "That's all."]);
+  });
+
+  test("a linked file outside a sandboxed session's folders stays a link, and nothing goes up", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "tc-discord-outside-"));
+    try {
+      const song = join(outside, "song.mp3").replaceAll("\\", "/");
+      writeFileSync(song, new Uint8Array([1]));
+      const { rest, sent } = fakeRest();
+      await postAnswer({
+        rest,
+        target: { channelId: "C1" },
+        markdown: `Here: [song](${song})`,
+        turn: turn(),
+        cwd: root,
+        denyRoots: [],
+        allowRoots: [root],
+        log: () => {},
+      });
+      expect(sent.flatMap((x) => x.files)).toHaveLength(0);
+      expect(sent[0]!.body.content).toBe("Here: `song`");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the working reaction", () => {
   test("only the session's latest trigger wears it; it moves with one unreact and one react; the end takes it off", async () => {
     const { rest, calls } = fakeRest();

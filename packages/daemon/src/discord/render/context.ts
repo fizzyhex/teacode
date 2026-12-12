@@ -14,6 +14,12 @@ export interface RenderContext {
    * a file (audio, video, anything else); `too-big` leaves a note naming it.
    */
   localImage?(path: string): LocalEmbed | undefined;
+  /**
+   * A local audio or video file a plain link points at (`[song](./song.mp3)`): `file`
+   * attaches it (the link keeps its words, without the target); undefined: the link
+   * shows as before.
+   */
+  linkedFile?(path: string): Extract<LocalEmbed, { kind: "file" | "too-big" }> | undefined;
   /** custom_id for a `[Label]("reply")` chip button; undefined renders the label in bold. */
   replyButton?(label: string, target: string): string | undefined;
   /** custom_id for a button that opens the file viewer (`range` is `12-40`). */

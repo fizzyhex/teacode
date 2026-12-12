@@ -82,6 +82,28 @@ md.inline.ruler.before("link", "tc_special_link", specialLink);
 interface Env {
   ctx: RenderContext;
   top: boolean;
+  /** Linked audio and video, attached after the top-level block they're linked in (shared by nested envs). */
+  media: Block[];
+  /** Attachment names already placed (a file linked twice goes up once). */
+  placed: Set<string>;
+}
+
+/** Audio and video a plain link may point at: the file goes up with the answer. */
+const LINKED_MEDIA = /\.(?:mp3|wav|ogg|oga|opus|flac|m4a|aac|mp4|webm|mov|mkv)$/i;
+export const isLinkedMedia = (path: string): boolean => LINKED_MEDIA.test(path);
+
+/** The local audio and video `kids` link to: queued to go up after the block. */
+function collectMedia(kids: Token[], env: Env): void {
+  for (const t of kids) {
+    if (t.type !== "link_open") continue;
+    const r = resolveLink(t.attrGet("href") ?? "");
+    if (r.kind !== "file" || !isLinkedMedia(r.path!)) continue;
+    const local = env.ctx.linkedFile?.(r.path!);
+    if (!local || env.placed.has(local.name)) continue;
+    env.placed.add(local.name);
+    if (local.kind === "too-big") env.media.push({ t: "text", text: `-# ${escapeText(fileBaseName(r.path!))} is too big to attach.` });
+    else env.media.push({ t: "file", name: local.name, attachments: [{ name: local.name, path: r.path! }] });
+  }
 }
 
 function closeOf(tokens: Token[], open: number): number {
@@ -114,6 +136,7 @@ function blocksOf(tokens: Token[], env: Env): Block[] {
       }
       case "heading_open": {
         const level = Number(t.tag.slice(1));
+        collectMedia(tokens[i + 1]!.children ?? [], env);
         const body = inlineToDiscord(tokens[i + 1]!.children ?? [], env.ctx);
         out.push(...text(level <= 3 ? `${"#".repeat(level)} ${body}` : `**${body}**`));
         i = closeOf(tokens, i);
@@ -152,6 +175,8 @@ function blocksOf(tokens: Token[], env: Env): Block[] {
         out.push(...rasterBlocks("svg", t.content, fence("svg", t.content), env));
         break;
     }
+    // A list or quote holds only text: what it linked goes up after it.
+    if (env.top && env.media.length) out.push(...env.media.splice(0));
   }
   return out;
 }
@@ -165,6 +190,7 @@ function blocksToText(blocks: Block[]): string {
 
 function paragraph(inline: Token, env: Env): Block[] {
   const kids = inline.children ?? [];
+  collectMedia(kids, env);
   if (env.top) {
     const special = linkRow(kids, env.ctx) ?? imageRow(kids, env.ctx);
     if (special) return special;
@@ -351,7 +377,7 @@ function table(tokens: Token[]): string {
 
 export function renderMarkdown(md_: string, ctx: RenderContext = {}, opts: RenderOptions = {}): RenderResult {
   const maxMessages = Math.max(1, opts.maxMessages ?? 3);
-  const blocks = blocksOf(md.parse(md_, {}), { ctx, top: true });
+  const blocks = blocksOf(md.parse(md_, {}), { ctx, top: true, media: [], placed: new Set() });
   const packer = new Packer();
   for (const b of blocks) packer.add(b);
 
