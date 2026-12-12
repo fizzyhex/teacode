@@ -1,4 +1,4 @@
-import { mentionedDevices, type Mention, type UserMessage } from "@teacode/protocol";
+import { mentionedDevices, type Author, type Mention, type UserMessage } from "@teacode/protocol";
 import type { SessionLogEntry } from "./session-store.ts";
 
 type UserEntry = Extract<SessionLogEntry, { type: "user" }>;
@@ -46,11 +46,21 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
     } else if (e.change === "edit") {
       msg.text = e.text;
       msg.mentions = e.mentions;
+    } else if (e.change === "steerOnly") {
+      msg.steerOnly = true;
     } else {
       msg.retracted = true;
     }
   });
   return out;
+}
+
+/**
+ * A Discord friend (a guest of the bot, `discord:<id>`): outside the sandbox
+ * they may only steer a running turn, never start one or route the session.
+ */
+export function isFriendAuthor(author: Author | undefined): boolean {
+  return author?.kind === "guest" && author.id.startsWith("discord:");
 }
 
 /**
@@ -61,14 +71,25 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
  */
 export type UnreadScope = "all" | "followUp" | "noFollowUp";
 
-/** Messages waiting for the agent, oldest first. */
-export function unreadMessages(entries: SessionLogEntry[], scope: UnreadScope = "all", opts: { inTurn?: boolean } = {}): ResolvedUserMessage[] {
-  return [...resolveUserMessages(entries).values()].filter(
-    (m) =>
-      m.delivery === "unread" &&
-      !m.retracted &&
-      (scope === "all" || (scope === "noFollowUp") === (m.noFollowUp || (m.steerOnly && !opts.inTurn))),
-  );
+/**
+ * Messages waiting for the agent, oldest first. `friendsSteerOnly` (the session
+ * isn't sandboxed now): every friend's message counts as steer-only, marked or not.
+ */
+export function unreadMessages(
+  entries: SessionLogEntry[],
+  scope: UnreadScope = "all",
+  opts: { inTurn?: boolean; friendsSteerOnly?: boolean } = {},
+): ResolvedUserMessage[] {
+  const out: ResolvedUserMessage[] = [];
+  for (const resolved of resolveUserMessages(entries).values()) {
+    if (resolved.delivery !== "unread" || resolved.retracted) continue;
+    const m =
+      opts.friendsSteerOnly && !resolved.steerOnly && isFriendAuthor(resolved.entry.author)
+        ? { ...resolved, steerOnly: true }
+        : resolved;
+    if (scope === "all" || (scope === "noFollowUp") === (m.noFollowUp || (m.steerOnly && !opts.inTurn))) out.push(m);
+  }
+  return out;
 }
 
 export function toUserMessage(m: ResolvedUserMessage): UserMessage {

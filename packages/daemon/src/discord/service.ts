@@ -641,13 +641,11 @@ export class DiscordService {
     const engine = this.engine;
     if (!engine || !this.deps) return;
     const opts = given;
-    // A friend's message into an unsandboxed session may only steer the turn running there:
-    // the engine refuses it otherwise (atomically), and it goes to their sandboxed copy.
-    let steerOnly = false;
-    if (given.speaker.level === "friend") {
-      if (!this.sandbox()) return void (await this.quietNote(r, given.trigger, `nothing was sent: ${NO_SANDBOX}`));
-      steerOnly = !(await this.isSandboxed(given.sessionId));
-    }
+    // A friend's message into an unsandboxed session may only steer the turn running there.
+    // The engine decides (friendGate) in the same step as its busy check, so a sandbox turned
+    // off meanwhile can't let it start a turn; refused, it goes to their sandboxed copy.
+    const friend = given.speaker.level === "friend";
+    if (friend && !this.sandbox()) return void (await this.quietNote(r, given.trigger, `nothing was sent: ${NO_SANDBOX}`));
     const { sessionId, speaker, text, trigger } = opts;
     const attachments = opts.attachments ?? [];
     const noFollowUp = Boolean(opts.noFollowUp);
@@ -687,7 +685,7 @@ export class DiscordService {
         ...(params as unknown as ChatSendOptions),
         author: speaker.author,
         ...(noFollowUp ? { noFollowUp: true } : {}),
-        ...(steerOnly ? { steerOnly: true } : {}),
+        ...(friend ? { friendGate: true } : {}),
       });
       done.catch(() => {});
     } catch (err) {

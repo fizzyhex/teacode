@@ -16,7 +16,10 @@ export class FakeSandbox implements SandboxControl {
   /** The folder network grants listGrants shows. */
   grants: NetworkGrantInfo[] = [];
 
-  constructor(private readonly engine: Pick<SessionEngine, "forkSession">) {}
+  constructor(private readonly engine: Pick<SessionEngine, "forkSession" | "setSandboxState" | "sandboxTurnedOff">) {
+    // The engine's friend gate reads this fake, not the session metas (which stay unsandboxed here).
+    engine.setSandboxState({ sandboxedNow: (sessionId) => this.sandboxed.has(sessionId) });
+  }
 
   async availability(): Promise<SandboxAvailability> {
     return this.state;
@@ -26,8 +29,10 @@ export class FakeSandbox implements SandboxControl {
   }
   async setSandboxed(sessionId: string, on: boolean): Promise<void> {
     this.calls.push({ id: sessionId, on });
+    const was = this.sandboxed.has(sessionId);
     if (on) this.sandboxed.add(sessionId);
     else this.sandboxed.delete(sessionId);
+    if (was && !on) await this.engine.sandboxTurnedOff(sessionId);
   }
   async forkSandboxed(sessionId: string, opts?: { title?: string }): Promise<string> {
     const forked = await this.engine.forkSession(sessionId, opts?.title ? { title: opts.title } : undefined);

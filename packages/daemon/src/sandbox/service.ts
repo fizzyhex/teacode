@@ -462,9 +462,9 @@ export class SandboxService implements SandboxControl {
       const u = new URL(url);
       const port = u.port || (u.protocol === "https:" ? "443" : "80");
       const host = u.hostname.startsWith("[") ? u.hostname : u.hostname;
-      const out = [`${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`];
-      if (host === "127.0.0.1") out.push(`localhost:${port}`);
-      return out;
+      // The address only, never `localhost`: that name can resolve to ::1, where the daemon
+      // doesn't listen and anything else could, and the proxy would hand it the real secret.
+      return [`${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`];
     } catch {
       return [];
     }

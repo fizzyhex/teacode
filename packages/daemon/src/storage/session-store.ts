@@ -246,6 +246,15 @@ export type MessageStateEntry =
       type: "message_state";
       messageId: string;
       change: "retract";
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "message_state";
+      messageId: string;
+      /** From now on steer-only (a friend's message waiting when its session left the sandbox). */
+      change: "steerOnly";
     };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -808,6 +817,24 @@ export class SessionStore {
   private readonly titleRevs = new Map<string, { rev: number; title: string; userTitle: boolean }>();
   /** Each session's meta writes, chained so they land in the order they were issued. */
   private readonly metaWrites = new Map<string, Promise<void>>();
+  /**
+   * Whether each session is sandboxed, as of its latest meta save (or first load):
+   * readable without an await, so a send can decide on it in the same synchronous
+   * section as its busy check (see SessionEngine's friend gate).
+   */
+  private readonly sandboxFlags = new Map<string, boolean>();
+  private readonly sandboxOffListeners = new Set<(sessionId: string) => void>();
+
+  /** Whether the session is sandboxed now; undefined until its meta was loaded or saved. */
+  sandboxedNow(sessionId: string): boolean | undefined {
+    return this.sandboxFlags.get(sessionId);
+  }
+
+  /** Called (synchronously, from saveMeta) when a sandboxed session's meta is saved without its sandbox. */
+  onSandboxOff(listener: (sessionId: string) => void): () => void {
+    this.sandboxOffListeners.add(listener);
+    return () => this.sandboxOffListeners.delete(listener);
+  }
 
   /**
    * Sets (or, with an empty title, resets) the session's name. `auto` is what
@@ -840,6 +867,18 @@ export class SessionStore {
       else delete meta.userTitle;
     }
     meta.updatedAt = new Date().toISOString();
+    const sandboxed = meta.sandbox?.enabled === true;
+    const was = this.sandboxFlags.get(meta.id);
+    this.sandboxFlags.set(meta.id, sandboxed);
+    if (was === true && !sandboxed) {
+      for (const listener of this.sandboxOffListeners) {
+        try {
+          listener(meta.id);
+        } catch {
+          // A listener must not break saving.
+        }
+      }
+    }
     const metaPath = join(getSessionChatDir(this.paths, meta.id), "meta.json");
     const data = JSON.stringify(meta, null, 2);
     const prev = this.metaWrites.get(meta.id) ?? Promise.resolve();
@@ -856,7 +895,13 @@ export class SessionStore {
     const metaPath = join(getSessionChatDir(this.paths, sessionId), "meta.json");
     try {
       const raw = await readFile(metaPath, "utf8");
-      return JSON.parse(raw) as SessionMeta;
+      const meta = JSON.parse(raw) as SessionMeta;
+      // Saves are what change it: a load only fills in a session not seen yet (a load
+      // that read the file before a save landed must not undo that save's flag).
+      if (!this.sandboxFlags.has(sessionId) && !this.metaWrites.has(sessionId)) {
+        this.sandboxFlags.set(sessionId, meta.sandbox?.enabled === true);
+      }
+      return meta;
     } catch {
       return null;
     }
@@ -864,6 +909,7 @@ export class SessionStore {
 
   async deleteSession(sessionId: string): Promise<void> {
     this.titleRevs.delete(sessionId);
+    this.sandboxFlags.delete(sessionId);
     await rm(getSessionChatDir(this.paths, sessionId), { recursive: true, force: true });
     await rm(getSessionTmpDir(this.paths, sessionId), { recursive: true, force: true });
   }

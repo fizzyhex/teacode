@@ -38,6 +38,7 @@ import { SessionStore, markTipSent, newSessionId, tipSentInWindow, type SessionL
 import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
+  isFriendAuthor,
   resolveUserMessages,
   sinceThenNote,
   toUserMessage,
@@ -211,6 +212,12 @@ export interface ChatSendOptions extends ChatSendPayload {
    * unread when the turn ends, it's read as a note (see readUnread).
    */
   steerOnly?: boolean;
+  /**
+   * A friend's message (Discord guest): the engine decides, in the same
+   * synchronous section as its busy check, from whether the session is
+   * sandboxed then: sandboxed, a plain send; not, `steerOnly`.
+   */
+  friendGate?: boolean;
 }
 
 export interface ChatSendResult {
@@ -491,6 +498,8 @@ export class SessionEngine {
       ...opts.sandbox,
     });
     this.shells.setSandbox(this.sandbox);
+    // Friends' messages waiting in a session that just left the sandbox may only steer from now on.
+    this.store.onSandboxOff((sessionId) => void this.markFriendsSteerOnly(sessionId).catch(() => {}));
     // Vendor agents in sandboxed sessions: Claude Code inside srt, the rest refused.
     this.vendorSandboxes = attachVendorSandboxes({
       sandbox: this.sandbox,
@@ -594,6 +603,59 @@ export class SessionEngine {
   /** The server's check of a message author's current access (tickets act with it). */
   setAuthorAccessCheck(check: (author: Author, sessionId: string) => boolean): void {
     this.authorCanChat = check;
+  }
+
+  /**
+   * Whether `author` may drive the session now (`tc switch` tickets, hand-back
+   * tickets): their access, and a friend only while the session is sandboxed
+   * (outside it a friend may only steer the running turn).
+   */
+  private authorMayDrive(author: Author, sessionId: string): boolean {
+    if (isFriendAuthor(author) && !this.sandboxedNow(sessionId)) return false;
+    return this.authorCanChat(author, sessionId);
+  }
+
+  /** Where sandboxedNow reads from instead of the session metas (tests: a fake sandbox). */
+  private sandboxState: { sandboxedNow(sessionId: string): boolean | undefined } | null = null;
+
+  /**
+   * Read whether sessions are sandboxed from `state` instead of their metas
+   * (a test's fake sandbox; it calls sandboxTurnedOff itself). Null: the metas.
+   */
+  setSandboxState(state: { sandboxedNow(sessionId: string): boolean | undefined } | null): void {
+    this.sandboxState = state;
+  }
+
+  /**
+   * Whether the session is sandboxed now, without an await (the meta as last
+   * loaded or saved; unknown counts as not, failing closed for friends).
+   */
+  private sandboxedNow(sessionId: string): boolean {
+    return (this.sandboxState ?? this.store).sandboxedNow(sessionId) === true;
+  }
+
+  /** The session left the sandbox (the meta save says so itself; a fake sandbox calls this). */
+  sandboxTurnedOff(sessionId: string): Promise<void> {
+    return this.markFriendsSteerOnly(sessionId);
+  }
+
+  /**
+   * The session left the sandbox: every friend's message still unread there (main
+   * chat and subagents) is marked steer-only, so none of them starts a turn
+   * outside it (they're read as notes, or steer a turn already running).
+   * readUnread treats them so even before the mark lands.
+   */
+  private async markFriendsSteerOnly(sessionId: string): Promise<void> {
+    const subagents = await this.store.listSubagentMetas(sessionId).catch(() => []);
+    for (const subagentId of [undefined, ...subagents.map((s) => s.id)]) {
+      await this.withMessageLock(scheduleKey(sessionId, subagentId), async () => {
+        const entries = await this.store.readLog(sessionId, subagentId).catch(() => []);
+        for (const m of unreadMessages(entries)) {
+          if (m.steerOnly || m.noFollowUp || !isFriendAuthor(m.entry.author)) continue;
+          await this.store.appendLog(sessionId, { type: "message_state", messageId: m.entry.id, change: "steerOnly" }, subagentId);
+        }
+      });
+    }
   }
 
   /**
@@ -961,7 +1023,7 @@ export class SessionEngine {
       subagentId?: string;
     },
   ): Promise<string | null> {
-    const canSwitch = !opts.subagentId && this.authorCanChat(opts.author, sessionId);
+    const canSwitch = !opts.subagentId && this.authorMayDrive(opts.author, sessionId);
     const group = this.switchTickets.newGroup();
     const seen = new Set<string>();
     const models: MentionedModel[] = [];
@@ -1043,7 +1105,7 @@ export class SessionEngine {
     const peek = this.switchTickets.get(ticketId);
     let target: { model: ModelInfo; reasoning: ReasoningLevel } | null = null;
     if (peek && peek.sessionId === opts.sessionId && peek.state === "open") {
-      if (!this.authorCanChat(peek.author, opts.sessionId)) {
+      if (!this.authorMayDrive(peek.author, opts.sessionId)) {
         return fail(`Ticket ${peek.id} can't be used: whoever wrote that message can no longer chat here.`);
       }
       target = this.registry.resolveMention(peek.target);
@@ -1165,7 +1227,7 @@ export class SessionEngine {
     if (!data) return null;
     this.pendingHandovers.delete(sessionId);
     const handBack =
-      data.fromMention && this.authorCanChat(data.author, sessionId)
+      data.fromMention && this.authorMayDrive(data.author, sessionId)
         ? this.switchTickets.mint({
           sessionId,
           target: data.fromMention,
@@ -2040,6 +2102,7 @@ export class SessionEngine {
     const payload = sendPayload(opts);
 
     if (opts.steerOnly) return this.submitSteerOnly(opts, author, payload);
+    if (opts.friendGate) return this.submitFriend(opts, given, author, payload);
 
     if (opts.schedule) {
       if (opts.noFollowUp) throw new Error("A message sent without follow-up can't be scheduled.");
@@ -2059,7 +2122,21 @@ export class SessionEngine {
     // A drain that is only checking for waiting work (right after a turn ends)
     // isn't a running turn: wait for it to decide, or this send would become a steer.
     for (let probe = this.drainProbes.get(key); probe; probe = this.drainProbes.get(key)) await probe;
+    return this.startOrSteer(opts, author, payload, internal);
+  }
 
+  /**
+   * Run it now when the key is idle, else record it as an unread steer. Call
+   * with no await since the caller's last look at the drain probes.
+   */
+  private async startOrSteer(
+    opts: ChatSendOptions,
+    author: Author,
+    payload: ChatSendPayload,
+    internal: { sender?: "parent" },
+  ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const { sessionId, subagentId } = opts;
+    const key = scheduleKey(sessionId, subagentId);
     // Synchronous from the busy check until the key is reserved, so two sends
     // can never both start a loop.
     if (!this.isBusy(key)) {
@@ -2106,7 +2183,47 @@ export class SessionEngine {
     const key = scheduleKey(sessionId, subagentId);
     // A drain only checking for waiting work isn't a running turn: let it decide first.
     for (let probe = this.drainProbes.get(key); probe; probe = this.drainProbes.get(key)) await probe;
-    if (!this.isBusy(key)) throw new SteerRefusedError("idle");
+    return this.steerOnlyNow(opts, author, payload);
+  }
+
+  /**
+   * A friend's message (`friendGate`): whether the session is sandboxed is read
+   * in the same synchronous section as the busy check (and the key's
+   * reservation), so a sandbox turned off in between can't let it start an
+   * unsandboxed turn. Not sandboxed: a `steerOnly` send. Sandboxed: a plain one.
+   */
+  private async submitFriend(
+    opts: ChatSendOptions,
+    given: string | undefined,
+    author: Author,
+    payload: ChatSendPayload,
+  ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const { sessionId, subagentId } = opts;
+    // A scheduled message fires later, as a turn of its own, whatever the sandbox is then.
+    if (opts.schedule) throw new Error("A friend's message can't be scheduled.");
+    const key = scheduleKey(sessionId, subagentId);
+    for (let probe = this.drainProbes.get(key); probe; probe = this.drainProbes.get(key)) await probe;
+    // No await from here to the busy check (in steerOnlyNow or startOrSteer).
+    if (!this.sandboxedNow(sessionId)) {
+      if (subagentId !== given) throw new SteerRefusedError("subagent");
+      return this.steerOnlyNow(opts, author, payload);
+    }
+    if (opts.noFollowUp) {
+      const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", { noFollowUp: true });
+      return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
+    }
+    this.userTookOver(sessionId, subagentId);
+    return this.startOrSteer(opts, author, payload, {});
+  }
+
+  /** The busy check and write of a steer-only send (no await since the drain probes). */
+  private async steerOnlyNow(
+    opts: ChatSendOptions,
+    author: Author,
+    payload: ChatSendPayload,
+  ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const { sessionId, subagentId } = opts;
+    if (!this.isBusy(scheduleKey(sessionId, subagentId))) throw new SteerRefusedError("idle");
     const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", {
       ...(opts.noFollowUp ? { noFollowUp: true } : { steerOnly: true }),
     });
@@ -2214,7 +2331,7 @@ export class SessionEngine {
     const msg = await this.requireUnread(sessionId, subagentId, messageId);
     if (msg.noFollowUp) throw new Error(NO_FOLLOW_UP_SEND_NOW);
     // Interrupting (or draining) for it could start a turn it may not start.
-    if (msg.steerOnly) throw new Error("A friend's steer into an unsandboxed session can't be sent now: the running turn reads it at its next step.");
+    if (msg.steerOnly || (isFriendAuthor(msg.entry.author) && !this.sandboxedNow(sessionId))) throw new Error("A friend's steer into an unsandboxed session can't be sent now: the running turn reads it at its next step.");
     this.stoppedKeys.delete(key);
     const active = this.activeModels.get(key);
     const ctrl = this.activeTurns.get(key);
@@ -2291,7 +2408,10 @@ export class SessionEngine {
     const key = scheduleKey(sessionId, subagentId);
     return this.withMessageLock(key, async () => {
       const entries = await this.store.readLog(sessionId, subagentId);
-      const unread = unreadMessages(entries, scope, { inTurn: opts.inTurn === true });
+      // Outside the sandbox a friend's message is steer-only, marked or not (the mark may
+      // still be on its way after the sandbox was turned off; see markFriendsSteerOnly).
+      const friendsSteerOnly = !this.sandboxedNow(sessionId);
+      const unread = unreadMessages(entries, scope, { inTurn: opts.inTurn === true, friendsSteerOnly });
       // A steer-only message outside a turn is a note: it never starts one.
       const asNote = (m: (typeof unread)[number]) => m.noFollowUp || (m.steerOnly && !opts.inTurn);
       if (unread.length === 0 || (opts.needsFollowUp && unread.every(asNote))) {
@@ -2314,6 +2434,7 @@ export class SessionEngine {
             cwd: pending.cwd,
             author: msg.entry.author ?? ownerAuthor(),
             asNote: note,
+            steer: msg.steerOnly,
           },
           { startsTurn: false },
         );
@@ -2346,7 +2467,8 @@ export class SessionEngine {
           messageId: msg.entry.id,
           message: toUserMessage({ ...msg, delivery: "read", readAt: read.timestamp }),
         });
-        if (!note) runOpts = composed.runOpts;
+        // A steer-only message never says how a turn runs (nor starts a `$licensing` check).
+        if (!note && !msg.steerOnly) runOpts = composed.runOpts;
       }
       return runOpts;
     });
@@ -2919,6 +3041,13 @@ export class SessionEngine {
        * handover (and it leaves earlier offers standing).
        */
       asNote?: boolean;
+      /**
+       * A steer-only message (a friend's, outside the sandbox): it reaches the
+       * running agent as their words only. Inert for routing like a note (no
+       * responder, no reordering, no handover tickets, no folder change), and
+       * no `$licensing` check runs for it; unlike a note it isn't framed as one.
+       */
+      steer?: boolean;
     },
     opts: { startsTurn: boolean },
   ): Promise<{
@@ -2930,6 +3059,8 @@ export class SessionEngine {
   }> {
     let meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const inert = msg.asNote === true || msg.steer === true;
+    if (msg.steer) msg = { ...msg, cwd: undefined };
     // The first message of a session without a folder makes its default one, before
     // anything (shells, tools, vendor agents, file paths) looks at the cwd. A client that
     // sends the folder itself keeps it; one that sends none (or a blank, as clients did when
@@ -2957,7 +3088,7 @@ export class SessionEngine {
     const deviceNote = await this.deviceNoteFor(sessionId, subagentId, handles.devices);
     const fileCwd = msg.cwd?.trim() || meta.cwd;
     const handleAgentText = handles.any
-      ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
+      ? withFilePaths(inert ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
       : null;
     // A handle without an effort takes the one an explicit mention of the same model carries.
     handles.mentions = withExplicitReasoning(handles.mentions, msg.mentions);
@@ -2973,7 +3104,7 @@ export class SessionEngine {
       const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
       // As in the main chat, only mentions the message starts with pick the
       // model for this turn; a note never does.
-      const { addressed, named } = msg.asNote
+      const { addressed, named } = inert
         ? { addressed: [] as Mention[], named: [] as Mention[] }
         : this.splitMentions(textForAgent, mergedMentions);
       const resolvedSub =
@@ -2998,7 +3129,7 @@ export class SessionEngine {
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable && opts.startsTurn) throw new Error(subUnavailable);
-      let agentText = handleAgentText ?? (msg.asNote
+      let agentText = handleAgentText ?? (inert
         ? textForAgent
         : this.formatAgentFacingText(
             textForAgent,
@@ -3011,7 +3142,7 @@ export class SessionEngine {
       }
       // `tc switch` is for the main chat only, so a model named mid-message
       // here is offered as a subagent alone.
-      const subNote = msg.asNote
+      const subNote = inert
         ? null
         : await this.mentionNoteFor(sessionId, {
             models: [...named, ...handles.mentions],
@@ -3049,7 +3180,7 @@ export class SessionEngine {
           role: subRole,
           researchBackend:
             resolvedSub && "backend" in resolvedSub ? (resolvedSub.backend as ResearchBackendKind) : undefined,
-          licensingPrompt: subRole === "default" ? macroApplied.licensingPrompt : undefined,
+          licensingPrompt: subRole === "default" && !inert ? macroApplied.licensingPrompt : undefined,
         },
       };
     }
@@ -3066,7 +3197,7 @@ export class SessionEngine {
     // answers; a model named later is offered to the agent instead (see
     // mentionSwitchNote), so "talk to @X about Y" stays with the current agent.
     const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
-    const { addressed, named } = msg.asNote
+    const { addressed, named } = inert
       ? { addressed: [] as Mention[], named: [] as Mention[] }
       : this.splitMentions(textForAgent, mergedMentions);
     if (addressed.length > 0) {
@@ -3084,7 +3215,7 @@ export class SessionEngine {
 
     // Models only talked about stay as typed (`@ClaudeCode`); the switch note below names them.
     // A note stays exactly as typed.
-    let agentText = handleAgentText ?? (msg.asNote
+    let agentText = handleAgentText ?? (inert
       ? textForAgent
       : this.formatAgentFacingText(
           textForAgent,
@@ -3152,7 +3283,7 @@ export class SessionEngine {
     const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
     if (unavailable && opts.startsTurn) throw new Error(unavailable);
 
-    if (!msg.asNote) {
+    if (!inert) {
       // A newer message ends the tickets minted for earlier ones (a note doesn't).
       this.switchTickets.supersede(sessionId);
       // ...and the second answers still waiting for them (`tc switch --background`).
@@ -3181,7 +3312,7 @@ export class SessionEngine {
       injectedMacros: macroApplied.injectedMacros,
       mentions: mergedMentions,
       notes,
-      runOpts: { primaryMention, licensingPrompt: macroApplied.licensingPrompt },
+      runOpts: { primaryMention, licensingPrompt: inert ? undefined : macroApplied.licensingPrompt },
     };
   }
 
