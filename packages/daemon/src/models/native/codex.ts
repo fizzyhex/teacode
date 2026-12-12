@@ -27,7 +27,7 @@ import {
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
 import type { PermissionBroker, VendorApprovalPlan } from "./permissions.ts";
-import type { CodexSandboxHook } from "../../sandbox/vendor-host.ts";
+import { CODEX_MCP_ENV_VARS, type CodexSandboxHook, type CodexSandboxLaunch } from "../../sandbox/vendor-host.ts";
 
 const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
 
@@ -63,6 +63,14 @@ export function codexThreadPolicy(plan: Pick<VendorApprovalPlan, "mode" | "ownRe
     approvalsReviewer: plan.mode === "auto" && plan.ownReviewer ? "auto_review" : "user",
   } as const;
 }
+
+/**
+ * A sandboxed session's Codex: approvals never and its own sandbox off. It
+ * runs whole inside srt, which is the boundary; Codex's Windows sandbox would
+ * fight it (and is no boundary: see sandbox/vendor-host.ts).
+ */
+export const CODEX_SANDBOXED_THREAD_POLICY = { approvalPolicy: "never", sandbox: "danger-full-access", approvalsReviewer: "user" } as const;
+export const CODEX_SANDBOXED_TURN_POLICY = { approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } } as const;
 
 /**
  * The same policy as `turn/start` overrides, so a mode change applies from
@@ -274,6 +282,18 @@ export function codexItemCard(item: Record<string, unknown>, cwd: string, prev?:
   return null;
 }
 
+/** Unique across servers: a thread is only carried on by the process (generation) that opened it. */
+let serverGenerations = 0;
+
+/** How a sandboxed session's app-server runs (inside its sandbox), and answers Codex's sign-in refreshes. */
+export interface CodexServerLaunch {
+  launch: CodexSandboxLaunch;
+  cwd: string;
+  /** Codex's `account/chatgptAuthTokens/refresh`: the sign-in it is to use now (sentinels). */
+  refreshAuth: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onExit: () => void;
+}
+
 /** One `codex app-server` process; threads are multiplexed by id. */
 class CodexServer {
   private peer: JsonRpcPeer | null = null;
@@ -287,7 +307,13 @@ class CodexServer {
     private readonly spec: ProviderSpec,
     private binaryPath: string,
     private readonly permissions: PermissionBroker,
+    /** A sandboxed session's: the process runs inside its sandbox. */
+    readonly sandboxed: CodexServerLaunch | null = null,
   ) {}
+
+  get alive(): boolean {
+    return this.peer?.isAlive ?? false;
+  }
 
   setBinary(path: string): void {
     if (path !== this.binaryPath) {
@@ -300,10 +326,13 @@ class CodexServer {
     if (this.peer?.isAlive) return;
     if (this.starting) return this.starting;
     this.starting = (async () => {
-      this.generation++;
+      this.generation = ++serverGenerations;
+      const sbx = this.sandboxed;
       const peer = new JsonRpcPeer({
-        argv: [this.binaryPath, "app-server"],
-        cwd: resolveCwd(undefined),
+        argv: [sbx ? sbx.launch.binaryPath : this.binaryPath, "app-server"],
+        cwd: sbx ? sbx.cwd : resolveCwd(undefined),
+        // Sandboxed: only the sandbox's environment (no daemon variables, no sign-in).
+        ...(sbx ? { env: sbx.launch.env, spawn: (a: string[], o: { cwd?: string; env: Record<string, string> }) => sbx.launch.spawn(a, o) } : {}),
         includeJsonrpcField: false,
         onNotification: (method, params) => this.onNotification(method, params),
         onRequest: (method, params) => this.onRequest(method, params),
@@ -314,6 +343,7 @@ class CodexServer {
             turn.queue.close();
           }
           this.turns.clear();
+          sbx?.onExit();
         },
       });
       this.peer = peer;
@@ -602,6 +632,11 @@ class CodexServer {
       );
       return { decision: chosen ?? "cancel" };
     }
+    if (method === "account/chatgptAuthTokens/refresh") {
+      // Only a sandboxed server is signed in by teacode (with sentinels); the user's own refreshes itself.
+      if (!this.sandboxed) throw new RpcError("TeaCode holds no ChatGPT sign-in for this Codex", -32000);
+      return this.sandboxed.refreshAuth(params);
+    }
     if (method === "item/permissions/requestApproval") {
       return { permissions: {}, scope: "turn" };
     }
@@ -628,7 +663,9 @@ export interface CodexBinarySource {
 export class CodexAppServerAdapter implements ModelProviderAdapter {
   private server: CodexServer | null = null;
   /** `surface`: the session surface the thread was told to write for (see surfaceKey). */
-  private readonly threads = new Map<string, { threadId: string; generation: number; surface: string }>();
+  private readonly threads = new Map<string, { threadId: string; generation: number; surface: string; server: CodexServer; tokenFile?: string }>();
+  /** Sandboxed sessions' app-servers (each inside its session's sandbox), by session id. */
+  private readonly sandboxServers = new Map<string, { server: CodexServer; key: string; active: CodexSandboxLaunch[]; lastForcedRefresh: number }>();
   private daemonHttpUrl?: string;
   private daemonToken?: string;
   private sandboxHook: CodexSandboxHook | null = null;
@@ -645,7 +682,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     this.daemonToken = token;
   }
 
-  /** Who says whether a session is sandboxed (Codex can't run there yet: see sandbox/vendor-host.ts). */
+  /** Who says whether a session is sandboxed and how Codex runs in it there (sandbox/vendor-host.ts). */
   setSandbox(hook: CodexSandboxHook | null): void {
     this.sandboxHook = hook;
   }
@@ -675,17 +712,25 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     await run;
   }
 
-  private threadConfig(req: StreamRequest): Record<string, unknown> {
-    const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
+  private threadConfig(req: StreamRequest, sandbox: CodexSandboxLaunch | null = null, tokenFile?: string): Record<string, unknown> {
+    if (sandbox && !tokenFile) return {};
+    const mcp = teacodeMcpServer(this.daemonHttpUrl, req, sandbox ? undefined : this.daemonToken, tokenFile);
     if (!mcp) return {};
+    // Sandboxed: the server runs inside the sandbox too, from files it can read, through srt's proxy.
+    const command = sandbox?.mcpCommand ?? { command: mcp.command, args: mcp.args };
     const config: Record<string, unknown> = {
-      [`mcp_servers.${mcp.name}.command`]: mcp.command,
-      [`mcp_servers.${mcp.name}.args`]: mcp.args,
+      [`mcp_servers.${mcp.name}.command`]: command.command,
+      [`mcp_servers.${mcp.name}.args`]: command.args,
       [`mcp_servers.${mcp.name}.env`]: mcp.env,
       // Codex gives up on an MCP call after 60s by default, but a `bash` call
       // waits as long as its command does (yield 0, an unanswered `tc ask`, `tc wait`).
       [`mcp_servers.${mcp.name}.tool_timeout_sec`]: 86_400,
     };
+    if (sandbox) {
+      config[`mcp_servers.${mcp.name}.env_vars`] = [...CODEX_MCP_ENV_VARS];
+      // Its CODEX_HOME is the session's own: none of the user's servers to turn off.
+      return config;
+    }
     // Codex would also start its own config.toml servers, which teacode already
     // serves it through the teacode server: off here, so /mcp is the one switch.
     // (`enabled` is a codex McpServerConfig field; only names that exist there,
@@ -705,11 +750,14 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     server: CodexServer,
     req: StreamRequest,
     key: string,
+    sandbox: CodexSandboxLaunch | null = null,
   ): Promise<{ threadId: string; fresh: boolean; toldSurface: string }> {
     const known = this.threads.get(key);
     const cwd = resolveCwd(req.cwd);
     const binding = (threadId: string, surface: string) => ({ providerId: this.spec.id, vendorSessionId: threadId, cwd, ...(surface ? { surface } : {}) });
-    if (known && known.generation === server.generation) {
+    if (known && known.server === server && known.generation === server.generation) {
+      // This turn's token goes in the file the thread's MCP server re-reads.
+      if (sandbox && known.tokenFile) sandbox.bindTokenFile(known.tokenFile);
       // turn/start carries the new folder; remember it for resumes after a restart.
       const bound = this.bindings.get(key, this.spec.id);
       if (bound && bound.vendorSessionId === known.threadId && !sameCwd(bound.cwd ?? cwd, cwd)) {
@@ -718,7 +766,11 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
       return { threadId: known.threadId, fresh: false, toldSurface: known.surface };
     }
     await server.start();
-    const config = this.threadConfig(req);
+    // Sandboxed: the thread's MCP server reads this turn's token from its own file.
+    const tokenFile = sandbox && req.role !== "licensing" && this.daemonHttpUrl && req.sessionId ? sandbox.bindTokenFile() : undefined;
+    const config = this.threadConfig(req, sandbox, tokenFile);
+    const policy = sandbox ? CODEX_SANDBOXED_THREAD_POLICY : codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id));
+    const remember = (threadId: string, surface: string) => this.threads.set(key, { threadId, generation: server.generation, surface, server, ...(tokenFile ? { tokenFile } : {}) });
     // The instructions for the session's surface now. A thread that carries on
     // gets them as config (Codex's own compaction rebuilds its context with
     // them); its history keeps the ones it started with.
@@ -728,9 +780,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
       // A forked teacode session's first turn: Codex copies the source thread
       // through the last turn it had finished when the session was forked.
       try {
-        const threadId = await this.forkThread(server, req, bound, cwd, config, developerInstructions);
+        const threadId = await this.forkThread(server, req, bound, cwd, config, developerInstructions, policy);
         const told = bound.surface ?? "";
-        this.threads.set(key, { threadId, generation: server.generation, surface: told });
+        remember(threadId, told);
         this.bindings.set(key, binding(threadId, told));
         return { threadId, fresh: false, toldSurface: told };
       } catch {
@@ -741,10 +793,10 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     }
     if (bound) {
       try {
-        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions, excludeTurns: true }, 60_000);
+        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...policy, config, developerInstructions, excludeTurns: true }, 60_000);
         const threadId = (res.thread as { id?: string } | undefined)?.id ?? bound.vendorSessionId;
         const told = bound.surface ?? "";
-        this.threads.set(key, { threadId, generation: server.generation, surface: told });
+        remember(threadId, told);
         if (!sameCwd(bound.cwd ?? cwd, cwd)) this.bindings.set(key, binding(threadId, told));
         return { threadId, fresh: false, toldSurface: told };
       } catch {
@@ -753,13 +805,13 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     }
     const res = await server.request(
       "thread/start",
-      { cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
+      { cwd, ...policy, config, developerInstructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
       60_000,
     );
     const threadId = (res.thread as { id?: string } | undefined)?.id;
     if (!threadId) throw new Error("Codex returned no thread id");
     const surface = surfaceKey(req.surface);
-    this.threads.set(key, { threadId, generation: server.generation, surface });
+    remember(threadId, surface);
     this.bindings.set(key, binding(threadId, surface));
     return { threadId, fresh: true, toldSurface: surface };
   }
@@ -787,6 +839,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     cwd: string,
     config: Record<string, unknown>,
     developerInstructions: string,
+    policy: Record<string, unknown>,
   ): Promise<string> {
     const source = bound.forkOf!;
     const forkedAt = bound.forkedAt ? Date.parse(bound.forkedAt) / 1000 : Number.NaN;
@@ -806,7 +859,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         threadId: source,
         ...(lastTurnId ? { lastTurnId } : {}),
         cwd,
-        ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)),
+        ...policy,
         config,
         developerInstructions,
         excludeTurns: true,
@@ -818,13 +871,115 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     return threadId;
   }
 
+  /**
+   * The app-server a turn runs on: the user's own (an unsandboxed session),
+   * or the session's inside its sandbox, logged in with this turn's sign-in
+   * sentinels. `done` ends the turn's claim (its sentinels die). Throws (the
+   * turn fails with the reason) when the session is sandboxed and Codex can't
+   * run there: never a fallback to running it outside.
+   */
+  private async serverFor(req: StreamRequest): Promise<{ server: CodexServer; sandbox: CodexSandboxLaunch | null; done: () => void }> {
+    if (!this.sandboxHook || !req.sessionId) return { server: this.srv, sandbox: null, done: () => {} };
+    const sessionId = req.sessionId;
+    const res = await this.sandboxHook.codexLaunch(sessionId, this.binaries.binaryFor(this.spec.id));
+    if (res === null) {
+      // The session left the sandbox: its sandboxed app-server never carries on (nor its threads, outside).
+      const stale = this.sandboxServers.get(sessionId);
+      if (stale) {
+        this.sandboxServers.delete(sessionId);
+        stale.server.stop();
+      }
+      return { server: this.srv, sandbox: null, done: () => {} };
+    }
+    if (!res.ok) throw new Error(res.reason);
+    const launch = res.launch;
+    let owned = false;
+    let entry = this.sandboxServers.get(sessionId);
+    const done = () => {
+      launch.endTurn();
+      const e = this.sandboxServers.get(sessionId);
+      if (e) e.active = e.active.filter((l) => l !== launch);
+      if (!owned) launch.release();
+    };
+    try {
+      await launch.refresh();
+      // Its teacode tools call back with the session's own token, never the daemon's: none, no turn.
+      if (req.role !== "licensing" && this.daemonHttpUrl && !launch.agentToken) throw new Error("it has no session token for teacode's tools");
+      if (entry && (entry.key !== launch.key || !entry.server.alive) && entry.server.turns.size === 0) {
+        // Started under another sandbox (or gone): a new one, inside this one.
+        this.sandboxServers.delete(sessionId);
+        entry.server.stop();
+        entry = undefined;
+      }
+      if (!entry) {
+        const server: CodexServer = new CodexServer(this.spec, launch.binaryPath, this.permissions, {
+          launch,
+          cwd: resolveCwd(req.cwd),
+          refreshAuth: (params) => this.refreshSandboxAuth(sessionId, server, params),
+          onExit: () => {
+            if (this.sandboxServers.get(sessionId)?.server === server) this.sandboxServers.delete(sessionId);
+            launch.release();
+          },
+        });
+        entry = { server, key: launch.key, active: [], lastForcedRefresh: 0 };
+        this.sandboxServers.set(sessionId, entry);
+        owned = true;
+      }
+      entry.active.push(launch);
+      await entry.server.start();
+      // This turn's sign-in (the last turn's sentinels are dead or about to be).
+      await entry.server.request("account/login/start", { ...launch.auth }, 30_000);
+    } catch (err) {
+      done();
+      if (owned) entry?.server.stop();
+      throw new Error(`Codex can't run in this sandboxed session: ${err instanceof Error ? err.message : String(err)}.`);
+    }
+    return { server: entry.server, sandbox: launch, done };
+  }
+
+  /** Codex's `account/chatgptAuthTokens/refresh` from a sandboxed server: renewed outside, answered with sentinels. */
+  private async refreshSandboxAuth(sessionId: string, server: CodexServer, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const entry = this.sandboxServers.get(sessionId);
+    const launch = entry?.server === server ? entry.active.at(-1) : undefined;
+    if (!entry || !launch) throw new RpcError("No turn is running: no sign-in to give", -32000);
+    // The API refused the token: have the user's Codex renew it (at most once a minute; Codex retries).
+    const force = params.reason === "unauthorized" && Date.now() - entry.lastForcedRefresh > 60_000;
+    if (force) entry.lastForcedRefresh = Date.now();
+    await launch.refresh(force).catch((err: unknown) => {
+      throw new RpcError(err instanceof Error ? err.message : String(err), -32000);
+    });
+    const auth = launch.auth;
+    if (auth.type !== "chatgptAuthTokens") throw new RpcError("Codex is signed in with an API key", -32000);
+    return { accessToken: auth.accessToken, chatgptAccountId: auth.chatgptAccountId, chatgptPlanType: auth.chatgptPlanType };
+  }
+
   private async runTurn(req: StreamRequest, queue: ChunkQueue): Promise<void> {
-    const server = this.srv;
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
-    // A sandboxed session's turn never runs Codex's tools outside its sandbox.
-    const refused = this.sandboxHook && req.sessionId && req.role !== "licensing" ? await this.sandboxHook.codexRefusal(req.sessionId) : null;
-    if (refused) throw new Error(refused);
-    const { threadId, fresh, toldSurface } = await this.openThread(server, req, key);
+    // A sandboxed session's turn runs Codex inside its sandbox, never outside.
+    const { server, sandbox, done } = await this.serverFor(req);
+    let closed = false;
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      done();
+    };
+    try {
+      await this.runTurnOn(server, sandbox, req, queue, key, finish);
+    } catch (err) {
+      finish();
+      throw err;
+    }
+  }
+
+  private async runTurnOn(
+    server: CodexServer,
+    sandbox: CodexSandboxLaunch | null,
+    req: StreamRequest,
+    queue: ChunkQueue,
+    key: string,
+    finish: () => void,
+  ): Promise<void> {
+    const { threadId, fresh, toldSurface } = await this.openThread(server, req, key, sandbox);
     // A thread that carries on already has what was injected between turns.
     const messages = fresh ? req.messages : withoutNativeDelivered(req.messages);
     const prompt = promptForTurn(messages, { fresh: fresh && req.messages.length > 1 });
@@ -852,6 +1007,8 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     queue.onClose(() => {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
+      // The turn's sentinels die with it.
+      finish();
     });
 
     const effort = req.model.supportsReasoning ? effortMaps.get(req.model.id)?.get(req.reasoning) : undefined;
@@ -867,7 +1024,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
           cwd: resolveCwd(req.cwd),
           ...(req.model.id !== "default" ? { model: req.model.id } : {}),
           ...(effort ? { effort } : {}),
-          ...codexTurnPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)),
+          ...(sandbox ? CODEX_SANDBOXED_TURN_POLICY : codexTurnPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id))),
         },
         60_000,
       );
@@ -886,10 +1043,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
    * running turn id so a late steer can't land in the next turn by mistake.
    */
   async steer(req: SteerRequest): Promise<boolean> {
-    const server = this.server;
-    if (!server) return false;
     const known = this.threads.get(`${req.sessionKey}:${req.role ?? "default"}`);
-    if (!known || known.generation !== server.generation) return false;
+    const server = known?.server;
+    if (!known || !server || known.generation !== server.generation) return false;
     const turn = server.turns.get(known.threadId);
     if (!turn?.turnId) return false;
     try {
@@ -915,10 +1071,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
    * Only into a thread this server has open and that isn't mid-turn.
    */
   async inject(req: SteerRequest): Promise<boolean> {
-    const server = this.server;
-    if (!server) return false;
     const known = this.threads.get(`${req.sessionKey}:${req.role ?? "default"}`);
-    if (!known || known.generation !== server.generation || server.turns.has(known.threadId)) return false;
+    const server = known?.server;
+    if (!known || !server || known.generation !== server.generation || server.turns.has(known.threadId)) return false;
     try {
       await server.request(
         "thread/inject_items",
@@ -946,8 +1101,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     }
     const queue = new ChunkQueue();
     const run = (async () => {
-      const server = this.srv;
-      const { threadId, fresh } = await this.openThread(server, req, key);
+      const { server, sandbox, done } = await this.serverFor(req);
+      queue.onClose(done);
+      const { threadId, fresh } = await this.openThread(server, req, key, sandbox);
       if (fresh) throw new Error("Codex has no conversation to compact yet.");
       if (server.turns.has(threadId)) throw new Error("Codex is still finishing the previous turn.");
       const turn: CodexTurn = {
@@ -984,5 +1140,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
 
   shutdown(): void {
     this.server?.stop();
+    for (const { server } of this.sandboxServers.values()) server.stop();
+    this.sandboxServers.clear();
   }
 }

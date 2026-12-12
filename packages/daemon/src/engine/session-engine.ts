@@ -488,6 +488,7 @@ export class SessionEngine {
       store: this.store,
       home: teacodeHome(),
       isTurnRunning: (sessionId) => this.isTurnRunning(sessionId),
+      stopTurns: (sessionId) => this.stopAllTurns(sessionId),
       fork: async (sessionId, forkOpts) => (await this.forkSession(sessionId, { ...forkOpts, sandboxed: true })).id,
       sessionChanged: (sessionId) => void this.emitSessionUpdated(sessionId),
       daemonUrl: () => this.daemonHttpUrl,
@@ -3491,6 +3492,18 @@ export class SessionEngine {
   /** Whether the session's main agent has a turn running (or starting): what a steer-only send joins. */
   isMainTurnRunning(sessionId: string): boolean {
     return this.isBusy(sessionId);
+  }
+
+  /**
+   * Stops every running turn of the session, the main agent's and its
+   * subagents' (as chat.stop does for each), and waits (bounded) for them to wind down.
+   */
+  async stopAllTurns(sessionId: string): Promise<void> {
+    for (const key of [...this.activeTurns.keys()]) {
+      if (key === sessionId) this.stopChat(sessionId);
+      else if (key.startsWith(`${sessionId}:`)) this.stopChat(sessionId, key.slice(sessionId.length + 1));
+    }
+    for (let i = 0; i < 250 && this.isTurnRunning(sessionId); i++) await Bun.sleep(20);
   }
 
   /** Whether any turn of the session (its main agent's or a subagent's) is running. */

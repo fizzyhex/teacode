@@ -276,6 +276,22 @@ export class SandboxHost {
     return sentinel;
   }
 
+  /** Revokes a sentinel `loopbackSentinel` minted (its turn ended): the daemon refuses it from then on. */
+  revokeLoopbackSentinel(sentinel: string): void {
+    if (this.alive) this.transport.send({ t: "loopback-secret", sentinel, value: null });
+  }
+
+  /**
+   * Registers `sentinel` for `value`, a vendor API sign-in the proxy puts back
+   * for `policy.vendorSecrets` (null revokes it). False when the policy has
+   * no such target or the worker is gone: then the sentinel must not be used.
+   */
+  setVendorSecret(sentinel: string, value: string | null): boolean {
+    if (!this.policy.vendorSecrets?.targets.length || !this.policy.tlsTerminate || !this.alive) return false;
+    this.transport.send({ t: "vendor-secret", sentinel, value });
+    return true;
+  }
+
   /**
    * The command's variables as the sandbox gets them: each secret bound for
    * the daemon replaced by a sentinel of its own (dropped when the policy has

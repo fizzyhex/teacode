@@ -110,6 +110,9 @@ export class SandboxWorkerCore {
       case "loopback-secret":
         this.backend.setLoopbackSecret?.(msg.sentinel, msg.value);
         return;
+      case "vendor-secret":
+        this.backend.setVendorSecret?.(msg.sentinel, msg.value);
+        return;
       case "shutdown":
         void this.shutdown();
         return;

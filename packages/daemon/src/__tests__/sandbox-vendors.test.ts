@@ -1,11 +1,12 @@
-// Vendor agents in sandboxed sessions (S3), with fakes: Claude Code is
-// started through the session's vendor host (never a plain spawn), sees only
-// a sentinel credential and its own config folder, and nothing it can read
-// holds the real token; Codex, ACP agents and Antigravity are refused there.
+// Vendor agents in sandboxed sessions (S3), with fakes: Claude Code and Codex
+// are started through the session's vendor host (never a plain spawn), see
+// only sentinel credentials and their own config folders, and nothing they
+// can read holds the real token; sentinels live for one turn; ACP agents and
+// Antigravity are refused there. sandbox-codex-live.test.ts runs Codex for real.
 // sandbox-claude-live.test.ts runs the real thing (TEACODE_SRT_LIVE=1).
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
@@ -23,9 +24,13 @@ import { SandboxHost, type WorkerTransport } from "../sandbox/host.ts";
 import { canRunSandboxed, setVendorSandboxCheck } from "../sandbox/models.ts";
 import type { DaemonToWorker, WorkerPolicy, WorkerToDaemon } from "../sandbox/protocol.ts";
 import type { SandboxPrepared } from "../sandbox/service.ts";
-import { claudeSecret, readClaudeCredentialsFile } from "../sandbox/vendor-credentials.ts";
+import { loopbackFilter, LoopbackSecrets } from "../sandbox/loopback-secrets.ts";
+import { claudeSecret, codexSecret, readClaudeCredentialsFile, readCodexAuthFile } from "../sandbox/vendor-credentials.ts";
+import { vendorSecretDecision, VendorSecrets } from "../sandbox/vendor-secrets.ts";
 import {
   CLAUDE_API_HOSTS,
+  CODEX_SECRET_TARGETS,
+  type CodexSandboxHook,
   newInputFile,
   relayedExecCommand,
   VendorSandboxes,
@@ -305,6 +310,7 @@ function recordingHook(opts: { sandboxed: () => boolean; fail?: string; key?: ()
   const spawned: { argv: string[]; env: Record<string, string> }[] = [];
   const dir = join(scratch, `hook-${Math.random().toString(36).slice(2)}`);
   let released = 0;
+  let ended = 0;
   const hook: ClaudeSandboxHook = {
     async claudeLaunch(_sessionId, binary) {
       if (!opts.sandboxed()) return null;
@@ -325,12 +331,18 @@ function recordingHook(opts: { sandboxed: () => boolean; fail?: string; key?: ()
           return { pid: p.pid, stdin: p.stdin, stdout: p.stdout, stderr: p.stderr, exited: p.exited, kill: () => p.kill() };
         },
         refresh: async () => {},
+        bindTokenFile: (path) => {
+          const file = path ?? join(dir, "launch", `token-${Math.random().toString(36).slice(2)}`);
+          writeFileSync(file, launch.agentToken ?? "");
+          return file;
+        },
+        endTurn: () => void ended++,
         release: () => void released++,
       };
       return { ok: true, launch };
     },
   };
-  return { hook, spawned, dir, released: () => released };
+  return { hook, spawned, dir, released: () => released, ended: () => ended };
 }
 
 describe("Claude Code adapter in a sandboxed session", () => {
@@ -359,13 +371,17 @@ describe("Claude Code adapter in a sandboxed session", () => {
       expect(mcpFile.startsWith(join(rec.dir, "launch"))).toBe(true);
       const mcp = JSON.parse(readFileSync(mcpFile, "utf8")).mcpServers.teacode;
       expect(mcp.command).toBe("C:/staged/bun.exe");
-      expect(mcp.env.TEACODE_DAEMON_TOKEN).toBe("tcs_session");
+      // The token is read from a file each call (it changes per turn), never in the config.
+      expect(mcp.env.TEACODE_DAEMON_TOKEN).toBeUndefined();
+      expect(readFileSync(mcp.env.TEACODE_DAEMON_TOKEN_FILE, "utf8")).toBe("tcs_session");
+      expect(rec.ended()).toBe(1);
       expect(argv[argv.indexOf("--append-system-prompt-file") + 1]!.startsWith(join(rec.dir, "launch"))).toBe(true);
 
       // The same sandbox: the live process carries on (its claim released for the turn's extra one).
       await collect(adapter.stream(request(claudeModel(), cwd)));
       expect(rec.spawned).toHaveLength(1);
       expect(rec.released()).toBe(1);
+      expect(rec.ended()).toBe(2);
 
       // Sandbox turned off: a process started inside it doesn't carry on outside, and the new one is a plain spawn.
       sandboxed = false;
@@ -431,21 +447,12 @@ describe("Claude Code in a sandboxed session: no daemon token, no gateway secret
   }, 60_000);
 });
 
-describe("Codex and the rest in a sandboxed session", () => {
-  test("Codex refuses before starting its app-server", async () => {
-    const adapter = new CodexAppServerAdapter(getProviderSpec("codex")!, { binaryFor: () => join(scratch, "no-codex.exe") }, new PermissionBroker(), new NativeSessionBindings(join(scratch, "b3.json")));
-    const vendors = new VendorSandboxes({ sandbox: fakeService({ sandboxed: true, shell: "bash" }).service });
-    adapter.setSandbox(vendors);
-    const model: ModelInfo = { ...claudeModel(), provider: "codex", transport: "codex-app-server", displayName: "Codex" };
-    const chunks = await collect(adapter.stream(request(model, scratch)));
-    expect(chunks).toEqual([{ type: "error", message: expect.stringContaining("Codex can't work in a sandboxed session") }]);
-  });
-
+describe("ACP agents and the rest in a sandboxed session", () => {
   test("which models can run sandboxed", () => {
     setVendorSandboxCheck(vendorRunsSandboxed);
     const m = (transport: ModelInfo["transport"], extra: Partial<ModelInfo> = {}): ModelInfo => ({ ...claudeModel(), transport, ...extra });
     expect(canRunSandboxed(m("claude-code"))).toBe(true);
-    expect(canRunSandboxed(m("codex-app-server"))).toBe(false);
+    expect(canRunSandboxed(m("codex-app-server"))).toBe(true);
     expect(canRunSandboxed(m("acp"))).toBe(false);
     expect(canRunSandboxed(m("agy-acp"))).toBe(false);
     expect(canRunSandboxed(m("pi-ai"))).toBe(true);
@@ -457,11 +464,11 @@ describe("Codex and the rest in a sandboxed session", () => {
     const registry = new ModelRegistry();
     let sandboxed = true;
     registry.setSandboxCheck(async () => sandboxed);
-    const codex: ModelInfo = { ...claudeModel(), provider: "codex", transport: "codex-app-server", displayName: "Codex" };
-    const refused = await collect(registry.stream(request(codex, scratch)));
+    const gemini: ModelInfo = { ...claudeModel(), provider: "gemini", transport: "acp", displayName: "Gemini" };
+    const refused = await collect(registry.stream(request(gemini, scratch)));
     expect(refused).toEqual([{ type: "error", message: expect.stringContaining("can't work in a sandboxed session") }]);
     sandboxed = false;
-    const other = await collect(registry.stream(request(codex, scratch)));
+    const other = await collect(registry.stream(request(gemini, scratch)));
     expect(other.some((c) => c.type === "error" && c.message.includes("sandboxed"))).toBe(false);
   });
 
@@ -473,11 +480,357 @@ describe("Codex and the rest in a sandboxed session", () => {
       { ...claudeModel(), provider: "codex", id: "gpt", transport: "codex-app-server", displayName: "Codex" },
       { ...claudeModel(), provider: "gemini", id: "g", transport: "acp", displayName: "Gemini" },
     ];
-    const engine = { registry: { list: () => models, resolveMention: () => ({ model: models[2]! }) } } as unknown as SessionEngine;
+    const engine = { registry: { list: () => models, resolveMention: () => ({ model: models[3]! }) } } as unknown as SessionEngine;
     expect(chatModels(engine).map((m) => m.displayName)).toEqual(["GLM", "Claude", "Codex", "Gemini"]);
-    expect(chatModels(engine, { sandboxed: true }).map((m) => m.displayName)).toEqual(["GLM", "Claude"]);
-    expect(guestModels(engine, ["codex/gpt", "openrouter/glm"]).map((m) => m.displayName)).toEqual(["GLM"]);
+    expect(chatModels(engine, { sandboxed: true }).map((m) => m.displayName)).toEqual(["GLM", "Claude", "Codex"]);
+    expect(guestModels(engine, ["gemini/g", "openrouter/glm"]).map((m) => m.displayName)).toEqual(["GLM"]);
     // The default the friends fall back on can't run sandboxed: none.
     expect(guestModels(engine, [])).toEqual([]);
+  });
+});
+
+// --- Codex in srt -----------------------------------------------------------------
+
+const REAL_ACCESS = (() => {
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  return `${b64({ alg: "RS256", typ: "JWT" })}.${b64({ exp: Math.floor(Date.now() / 1000) + 86_400, "https://api.openai.com/auth": { chatgpt_account_id: "acct-REAL-0001", chatgpt_plan_type: "plus" }, "https://api.openai.com/profile": { email: "owner@example.com" } })}.REALSIGNATURE`;
+})();
+const REAL_ACCOUNT = "acct-REAL-0001";
+const chatgptCred = (access = REAL_ACCESS) => ({ ok: true as const, credential: { kind: "chatgpt" as const, accessToken: access, accountId: REAL_ACCOUNT, planType: "plus", expiresAt: Date.now() + 86_400_000 } });
+
+/** A FakeBackend that also keeps the worker's sentinel tables, as srtBackend does. */
+class SentinelBackend extends FakeBackend {
+  loopback = new LoopbackSecrets();
+  vendor = new VendorSecrets();
+  setLoopbackSecret(sentinel: string, value: string | null): void {
+    this.loopback.set(sentinel, value);
+  }
+  setVendorSecret(sentinel: string, value: string | null): void {
+    this.vendor.set(sentinel, value);
+  }
+}
+
+/** A launcher bash can exec (`<launcher> app-server`) for the mock app-server. */
+function mockCodexLauncher(): string {
+  const fixture = resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts").replace(/\\/g, "/");
+  const path = join(scratch, "mock-codex");
+  writeFileSync(path, `#!/bin/sh\nexec "${process.execPath.replace(/\\/g, "/")}" "${fixture}" "$@"\n`);
+  if (process.platform !== "win32") chmodSync(path, 0o755);
+  return path;
+}
+
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => (statSync(join(dir, name)).isDirectory() ? filesUnder(join(dir, name)) : [join(dir, name)]));
+}
+
+function codexVendors(opts: { backend: SandboxBackend; sent: DaemonToWorker[]; svc: ReturnType<typeof fakeService>; launcher?: string; cred?: () => Promise<unknown> }) {
+  return new VendorSandboxes({
+    sandbox: opts.svc.service,
+    transport: () => inProcessTransport(opts.backend, opts.sent),
+    codexSecret: (opts.cred ?? (async () => chatgptCred())) as never,
+    stageCodex: async (b) => ({ binaryPath: opts.launcher ?? b, pathDirs: [] }),
+    stageMcp: async () => ({ command: "C:/staged/bun.exe", args: ["C:/staged/mcp-bash.js"] }),
+    inputRelay: false,
+    agentToken: () => "tcs_session",
+  });
+}
+
+describe("vendor host for Codex", () => {
+  test("policy: TLS terminated, Codex's API hosts and paths, sign-in and telemetry hosts denied; CODEX_HOME seeded; sentinels only inside", async () => {
+    const backend = new SentinelBackend();
+    const sent: DaemonToWorker[] = [];
+    const svc = fakeService({ sandboxed: true, shell: bash.kind === "bash" ? bash.binary : "bash" });
+    const vendors = codexVendors({ backend, sent, svc });
+    const res = await vendors.codexLaunch("s1", join(scratch, "codex.exe"));
+    if (!res?.ok) throw new Error(JSON.stringify(res));
+    const policy = backend.policies[0]!;
+    expect(policy.tlsTerminate).toBe(true);
+    expect(policy.credentials).toBeUndefined();
+    expect(policy.vendorSecrets).toEqual({ targets: CODEX_SECRET_TARGETS });
+    expect(policy.network.allowedDomains).toEqual(expect.arrayContaining(["pypi.org", "127.0.0.1:4790", "chatgpt.com"]));
+    expect(policy.network.deniedDomains).toEqual(expect.arrayContaining(["auth.openai.com", "statsigapi.net", "sentry.io"]));
+    expect(policy.filesystem).toEqual(sessionPolicy(policy.shell, svc.cwd).filesystem);
+
+    const launch = res.launch;
+    expect(launch.codexHome).toBe(join(svc.sbxDir, "codex"));
+    expect(launch.env.CODEX_HOME).toBe(launch.codexHome);
+    const config = readFileSync(join(launch.codexHome, "config.toml"), "utf8");
+    expect(config).toContain('approval_policy = "never"');
+    expect(config).toContain('sandbox_mode = "danger-full-access"');
+    expect(config).toContain("apps = false");
+    expect(config).toContain("[analytics]\nenabled = false");
+    expect(existsSync(join(launch.codexHome, "auth.json"))).toBe(false);
+
+    // The sign-in Codex is given: sentinels shaped like the real thing.
+    if (launch.auth.type !== "chatgptAuthTokens") throw new Error("auth");
+    expect(launch.auth.accessToken.split(".")).toHaveLength(3);
+    expect(launch.auth.accessToken).not.toBe(REAL_ACCESS);
+    // The account id is real (Codex matches it against the backend's workspace list); it is no credential.
+    expect(launch.auth.chatgptAccountId).toBe(REAL_ACCOUNT);
+    expect(launch.auth.chatgptPlanType).toBe("plus");
+    expect(JSON.stringify(launch.auth)).not.toContain("owner@example.com");
+    // The worker holds the real values, for those sentinels.
+    expect(sent).toContainEqual({ t: "vendor-secret", sentinel: launch.auth.accessToken, value: REAL_ACCESS } as DaemonToWorker);
+    expect(launch.agentToken).toMatch(/^tcsentinel_[0-9a-f]{40}$/);
+    const tokenFile = launch.bindTokenFile();
+    expect(readFileSync(tokenFile, "utf8")).toBe(launch.agentToken!);
+    expect(JSON.stringify(launch.env)).not.toContain(REAL_ACCESS);
+    for (const f of filesUnder(svc.sbxDir)) expect(readFileSync(f, "utf8").includes(REAL_ACCESS)).toBe(false);
+
+    // The proxy: real values on Codex's API paths over HTTPS; a sentinel anywhere else is refused.
+    const req = (url: string) => new Request(url, { headers: { authorization: `Bearer ${(launch.auth as { accessToken: string }).accessToken}`, "chatgpt-account-id": (launch.auth as { chatgptAccountId: string }).chatgptAccountId } });
+    const info = (host: string, path: string, scheme: "https" | "http" = "https") => ({ scheme, target: { host, port: 443 }, requestTarget: path, normalizedRequestTarget: path });
+    const ok = vendorSecretDecision(backend.vendor, CODEX_SECRET_TARGETS, req("https://chatgpt.com/backend-api/codex/responses"), info("chatgpt.com", "/backend-api/codex/responses"));
+    expect(ok).toEqual({ action: "allow", setHeaders: [["authorization", `Bearer ${REAL_ACCESS}`]] });
+    for (const [host, path, scheme] of [
+      ["chatgpt.com", "/backend-api/conversations", "https"],
+      ["chatgpt.com", "/backend-api/codex/responsesX", "https"],
+      ["evil.example", "/backend-api/codex/responses", "https"],
+      ["chatgpt.com", "/backend-api/codex/responses", "http"],
+    ] as const) {
+      expect(vendorSecretDecision(backend.vendor, CODEX_SECRET_TARGETS, req(`https://${host}${path}`), info(host, path, scheme))?.action).toBe("deny");
+    }
+    expect(vendorSecretDecision(backend.vendor, CODEX_SECRET_TARGETS, new Request("https://chatgpt.com/x"), info("chatgpt.com", "/x"))).toBeNull();
+
+    // A renewed sign-in reaches the live sentinels.
+    const renewed = REAL_ACCESS.replace("REALSIGNATURE", "RENEWED");
+    (vendors as unknown as { deps: { codexSecret: unknown } }).deps.codexSecret = async () => chatgptCred(renewed);
+    await launch.refresh(true);
+    await Bun.sleep(10);
+    expect(sent).toContainEqual({ t: "vendor-secret", sentinel: launch.auth.accessToken, value: renewed } as DaemonToWorker);
+
+    // The turn ends: its sentinels die (the token file is blanked), and the next turn's are new.
+    launch.endTurn();
+    await Bun.sleep(10);
+    expect(backend.vendor.size).toBe(0);
+    expect(sent).toContainEqual({ t: "vendor-secret", sentinel: launch.auth.accessToken, value: null } as DaemonToWorker);
+    expect(sent).toContainEqual({ t: "loopback-secret", sentinel: launch.agentToken!, value: null } as DaemonToWorker);
+    expect(readFileSync(tokenFile, "utf8")).toBe("");
+    expect(vendorSecretDecision(backend.vendor, CODEX_SECRET_TARGETS, req("https://chatgpt.com/backend-api/codex/responses"), info("chatgpt.com", "/backend-api/codex/responses"))).toBeNull();
+    const next = await vendors.codexLaunch("s1", join(scratch, "codex.exe"));
+    if (!next?.ok) throw new Error("next");
+    expect(next.launch.agentToken).not.toBe(launch.agentToken);
+    expect((next.launch.auth as { accessToken: string }).accessToken).not.toBe(launch.auth.accessToken);
+    expect(vendors.liveWorkers()).toHaveLength(1);
+    next.launch.endTurn();
+    next.launch.release();
+    launch.release();
+    expect(vendors.liveWorkers()).toHaveLength(0);
+  });
+
+  test("not sandboxed: null; sandbox unavailable, no sign-in or nothing to stage: the reason, no worker", async () => {
+    const shell = bash.kind === "bash" ? bash.binary : "bash";
+    const mk = (svc: ReturnType<typeof fakeService>, cred: unknown = chatgptCred(), stage?: () => Promise<never>) =>
+      new VendorSandboxes({
+        sandbox: svc.service,
+        transport: () => {
+          throw new Error("no worker may start");
+        },
+        codexSecret: (async () => cred) as never,
+        stageCodex: stage ?? (async (b) => ({ binaryPath: b, pathDirs: [] })),
+        stageMcp: async () => null,
+      });
+    expect(await mk(fakeService({ sandboxed: false, shell })).codexLaunch("s", "codex.exe")).toBeNull();
+    expect(await mk(fakeService({ sandboxed: true, shell, fail: "Not run: srt isn't installed." })).codexLaunch("s", "codex.exe")).toEqual({ ok: false, reason: "Not run: srt isn't installed." });
+    expect(await mk(fakeService({ sandboxed: true, shell }), { ok: false, reason: "Codex isn't signed in" }).codexLaunch("s", "codex.exe")).toEqual({
+      ok: false,
+      reason: expect.stringContaining("isn't signed in"),
+    });
+    const staged = await mk(fakeService({ sandboxed: true, shell }), chatgptCred(), async () => {
+      throw new Error("no native codex.exe");
+    }).codexLaunch("s", "codex.cmd");
+    expect(staged).toEqual({ ok: false, reason: expect.stringContaining("couldn't be staged") });
+  });
+});
+
+describe("Codex credentials", () => {
+  test("ChatGPT tokens from Codex's file (expiry from the JWT), renewed through Codex near expiry or when forced; API key; expired fails", async () => {
+    const dir = join(scratch, "codex-home");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "auth.json");
+    const now = 1_000_000_000_000;
+    const jwt = (exp: number, sig: string) => {
+      const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+      return `${b64({ alg: "RS256" })}.${b64({ exp: exp / 1000, "https://api.openai.com/auth": { chatgpt_plan_type: "pro", chatgpt_account_id: "acct-1" } })}.${sig}`;
+    };
+    const write = (access: string) => writeFileSync(file, JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: access, refresh_token: "r", id_token: "i", account_id: "acct-1" } }));
+    write(jwt(now + 86_400_000, "fresh"));
+    const fresh = await codexSecret({ env: { CODEX_HOME: dir }, now: () => now });
+    expect(fresh).toEqual({ ok: true, credential: { kind: "chatgpt", accessToken: jwt(now + 86_400_000, "fresh"), accountId: "acct-1", planType: "pro", expiresAt: now + 86_400_000 } });
+    // Near expiry: the user's Codex renews it (it rotates its own refresh token); the refresh token never leaves the file.
+    write(jwt(now + 60_000, "old"));
+    let renewed = 0;
+    const renew = async () => {
+      renewed++;
+      write(jwt(now + 86_400_000, "renewed"));
+    };
+    const r = await codexSecret({ env: { CODEX_HOME: dir }, now: () => now, renew });
+    expect(renewed).toBe(1);
+    expect(r.ok && r.credential.kind === "chatgpt" && r.credential.accessToken.endsWith("renewed")).toBe(true);
+    expect(JSON.stringify(r)).not.toContain('"r"');
+    await codexSecret({ env: { CODEX_HOME: dir }, now: () => now, renew, force: true });
+    expect(renewed).toBe(2);
+    write(jwt(now - 1, "dead"));
+    expect(await codexSecret({ env: { CODEX_HOME: dir }, now: () => now, renew: async () => {} })).toEqual({ ok: false, reason: expect.stringContaining("expired") });
+    writeFileSync(file, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-file" }));
+    expect(await codexSecret({ env: { CODEX_HOME: dir } })).toEqual({ ok: true, credential: { kind: "apiKey", apiKey: "sk-file" } });
+    expect(await codexSecret({ env: { CODEX_HOME: dir, CODEX_API_KEY: "sk-env" } })).toEqual({ ok: true, credential: { kind: "apiKey", apiKey: "sk-env" } });
+    expect(readCodexAuthFile(join(dir, "missing.json"))).toEqual({ ok: false, reason: expect.stringContaining("isn't signed in") });
+  });
+});
+
+describe("Codex adapter in a sandboxed session", () => {
+  const codexModel = (): ModelInfo => ({ ...claudeModel(), id: "default", provider: "codex", transport: "codex-app-server", displayName: "Codex" });
+
+  test.skipIf(bash.kind !== "bash")(
+    "sandboxed: app-server inside the vendor host, own CODEX_HOME, signed in with sentinels each turn, MCP token from a per-turn file; refresh answered with sentinels; unsandboxed unchanged",
+    async () => {
+      const backend = new SentinelBackend();
+      const sent: DaemonToWorker[] = [];
+      const svc = fakeService({ sandboxed: true, shell: bash.kind === "bash" ? bash.binary : "bash" });
+      let sandboxed = true;
+      const service = { ...svc.service, prepare: async () => (sandboxed ? svc.service.prepare() : null) };
+      const launcher = mockCodexLauncher();
+      const vendors = codexVendors({ backend, sent, svc: { ...svc, service }, launcher });
+      const plainBin = (() => {
+        const fixture = resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts");
+        if (process.platform !== "win32") return launcher;
+        const path = join(scratch, "mock-codex-plain.cmd");
+        writeFileSync(path, `@"${process.execPath}" "${fixture}" %*\r\n`);
+        return path;
+      })();
+      const adapter = new CodexAppServerAdapter(getProviderSpec("codex")!, { binaryFor: () => plainBin }, new PermissionBroker(), new NativeSessionBindings(join(scratch, "b-codex.json")));
+      adapter.setSandbox(vendors);
+      adapter.setDaemonHttpUrl("http://127.0.0.1:4790", "daemon-agent-token");
+      const report = async (content: string) => {
+        const chunks = await collect(adapter.stream({ ...request(codexModel(), svc.cwd, "s1"), messages: [{ role: "user", content }] }));
+        const errors = chunks.filter((c) => c.type === "error");
+        if (errors.length) throw new Error(JSON.stringify(errors));
+        return JSON.parse(chunks.map((c) => (c.type === "text_delta" ? c.delta : "")).join("")) as Record<string, any>;
+      };
+      try {
+        const one = await report("do it");
+        // Started through the worker: the staged launcher, inside the sandbox.
+        const run = sent.find((m): m is Extract<DaemonToWorker, { t: "run" }> => m.t === "run")!;
+        expect(run.command).toContain("mock-codex");
+        expect(run.command).toContain("app-server");
+        expect(run.env.CODEX_HOME).toBe(join(svc.sbxDir, "codex"));
+        expect(one.codexHome).toBe(join(svc.sbxDir, "codex"));
+        // Its own sandbox off, approvals never: srt is the boundary.
+        expect(one.thread).toEqual({ approvalPolicy: "never", sandbox: "danger-full-access" });
+        expect(one.turn).toEqual({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
+        // Signed in with sentinels the worker holds the real values for.
+        const login1 = one.logins[0];
+        expect(login1.type).toBe("chatgptAuthTokens");
+        expect(backend.vendor.size).toBe(0); // the turn is over: revoked
+        expect(sent).toContainEqual({ t: "vendor-secret", sentinel: login1.accessToken, value: REAL_ACCESS } as DaemonToWorker);
+        expect(sent).toContainEqual({ t: "vendor-secret", sentinel: login1.accessToken, value: null } as DaemonToWorker);
+        // MCP: the staged server, its token from a file, the proxy variables passed on, none of the user's servers.
+        const cfg = one.config as Record<string, unknown>;
+        expect(cfg["mcp_servers.teacode.command"]).toBe("C:/staged/bun.exe");
+        const mcpEnv = cfg["mcp_servers.teacode.env"] as Record<string, string>;
+        expect(mcpEnv.TEACODE_DAEMON_TOKEN).toBeUndefined();
+        expect(cfg["mcp_servers.teacode.env_vars"]).toEqual(expect.arrayContaining(["HTTP_PROXY", "HTTPS_PROXY"]));
+        const tokenFile = mcpEnv.TEACODE_DAEMON_TOKEN_FILE!;
+        expect(readFileSync(tokenFile, "utf8")).toBe(""); // blanked when the turn ended
+        // No real sign-in anywhere the sandbox can read, nor in what started the process.
+        expect(JSON.stringify(sent.filter((m) => m.t === "run"))).not.toContain(REAL_ACCESS);
+        for (const f of filesUnder(svc.sbxDir)) expect(readFileSync(f, "utf8").includes(REAL_ACCESS)).toBe(false);
+
+        // Turn 2: the same process, a new sign-in and token sentinel; the file gets the new one while it runs.
+        const two = await report("again");
+        expect(two.pid).toBe(one.pid);
+        expect(sent.filter((m) => m.t === "run")).toHaveLength(1);
+        expect(two.logins).toHaveLength(2);
+        expect(two.logins[1].accessToken).not.toBe(login1.accessToken);
+        const tokenSentinels = sent.filter((m): m is Extract<DaemonToWorker, { t: "loopback-secret" }> => m.t === "loopback-secret" && m.value === "tcs_session").map((m) => m.sentinel);
+        expect(new Set(tokenSentinels).size).toBe(2);
+
+        // Codex asks for a fresh sign-in mid-turn (the API refused it): renewed outside, answered with sentinels.
+        const refreshed = (await report("AUTH_REFRESH")).refreshed;
+        expect(refreshed.accessToken.split(".")).toHaveLength(3);
+        expect(JSON.stringify(refreshed)).not.toContain(REAL_ACCESS);
+        expect(refreshed.chatgptPlanType).toBe("plus");
+
+        // Unsandboxed: the user's own app-server, a plain spawn, the approval policy as before.
+        sandboxed = false;
+        const plain = await report("do it");
+        expect(plain.pid).not.toBe(one.pid);
+        expect(plain.codexHome).toBeNull();
+        expect(plain.logins).toEqual([]);
+        expect(sent.filter((m) => m.t === "run")).toHaveLength(1);
+        expect((plain.config as Record<string, unknown>)["mcp_servers.teacode.env"]).toMatchObject({ TEACODE_DAEMON_TOKEN: "daemon-agent-token" });
+      } finally {
+        adapter.shutdown();
+        vendors.shutdown();
+      }
+    },
+    60_000,
+  );
+
+  test("sandboxed and Codex can't run there: the turn fails with the reason, nothing is started", async () => {
+    let spawned = 0;
+    const hook: CodexSandboxHook = { codexLaunch: async () => ({ ok: false, reason: "Codex can't run in this sandboxed session: no sign-in." }) };
+    const adapter = new CodexAppServerAdapter(getProviderSpec("codex")!, { binaryFor: () => (spawned++, join(scratch, "no-codex.exe")) }, new PermissionBroker(), new NativeSessionBindings(join(scratch, "b-codex2.json")));
+    adapter.setSandbox(hook);
+    const chunks = await collect(adapter.stream(request(codexModel(), scratch)));
+    expect(chunks).toEqual([{ type: "error", message: "Codex can't run in this sandboxed session: no sign-in." }]);
+    adapter.shutdown();
+  });
+});
+
+describe("per-turn sentinels for the daemon token (L4)", () => {
+  test("a sentinel from turn 1 gets 401 in turn 2", async () => {
+    const backend = new SentinelBackend();
+    const sent: DaemonToWorker[] = [];
+    const svc = fakeService({ sandboxed: true, shell: bash.kind === "bash" ? bash.binary : "bash" });
+    // A daemon that takes the session's real token only.
+    const daemon = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => new Response(null, { status: r.headers.get("authorization") === "Bearer tcs_session" ? 200 : 401 }) });
+    const target = `127.0.0.1:${daemon.port}`;
+    const service = { ...svc.service, liveHost: () => ({ policy: { ...sessionPolicy("bash", svc.cwd), loopbackSecrets: { targets: [target] } } }) as unknown as SandboxHost };
+    const vendors = new VendorSandboxes({
+      sandbox: service,
+      transport: () => inProcessTransport(backend, sent),
+      claudeSecret: async () => ({ ok: true, secret: { name: "CLAUDE_CODE_OAUTH_TOKEN", value: REAL } }),
+      stageClaude: async (b) => b,
+      stageMcp: async () => null,
+      inputRelay: false,
+      agentToken: () => "tcs_session",
+    });
+    // What the worker's proxy does with a request the MCP server sends to the daemon.
+    const call = async (sentinel: string) => {
+      const req = new Request(`http://${target}/api/bash`, { headers: { authorization: `Bearer ${sentinel}` } });
+      const decision = await loopbackFilter(backend.loopback, [target])(req, { scheme: "http", target: { host: "127.0.0.1", port: daemon.port! } });
+      const headers = new Headers(req.headers);
+      for (const [k, v] of decision.setHeaders ?? []) headers.set(k, v);
+      return (await fetch(req.url, { headers })).status;
+    };
+    try {
+      const turn1 = await vendors.claudeLaunch("s1", join(scratch, "claude.exe"));
+      if (!turn1?.ok) throw new Error("turn1");
+      const file = turn1.launch.bindTokenFile();
+      const s1 = readFileSync(file, "utf8");
+      await Bun.sleep(10);
+      expect(await call(s1)).toBe(200);
+      turn1.launch.endTurn();
+
+      // Turn 2 on the same live process: a new sentinel in the same file; turn 1's is dead.
+      const turn2 = await vendors.claudeLaunch("s1", join(scratch, "claude.exe"));
+      if (!turn2?.ok) throw new Error("turn2");
+      turn2.launch.bindTokenFile(file);
+      const s2 = readFileSync(file, "utf8");
+      await Bun.sleep(10);
+      expect(s2).not.toBe(s1);
+      expect(await call(s2)).toBe(200);
+      expect(await call(s1)).toBe(401);
+      turn2.launch.endTurn();
+      await Bun.sleep(10);
+      expect(await call(s2)).toBe(401);
+      turn2.launch.release();
+      turn1.launch.release();
+    } finally {
+      daemon.stop(true);
+      vendors.shutdown();
+    }
   });
 });

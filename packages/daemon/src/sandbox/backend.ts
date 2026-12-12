@@ -5,6 +5,9 @@
 
 import { isLoopbackSecretName, isLoopbackSentinel, loopbackFilter, LoopbackSecrets } from "./loopback-secrets.ts";
 import type { WorkerPolicy } from "./protocol.ts";
+import { vendorSecretDecision, VendorSecrets } from "./vendor-secrets.ts";
+import { appendFileSync } from "node:fs";
+import type { FilterRequestCallback, RequestDecision, RequestInfo } from "@anthropic-ai/sandbox-runtime";
 
 /** srt's ask answer: only `true` allows; `{ allow: false, reason }` denies, and the client reads the reason. */
 export type AskAnswer = true | { allow: false; reason: string };
@@ -36,6 +39,8 @@ export interface SandboxBackend {
    * (`policy.loopbackSecrets`), or its revocation (`null`).
    */
   setLoopbackSecret?(sentinel: string, value: string | null): void;
+  /** A sentinel for the vendor's API sign-in (`policy.vendorSecrets`), or its revocation (`null`). */
+  setVendorSecret?(sentinel: string, value: string | null): void;
 }
 
 /**
@@ -88,6 +93,7 @@ export function srtBackend(): SandboxBackend {
   let srt: typeof import("@anthropic-ai/sandbox-runtime") | undefined;
   let policy: WorkerPolicy | undefined;
   const loopback = new LoopbackSecrets();
+  const vendor = new VendorSecrets();
   const load = async () => (srt ??= await import("@anthropic-ai/sandbox-runtime"));
   return {
     async initialize(p, ask) {
@@ -103,9 +109,7 @@ export function srtBackend(): SandboxBackend {
             // Sentinels for the daemon's own secrets become real values on their
             // way to its exact loopback host:port, over plain HTTP (never leaves
             // the machine): the only headers this hook sets.
-            ...(p.loopbackSecrets?.targets.length
-              ? { filterRequest: loopbackFilter(loopback, p.loopbackSecrets.targets), allowPlaintextHeaderSet: true }
-              : {}),
+            ...(requestFilter(p, loopback, vendor)),
           },
           filesystem: {
             denyRead: p.filesystem.denyRead,
@@ -140,10 +144,14 @@ export function srtBackend(): SandboxBackend {
     },
     async reset() {
       loopback.clear();
+      vendor.clear();
       if (srt) await srt.SandboxManager.reset();
     },
     setLoopbackSecret(sentinel, value) {
       loopback.set(sentinel, value);
+    },
+    setVendorSecret(sentinel, value) {
+      vendor.set(sentinel, value);
     },
     setSecret(name, value) {
       process.env[name] = value;
@@ -153,4 +161,42 @@ export function srtBackend(): SandboxBackend {
       if (srt && entry) srt.SandboxManager.getSentinelRegistry().register(name, value, entry.injectHosts);
     },
   };
+}
+
+/**
+ * srt's `filterRequest` for a worker's policy: the vendor's sign-in sentinels
+ * (vendor-secrets.ts) first, then the daemon's own loopback ones. None: no hook.
+ */
+export function requestFilter(
+  p: Pick<WorkerPolicy, "loopbackSecrets" | "vendorSecrets" | "tlsTerminate">,
+  loopback: LoopbackSecrets,
+  vendor: VendorSecrets,
+): { filterRequest?: FilterRequestCallback; allowPlaintextHeaderSet?: boolean } {
+  const loopbackTargets = p.loopbackSecrets?.targets ?? [];
+  const vendorTargets = p.tlsTerminate ? (p.vendorSecrets?.targets ?? []) : [];
+  if (!loopbackTargets.length && !vendorTargets.length) return {};
+  const loop = loopbackTargets.length ? loopbackFilter(loopback, loopbackTargets) : null;
+  // Diagnostics: TEACODE_SANDBOX_TRACE=<file> appends each request's host, path and decision (no headers).
+  const trace = process.env.TEACODE_SANDBOX_TRACE;
+  const decide = async (request: Request, info?: RequestInfo): Promise<RequestDecision> => {
+    if (vendorTargets.length) {
+      const decision = vendorSecretDecision(vendor, vendorTargets, request, info);
+      if (decision) return decision;
+    }
+    return loop ? loop(request, info) : { action: "allow" };
+  };
+  const filterRequest: FilterRequestCallback = async (request, info) => {
+    const decision = await decide(request, info);
+    if (trace) {
+      const path = (info?.requestTarget ?? "").split("?")[0];
+      try {
+        appendFileSync(trace, `${info?.scheme ?? "?"} ${info?.target?.host ?? "?"}:${info?.target?.port ?? "?"} ${request.method} ${path} -> ${decision.action}${decision.setHeaders?.length ? " (swapped)" : ""}\n`);
+      } catch {
+        // Diagnostics only
+      }
+    }
+    return decision;
+  };
+  // Plain-HTTP header sets: only the loopback swap makes any (vendor swaps need HTTPS).
+  return { filterRequest, ...(loopbackTargets.length ? { allowPlaintextHeaderSet: true } : {}) };
 }

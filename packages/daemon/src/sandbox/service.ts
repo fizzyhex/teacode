@@ -159,6 +159,13 @@ export interface SandboxServiceDeps {
   /** The daemon's home (`~/.teacode`): sandbox.db lives here, and sandboxed commands can't read it. */
   home: string;
   isTurnRunning(sessionId: string): boolean;
+  /**
+   * Stops every running turn of the session (its main agent's and its
+   * subagents', as a stop from the user does), resolving once they are
+   * stopped. Turning the sandbox off waits on this: a turn started inside the
+   * sandbox (a friend's, maybe) never carries on outside it.
+   */
+  stopTurns?(sessionId: string): Promise<void>;
   /** Fork a session without its vendor agents' native conversations (the fork replays): returns the new id. */
   fork(sessionId: string, opts: { title?: string }): Promise<string>;
   /** The session's meta changed (session.updated). */
@@ -264,6 +271,12 @@ export class SandboxService implements SandboxControl {
       await this.deps.store.saveMeta(meta);
     } else {
       if (!meta.sandbox) return;
+      // A turn started inside the sandbox stops first: it never continues outside it.
+      if (this.deps.isTurnRunning(sessionId)) {
+        if (!this.deps.stopTurns) throw new Error("A turn is running in the sandbox: stop it before turning the sandbox off.");
+        await this.deps.stopTurns(sessionId);
+        if (this.deps.isTurnRunning(sessionId)) throw new Error("The session's turn didn't stop, so its sandbox stays on. Try again in a moment.");
+      }
       delete meta.sandbox;
       await this.deps.store.saveMeta(meta);
       await this.release(sessionId, { removeFolder: true });

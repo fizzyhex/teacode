@@ -75,13 +75,16 @@ export function teacodeMcpServer(
   daemonHttpUrl: string | undefined,
   req: StreamRequest,
   daemonToken?: string,
+  /** A sandboxed vendor agent's: the file its token is read from on each call (it changes per turn), instead of `daemonToken`. */
+  daemonTokenFile?: string,
 ): McpServerSpec | null {
   if (!daemonHttpUrl || !req.sessionId) return null;
   const env: Record<string, string> = {
     TEACODE_DAEMON_HTTP: daemonHttpUrl,
     TEACODE_SESSION_ID: req.sessionId,
   };
-  if (daemonToken) env.TEACODE_DAEMON_TOKEN = daemonToken;
+  if (daemonTokenFile) env.TEACODE_DAEMON_TOKEN_FILE = daemonTokenFile;
+  else if (daemonToken) env.TEACODE_DAEMON_TOKEN = daemonToken;
   if (req.subagentId) env.TEACODE_SUBAGENT_ID = req.subagentId;
   if (req.role === "researcher") env.TEACODE_AGENT_ROLE = "researcher";
   return { name: "teacode", ...selfCommand("mcp-bash", MCP_BASH_SERVER_PATH), env };

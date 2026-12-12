@@ -261,10 +261,10 @@ describe("network asks", () => {
     const prepared = await h.svc.prepare(meta.id);
     expect(prepared?.ok).toBe(true);
     const policy = h.backend.policies[0]!;
-    expect(policy.network.allowedDomains).toEqual(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "127.0.0.1:45678", "localhost:45678"]);
+    expect(policy.network.allowedDomains).toEqual(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "127.0.0.1:45678"]);
     expect(policy.filesystem.allowWrite.map(grantFolderKey)).toContain(grantFolderKey(join(h.dir, "proj")));
     // The daemon's secrets go in as sentinels, swapped back for its own port only.
-    expect(policy.loopbackSecrets).toEqual({ targets: ["127.0.0.1:45678", "localhost:45678"] });
+    expect(policy.loopbackSecrets).toEqual({ targets: ["127.0.0.1:45678"] });
     // The session's folder is one daemon-side git treats as the sandbox's.
     expect(h.svc.writableRoots().map(grantFolderKey)).toContain(grantFolderKey(join(h.dir, "proj")));
     // Its sandbox folder is under the sandbox root, not teacode's temp root (which stays denied).
@@ -458,6 +458,30 @@ describe("sessions and shells", () => {
     const out = await engine.runBashFromMcp({ sessionId: id, command: "echo free", title: "t" });
     expect(out.outputForAgent).toContain("free");
     expect(backend.wrapped.length).toBe(1);
+  });
+
+  test("turning the sandbox off mid-turn stops the session's turns first (main and subagents); one that won't stop keeps it on", async () => {
+    const id = await sandboxedSession();
+    // Turns running inside the sandbox: the main agent's and a subagent's.
+    const turns = (engine as unknown as { activeTurns: Map<string, AbortController> }).activeTurns;
+    const main = new AbortController();
+    const sub = new AbortController();
+    turns.set(id, main);
+    turns.set(`${id}:sub1`, sub);
+    expect(engine.sandbox.isTurnRunning(id)).toBe(true);
+    await engine.sandbox.setSandboxed(id, false);
+    expect(main.signal.aborted).toBe(true);
+    expect(sub.signal.aborted).toBe(true);
+    expect(engine.isTurnRunning(id)).toBe(false);
+    expect(await engine.sandbox.isSandboxed(id)).toBe(false);
+
+    // A turn that doesn't stop: the sandbox stays on, and the caller hears why.
+    const id2 = await sandboxedSession();
+    const deps = (engine.sandbox as unknown as { deps: SandboxServiceDeps }).deps;
+    const stuck = new SandboxService({ ...deps, isTurnRunning: () => true, stopTurns: async () => {} });
+    services.push(stuck);
+    await expect(stuck.setSandboxed(id2, false)).rejects.toThrow(/didn't stop/);
+    expect((await engine.store.loadMeta(id2))?.sandbox?.enabled).toBe(true);
   });
 
   test("the agent note says what's writable, how the network works, and about Python", async () => {

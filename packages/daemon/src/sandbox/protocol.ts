@@ -45,6 +45,13 @@ export interface WorkerPolicy {
    * loopback-secrets.ts.
    */
   loopbackSecrets?: { targets: string[] };
+  /**
+   * A vendor host's own API sign-in that isn't one environment variable
+   * (Codex's ChatGPT tokens): sentinels (`vendor-secret`) the proxy swaps for
+   * real values in requests to these hosts and paths, over terminated TLS
+   * only; one sent anywhere else is refused. See vendor-secrets.ts.
+   */
+  vendorSecrets?: { targets: Array<{ host: string; port?: number; paths: string[] }> };
 }
 
 export type DaemonToWorker =
@@ -73,6 +80,8 @@ export type DaemonToWorker =
    * (`policy.loopbackSecrets`); `value: null` revokes it (its command ended).
    */
   | { t: "loopback-secret"; sentinel: string; value: string | null }
+  /** A sentinel for the vendor's API sign-in (`policy.vendorSecrets`); `value: null` revokes it (its turn ended). */
+  | { t: "vendor-secret"; sentinel: string; value: string | null }
   | { t: "kill"; id: string }
   | { t: "answer"; askId: string; allow: true }
   | { t: "answer"; askId: string; allow: false; reason: string }

@@ -12,6 +12,7 @@
  *   set changes this sends `notifications/tools/list_changed`.
  */
 
+import { readFileSync } from "node:fs";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA, parseYieldArg } from "./bash-tool-schema.ts";
 
 interface JsonRpcReq {
@@ -29,6 +30,21 @@ interface AgentMcpTool {
 
 const DAEMON_HTTP = process.env.TEACODE_DAEMON_HTTP ?? "";
 const DAEMON_TOKEN = process.env.TEACODE_DAEMON_TOKEN ?? "";
+/**
+ * A sandboxed vendor agent's: the file holding its current turn's token (a
+ * sentinel the sandbox's proxy swaps for the session's token), re-read on
+ * every call, since the token changes each turn and this server outlives one.
+ */
+const DAEMON_TOKEN_FILE = process.env.TEACODE_DAEMON_TOKEN_FILE ?? "";
+
+function daemonToken(): string {
+  if (!DAEMON_TOKEN_FILE) return DAEMON_TOKEN;
+  try {
+    return readFileSync(DAEMON_TOKEN_FILE, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
 const SESSION_ID = process.env.TEACODE_SESSION_ID ?? "";
 const SUBAGENT_ID = process.env.TEACODE_SUBAGENT_ID || undefined;
 const AGENT_ROLE = process.env.TEACODE_AGENT_ROLE === "researcher" ? "researcher" : undefined;
@@ -80,6 +96,7 @@ function cancelCall(requestId: unknown): void {
 }
 
 async function postDaemon(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  const token = daemonToken();
   const res = await fetch(`${DAEMON_HTTP}${path}`, {
     // No idle limit: a bash call lasts as long as its yield (up to 30 min).
     timeout: false,
@@ -87,7 +104,7 @@ async function postDaemon(path: string, body: Record<string, unknown>, signal?: 
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID, ...body }),
   });
@@ -175,6 +192,7 @@ async function callTool(
 
   // Names the shell to the daemon, so a cancel can stop it.
   call.callId = crypto.randomUUID();
+  const token = daemonToken();
   try {
     const res = await fetch(`${DAEMON_HTTP}/api/bash`, {
       // No idle limit: the call lasts as long as the command's wait (up to 30 min).
@@ -183,7 +201,7 @@ async function callTool(
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({
         sessionId: SESSION_ID,

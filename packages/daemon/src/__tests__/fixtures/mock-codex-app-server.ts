@@ -15,6 +15,10 @@ const pending = new Map<number, (result: unknown) => void>();
 /** Requests a test asks about (thread/turns/list, thread/fork), in order. */
 const methods: string[] = [];
 const forks = new Map<string, { from: string; lastTurnId: string | null }>();
+/** Every `account/login/start` (a sandboxed server is signed in by teacode each turn). */
+const logins: unknown[] = [];
+/** Each thread's `config` overrides, as the last thread/start or resume gave them. */
+const threadConfigs = new Map<string, unknown>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -42,6 +46,13 @@ async function runTurn(threadId: string, params: any): Promise<void> {
   const turnId = `turn-${nextId++}`;
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (JSON.stringify(params.input).includes("RUN_TOOL")) return runInterruptedTurn(threadId, turnId);
+  if (JSON.stringify(params.input).includes("AUTH_REFRESH")) {
+    // The API refused the sign-in: Codex asks its client for a fresh one.
+    const answer = await request("account/chatgptAuthTokens/refresh", { reason: "unauthorized", previousAccountId: null });
+    send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify({ refreshed: answer ?? null }) } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+    return;
+  }
   if (JSON.stringify(params.input).includes("REPORT_INPUT")) {
     const report = await describeInput(params.input);
     send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
@@ -71,6 +82,10 @@ async function runTurn(threadId: string, params: any): Promise<void> {
     methods,
     developerInstructions: threadDeveloperInstructions.get(threadId) ?? null,
     input: (params.input as Array<{ text?: string }>).map((i) => i.text ?? "").join(""),
+    logins,
+    config: threadConfigs.get(threadId) ?? null,
+    codexHome: process.env.CODEX_HOME ?? null,
+    pid: process.pid,
   };
   send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
   send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
@@ -96,6 +111,7 @@ async function handle(msg: any): Promise<void> {
       const threadId = params.threadId ?? `thread-${++threadsStarted}`;
       threadCwds.set(threadId, params.cwd);
       threadDeveloperInstructions.set(threadId, params.developerInstructions ?? null);
+      threadConfigs.set(threadId, params.config ?? null);
       send({ id, result: { thread: { id: threadId } } });
       return;
     }
@@ -117,6 +133,10 @@ async function handle(msg: any): Promise<void> {
       send({ id, result: { thread: { id: threadId, forkedFromId: params.threadId } } });
       return;
     }
+    case "account/login/start":
+      logins.push(params);
+      send({ id, result: { type: params.type } });
+      return;
     case "turn/interrupt":
       send({ id, result: {} });
       interruptTurn?.();

@@ -401,6 +401,8 @@ class ClaudeCodeSession {
   readonly surface: string;
   /** The sandbox it runs in (a sandboxed session), else null. */
   readonly sandbox: ClaudeSandboxLaunch | null;
+  /** Sandboxed: the file its MCP server reads the current turn's token from (rewritten each turn). */
+  tokenFile?: string;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -966,11 +968,13 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     try {
       await res.launch.refresh();
     } catch (err) {
+      res.launch.endTurn();
       res.launch.release();
       throw new Error(`Claude Code can't run in this sandboxed session: ${err instanceof Error ? err.message : String(err)}.`);
     }
     // Its teacode tools call back with the session's own token, never the daemon's: none, no turn.
     if (!res.launch.agentToken) {
+      res.launch.endTurn();
       res.launch.release();
       throw new Error("Claude Code can't run in this sandboxed session: it has no session token for teacode's tools.");
     }
@@ -1043,6 +1047,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     try {
       this.startTurnIn(req, queue, launch, images, text, sandbox);
     } catch (err) {
+      sandbox?.endTurn();
       sandbox?.release();
       throw err;
     }
@@ -1078,7 +1083,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     }
 
     if (session?.proc.isAlive && !session.busy) {
-      // The live process already holds its own claim on the sandbox.
+      // This turn's token goes in the file its MCP server reads; the live
+      // process already holds its own claim on the sandbox.
+      if (sandbox && session.tokenFile) sandbox.bindTokenFile(session.tokenFile);
       sandbox?.release();
       if (session.model !== req.model.id) {
         void session.control({ subtype: "set_model", model: req.model.id === "default" ? undefined : req.model.id });
@@ -1114,7 +1121,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       // compacted (`--system-prompt-snapshot`), so one carrying on under
       // another surface's hears about the change in its next prompt.
       if (binding && !text) surfaceNote = surfaceChangeNote(req, binding.surface);
-      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, sandbox ? sandbox.agentToken : this.daemonToken);
+      // Sandboxed: the token is this turn's sentinel, in a file the MCP server re-reads (a new one each turn).
+      const tokenFile = sandbox && req.role !== "licensing" && this.daemonHttpUrl && req.sessionId ? sandbox.bindTokenFile() : undefined;
+      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, sandbox ? undefined : this.daemonToken, tokenFile);
       // Sandboxed: the server runs inside the sandbox too, from files it can read.
       const mcpCommand = sandbox?.mcpCommand ?? (mcp ? { command: mcp.command, args: mcp.args } : null);
       // The MCP env carries the daemon callback token, so it goes in a private
@@ -1164,9 +1173,11 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
           if (mcpConfig) rmSync(mcpConfig, { force: true });
           if (settingsFile) rmSync(settingsFile, { force: true });
           if (systemPromptFile) rmSync(systemPromptFile, { force: true });
+          if (tokenFile) rmSync(tokenFile, { force: true });
           if (this.sessions.get(key) === session) this.sessions.delete(key);
         },
       });
+      session.tokenFile = tokenFile;
       this.sessions.set(key, session);
     }
 
@@ -1176,6 +1187,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     queue.onClose(() => {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
+      // The turn's sentinels die with it.
+      sandbox?.endTurn();
     });
     const prompt = text ?? this.promptText(req, fresh);
     active.runTurn(req, queue, surfaceNote ? `${surfaceNote}\n\n${prompt}` : prompt, images);
