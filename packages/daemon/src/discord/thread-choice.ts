@@ -33,6 +33,7 @@ import { escapeText } from "./render/inline.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
 import type { DiscordRest } from "./rest.ts";
 import type { DiscordStore, ScopeRow, ThreadChoiceRow } from "./store.ts";
+import { carryModel } from "./commands/models.ts";
 
 /** A held prompt is dropped after this long without a pick. */
 export const THREAD_CHOICE_TTL_MS = 15 * 60_000;
@@ -286,9 +287,12 @@ export class ThreadChoices {
         host.store.bindScope({ ...scope, sessionId });
         break;
       }
-      case "new":
+      case "new": {
         sessionId = await host.sessionFor(scope, speaker, settings?.sandbox !== false);
+        const engine = host.engine();
+        if (engine) await carryModel(engine, host.store, source, sessionId);
         break;
+      }
     }
 
     if (settings?.sandbox !== undefined && (await host.isSandboxed(sessionId)) !== settings.sandbox) {

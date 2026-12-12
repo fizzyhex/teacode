@@ -46,7 +46,7 @@ import { cleanContent } from "../router.ts";
 import { autocomplete } from "./autocomplete.ts";
 import { routedSession, scopeKindOf, type CommandHost, type Place } from "./host.ts";
 import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
-import { chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText } from "./models.ts";
+import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText } from "./models.ts";
 import { registerCommands } from "./register.ts";
 import { SandboxCommands } from "./sandbox.ts";
 import { ShareCommands } from "./share.ts";
@@ -578,6 +578,7 @@ export class DiscordCommands {
     }
     const channel = await this.host.channelName(where.channelId);
     const sessionId = await this.host.newSession(`${speaker.author.name} in ${channel ? `#${channel}` : "Discord"}`, speaker);
+    await carryModel(this.host.engine, store, store.scope(where.channelId)?.sessionId, sessionId);
     store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId, sticky: true });
     await r.note("-# Your messages here now go to your own session.");
   }
@@ -604,9 +605,11 @@ export class DiscordCommands {
 
     switch (p.sub) {
       case "new": {
+        const before = store.scope(where.channelId)?.sessionId;
         store.unbindScope(where.channelId);
-        await this.host.sessionFor({ scopeId: where.channelId, kind: scopeKindOf(place), guildId: where.guildId }, speaker);
-        return void (await r.note("-# a fresh session, just for you."));
+        const fresh = await this.host.sessionFor({ scopeId: where.channelId, kind: scopeKindOf(place), guildId: where.guildId }, speaker);
+        await carryModel(engine, store, before, fresh);
+        return void (await r.note("-# done!"));
       }
       case "resume": {
         const id = str(p, "session") ?? "";

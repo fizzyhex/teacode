@@ -23,6 +23,20 @@ export async function sessionSandboxed(engine: SessionEngine, sessionId: string 
   return sessionId ? engine.sandbox.isSandboxed(sessionId).catch(() => true) : false;
 }
 
+/**
+ * A new session in the same place (`/session new`, `/personal`, a thread's "new
+ * session") keeps the model `/session model` picked there: the choice belongs to
+ * the conversation, not to one session. Not when the new session is sandboxed and
+ * the model can't work there (it falls back to the default instead).
+ */
+export async function carryModel(engine: SessionEngine, store: DiscordStore, from: string | null | undefined, to: string): Promise<void> {
+  const mention = from ? store.defaultMention(from) : null;
+  if (!mention || from === to || store.defaultMention(to)) return;
+  const model = engine.registry.resolveMention(mention)?.model;
+  if (model && !canRunSandboxed(model) && (await sessionSandboxed(engine, to))) return;
+  store.setDefaultMention(to, mention);
+}
+
 /** An option value for a model: `provider/id`. */
 export const modelKey = (m: Pick<ModelInfo, "provider" | "id">): string => `${m.provider}/${m.id}`;
 

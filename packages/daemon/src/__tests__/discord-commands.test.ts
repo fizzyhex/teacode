@@ -493,8 +493,13 @@ describe("/session", () => {
     expect(await note(command("session", {}, { sub: "stop" }))).toBe("-# Nothing's running.");
     expect(await note(command("session", { keep: true }, { sub: "clear" }))).toBe("-# Cleared");
 
-    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# created a fresh session.");
-    expect(store().scope("C1")!.sessionId).not.toBe(shared.id);
+    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# done!");
+    const fresh = store().scope("C1")!.sessionId;
+    expect(fresh).not.toBe(shared.id);
+    // The model picked here carries over to the channel's new session.
+    expect(store().defaultMention(fresh)).toMatchObject({ model: "deep-test", reasoning: "high" });
+    await mention({ content: `<@${BOT.id}> after new` });
+    expect((await engine.getSession(fresh))!.messages[0]!.mentions[0]).toMatchObject({ model: "deep-test" });
     expect(await note(command("session", { session: shared.id }, { sub: "resume" }))).toBe("-# Now talking to Bug hunt");
     expect(store().scope("C1")!.sessionId).toBe(shared.id);
   });
