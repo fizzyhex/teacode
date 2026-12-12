@@ -467,7 +467,7 @@ export class StatusCards {
       }) as APIButtonComponent;
     const head = `${ping ? `<@${ping}> ` : ""}-# network\n**\`${where}\`** wants to connect`;
     return [
-      textDisplay(`${head}\n-# allowing it for this folder remembers it for \`${shortFolder(card.ask.cwd)}\``),
+      textDisplay(`${head}\n-# saved as a preference for \`${shortFolder(card.ask.cwd)}\``),
       actionRow([
         button("f", "Allow for this folder", ButtonStyle.Primary, allow),
         button("t", "Just this turn", ButtonStyle.Secondary),

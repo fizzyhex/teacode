@@ -432,7 +432,7 @@ impl SetupView {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(11.5)).text_color(colors::TEXT_SECONDARY()).child("Just for you. No admin needed."))
+                    .child(div().text_size(px(11.5)).text_color(colors::TEXT_SECONDARY()).child("Done!"))
                     .child(
                         div()
                             .max_w(px(300.0))
