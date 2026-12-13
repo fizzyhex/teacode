@@ -275,3 +275,71 @@ describe("Claude's own subagents as teacode subagents", () => {
     expect(events.filter((e) => e.type === "subagent.finished" && e.subagentId === sub.id).length).toBe(1);
   }, 60_000);
 });
+
+describe("steering Claude mid-turn", () => {
+  const readsOf = async (sessionId: string, messageId: string) =>
+    (await store.readLog(sessionId)).filter((e) => e.type === "message_state" && e.messageId === messageId && e.change === "read");
+  const allText = async (engine: SessionEngine, sessionId: string) => (await mainTexts(engine, sessionId)).join("\n");
+
+  test("send now while a foreground subagent works: a steer, no interrupt; the subagent runs on and the message is read once", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc STEER_AGENT" });
+    await until(() => events.some((e) => e.type === "section.delta" && e.sessionId === sessionId), "Claude to start");
+    // Before Claude says it can take one (its init), the message waits unread.
+    const s = await engine.submitChat({ sessionId, text: "also say PINEAPPLE" });
+    const id = s.result.messageId!;
+    await until(async () => (await engine.getSession(sessionId))!.subagents[0]?.tools.length === 1, "the subagent's command");
+    expect(await readsOf(sessionId, id)).toHaveLength(0);
+
+    expect(await engine.sendMessageNow({ sessionId, messageId: id })).toEqual({ ok: true });
+    expect(await readsOf(sessionId, id)).toHaveLength(1);
+    await until(() => finished() >= 1, "the turn");
+    await sleep(300);
+    expect(finished()).toBe(1);
+    const turn = events.find((e) => e.type === "turn.finished" && e.sessionId === sessionId) as { stopped?: boolean } | undefined;
+    expect(turn?.stopped).toBeFalsy();
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.subagents[0]!.status).toBe("completed");
+    expect(detail.tools.find((t) => t.id === "toolu_agent_steer")!.status).toBe("completed");
+    // Claude took it in at its next step, in the same turn, and was never interrupted.
+    const text = await allText(engine, sessionId);
+    expect(text).toContain("FOLDED: ");
+    expect(text).toContain("also say PINEAPPLE");
+    expect(text).toContain("interrupts=0");
+    expect(text.split("also say PINEAPPLE").length).toBe(2);
+    expect(await readsOf(sessionId, id)).toHaveLength(1);
+  }, 60_000);
+
+  test("a message sent while Claude writes its last reply: it runs right after, in the same teacode turn", async () => {
+    const { engine, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc STEER_TEXT" });
+    await until(async () => (await allText(engine, sessionId)).includes("Writing a long reply."), "the reply to start", 5_000).catch(() => {});
+    await sleep(600);
+    const s = await engine.submitChat({ sessionId, text: "and add KIWI" });
+    // Steered at once: read, not queued for a turn of its own.
+    expect(await readsOf(sessionId, s.result.messageId!)).toHaveLength(1);
+    await until(() => finished() >= 1, "the turn");
+    await sleep(300);
+    expect(finished()).toBe(1);
+    const text = await allText(engine, sessionId);
+    expect(text).toContain("Writing a long reply.");
+    expect(text).toContain("AFTER: ");
+    expect(text).toContain("and add KIWI");
+    expect(text).toContain("interrupts=0");
+    // No turn running any more: the caller keeps the message for the next one.
+    expect(await adapter.steer({ sessionKey: sessionId, text: "late" })).toBe(false);
+  }, 60_000);
+
+  test("Stop still interrupts: the subagent is stopped", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc STEER_AGENT" });
+    await until(async () => (await engine.getSession(sessionId))!.subagents[0]?.tools.length === 1, "the subagent's command");
+    expect(engine.stopChat(sessionId)).toBe(true);
+    await until(() => finished() >= 1, "the turn");
+    await until(() => events.some((e) => e.type === "subagent.finished"), "the subagent to end");
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.subagents[0]!.status).toBe("stopped");
+    await until(async () => (await engine.getSession(sessionId))!.tools.find((t) => t.id === "toolu_agent_steer")?.status !== "running", "the card to end", 3_000);
+    expect((await engine.getSession(sessionId))!.tools.find((t) => t.id === "toolu_agent_steer")!.status).toBe("interrupted");
+  }, 60_000);
+});

@@ -15,6 +15,14 @@
 // result. A `stop_task` control request stops a running task.
 // SHOW_TOKEN (with BG_BASH): the turn it starts by itself reports, a moment
 // into it (as its first API call would), the token teacode's MCP server reads.
+// Steering, as recorded from Claude Code 2.1.346 (probe captures steer-*): a
+// user message with a uuid written while a turn runs is queued
+// (`command_lifecycle` queued), taken in at the turn's next step (started),
+// and done at its result (completed). STEER_AGENT runs a foreground subagent
+// whose Bash waits for a steer (or an interrupt), then the subagent reports and
+// the main thread takes the steers in ("FOLDED: ..."). STEER_TEXT writes its
+// reply and waits for one: the steer comes after the result, as a turn of its
+// own ("AFTER: ..."). Both start a moment late (their init too).
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -95,6 +103,91 @@ let stdinClosed = false;
 const relayed: string[] = [];
 let relayWaiter: (() => void) | null = null;
 let selfTurns = 0;
+/** What its system/init advertises (Claude Code reports input messages' lifecycle). */
+const CAPABILITIES = ["msg_lifecycle_v1"];
+function init(): void {
+  send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode, capabilities: CAPABILITIES });
+}
+
+// --- Steering ------------------------------------------------------------------
+
+/** A turn that takes steers is running: user messages with a uuid queue for its next step. */
+let steerable = false;
+const queuedSteers: Array<{ uuid: string; text: string }> = [];
+let steerWaiter: ((why: "steer" | "interrupt") => void) | null = null;
+let interrupts = 0;
+
+function lifecycle(uuid: string, state: string): void {
+  send({ type: "command_lifecycle", command_uuid: uuid, state, uuid: randomUUID() });
+}
+
+function waitForSteer(ms: number): Promise<"steer" | "interrupt" | "timeout"> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => done("timeout"), ms);
+    const done = (why: "steer" | "interrupt" | "timeout") => {
+      clearTimeout(timer);
+      steerWaiter = null;
+      resolve(why);
+    };
+    steerWaiter = done;
+  });
+}
+
+/** An interrupt: queued steers are cancelled when asked (`cancel_queued`), else they run next. */
+function cancelSteers(cancel: boolean): void {
+  if (!cancel) return;
+  for (const s of queuedSteers.splice(0)) lifecycle(s.uuid, "cancelled");
+}
+
+async function steerAgent(): Promise<void> {
+  const ptu = "toolu_agent_steer";
+  const taskId = "a_steer_1";
+  const description = "Count slowly";
+  message("msg_s1", [{ type: "tool_use", id: ptu, name: "Agent", input: { description, prompt: "Count to three slowly", subagent_type: "general-purpose", run_in_background: false } }]);
+  send({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: ptu, description, subagent_type: "general-purpose", is_backgrounded: false, task_type: "local_agent", prompt: "Count to three slowly", accepts_messages: true });
+  sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ type: "text", text: "Count to three slowly" }] } });
+  subAssistant(ptu, taskId, description, [{ type: "tool_use", id: "toolu_sub_sleep", name: "Bash", input: { command: "sleep 5 && echo three", description: "Count" } }]);
+  const why = await waitForSteer(10_000);
+  if (why === "interrupt") {
+    sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ tool_use_id: "toolu_sub_sleep", type: "tool_result", content: REJECTION, is_error: true }] } });
+    send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: ptu, status: "stopped", output_file: "x", summary: "Stopped" });
+    send({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: ptu, is_error: true, content: REJECTION }] } });
+    send({ type: "result", subtype: "error_during_execution", is_error: true, stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } });
+    steerable = false;
+    return;
+  }
+  // The subagent runs on to its end: the steer waits for the main thread's next step.
+  await new Promise((r) => setTimeout(r, 150));
+  sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ tool_use_id: "toolu_sub_sleep", type: "tool_result", content: "three", is_error: false }] } });
+  subAssistant(ptu, taskId, description, [{ type: "text", text: "Counted to three." }]);
+  send({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "completed" } });
+  send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: ptu, status: "completed", output_file: "x", summary: "Counted to three." });
+  toolResult(ptu, [{ type: "text", text: "  [Subagent hand-back] The report follows:\n  Counted to three." }], {
+    tool_use_result: { status: "completed", agentId: taskId, content: [{ type: "text", text: "Counted to three." }], resolvedModel: "claude-haiku-mock", totalToolUseCount: 1 },
+  });
+  const folded = queuedSteers.splice(0);
+  for (const s of folded) lifecycle(s.uuid, "started");
+  message("msg_s2", [{ type: "text", text: `FOLDED: ${folded.map((s) => s.text).join(" | ")} interrupts=${interrupts}` }]);
+  for (const s of folded) lifecycle(s.uuid, "completed");
+  steerable = false;
+  result();
+}
+
+async function steerText(): Promise<void> {
+  message("msg_t1", [{ type: "text", text: "Writing a long reply." }]);
+  await waitForSteer(10_000);
+  await new Promise((r) => setTimeout(r, 50));
+  steerable = false;
+  result();
+  // What was queued too late for this turn runs next, as a turn of its own.
+  const next = queuedSteers.splice(0);
+  if (next.length === 0) return;
+  for (const s of next) lifecycle(s.uuid, "started");
+  init();
+  message("msg_t2", [{ type: "text", text: `AFTER: ${next.map((s) => s.text).join(" | ")} interrupts=${interrupts}` }]);
+  for (const s of next) lifecycle(s.uuid, "completed");
+  result();
+}
 
 function tasksChanged(): void {
   send({ type: "system", subtype: "background_tasks_changed", tasks: [...pending.keys()].map((task_id) => ({ task_id })) });
@@ -121,7 +214,7 @@ function mcpToken(): string {
 
 /** The turn the CLI starts by itself after a task ends: no input, its own init and result. */
 function selfTurn(text: string): void {
-  send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+  init();
   message(`msg_self_${++selfTurns}`, [{ type: "text", text }]);
   send({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 }, origin: { kind: "task-notification" } });
   if (stdinClosed && pending.size === 0) process.exit(0);
@@ -235,7 +328,17 @@ function multiStep(): void {
 }
 
 function onUser(text: string): void {
-  send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+  if (text.includes("STEER_AGENT") || text.includes("STEER_TEXT")) {
+    // A moment late, its init too: until then teacode can't tell whether it may steer.
+    steerable = true;
+    send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Starting. " } } });
+    setTimeout(() => {
+      init();
+      void (text.includes("STEER_AGENT") ? steerAgent() : steerText());
+    }, 400);
+    return;
+  }
+  init();
   if (text.includes("<teacode_relay>")) {
     // Passed on to the subagent with SendMessage.
     relayed.push(text.slice(text.indexOf("</teacode_relay>") + "</teacode_relay>".length).trim());
@@ -283,7 +386,7 @@ function onUser(text: string): void {
       if (stoppedTasks.has("b_bash_1")) return;
       finishTask("b_bash_1", "toolu_bg_bash", "completed", "Sleep then echo", join(tmpdir(), `mock-claude-${process.pid}-bash.output`));
       if (!showToken) return selfTurn("GOT bg-finished");
-      send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+      init();
       setTimeout(() => {
         message(`msg_self_${++selfTurns}`, [{ type: "text", text: `GOT bg-finished TOKEN=${mcpToken()}` }]);
         send({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 }, origin: { kind: "task-notification" } });
@@ -394,6 +497,12 @@ function rl(): void {
     if (msg.type === "user") {
       const content = msg.message?.content ?? [];
       const text = content.map((c: { text?: string }) => c.text ?? "").join("");
+      if (steerable && typeof msg.uuid === "string") {
+        queuedSteers.push({ uuid: msg.uuid, text });
+        lifecycle(msg.uuid, "queued");
+        steerWaiter?.("steer");
+        return;
+      }
       if (text.includes("REPORT_INPUT")) {
         void describeInput(content).then((report) => {
           send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
@@ -403,7 +512,12 @@ function rl(): void {
       }
       onUser(text);
     } else if (msg.type === "control_request") {
+      if (msg.request?.subtype === "interrupt") interrupts++;
       send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: controlResponse(msg.request) } });
+      if (msg.request?.subtype === "interrupt") {
+        cancelSteers(msg.request.cancel_queued === true);
+        steerWaiter?.("interrupt");
+      }
       if (msg.request?.subtype === "stop_task") stopTask(String(msg.request.task_id ?? ""));
       if (msg.request?.subtype === "interrupt" && waitingTool) {
         const id = waitingTool;

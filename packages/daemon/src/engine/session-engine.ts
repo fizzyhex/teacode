@@ -2404,7 +2404,8 @@ export class SessionEngine {
   /**
    * message.sendNow: get unread messages to the agent without waiting for its
    * next step. The built-in loop moves running shells to the background; Codex
-   * takes a steer; other vendor agents are interrupted and continue with it.
+   * and Claude Code take a steer (nothing running is cut short); other vendor
+   * agents are interrupted and continue with it.
    */
   async sendMessageNow(opts: { sessionId: string; subagentId?: string; messageId: string }): Promise<{ ok: true }> {
     const { sessionId, subagentId, messageId } = opts;
@@ -2558,7 +2559,8 @@ export class SessionEngine {
   /**
    * Vendor agents run a whole turn in one long step, so the loop never reaches
    * its next step mid-turn. Where the transport takes input mid-turn (Codex
-   * `turn/steer`), deliver unread messages there now. True when none are left.
+   * `turn/steer`, a message into Claude Code's running turn), deliver unread
+   * messages there now. True when none are left.
    */
   private async tryNativeSteer(sessionId: string, subagentId: string | undefined): Promise<boolean> {
     const key = scheduleKey(sessionId, subagentId);
