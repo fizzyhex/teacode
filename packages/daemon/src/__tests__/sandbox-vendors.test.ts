@@ -408,6 +408,137 @@ describe("Claude Code adapter in a sandboxed session", () => {
   }, 60_000);
 });
 
+/**
+ * A sandbox hook that behaves like the vendor host's turn claims: each launch
+ * mints its own token sentinel, live until its endTurn, which also blanks the
+ * token files it wrote.
+ */
+function sentinelHook() {
+  const dir = join(scratch, `hook-${Math.random().toString(36).slice(2)}`);
+  const live = new Set<string>();
+  let minted = 0;
+  const hook: ClaudeSandboxHook = {
+    async claudeLaunch(_sessionId, binary) {
+      mkdirSync(join(dir, "launch"), { recursive: true });
+      mkdirSync(join(dir, "claude"), { recursive: true });
+      const sentinel = `tcs_sentinel_${++minted}`;
+      live.add(sentinel);
+      let ended = false;
+      const files: string[] = [];
+      const launch: ClaudeSandboxLaunch = {
+        key: "k1",
+        binaryPath: binary,
+        configDir: join(dir, "claude"),
+        fileDir: join(dir, "launch"),
+        mcpCommand: { command: "C:/staged/bun.exe", args: ["C:/staged/mcp-bash.js"] },
+        agentToken: sentinel,
+        env: { CLAUDE_CONFIG_DIR: join(dir, "claude"), TEACODE_SANDBOXED: "1" },
+        spawn(argv, o) {
+          const p = Bun.spawn(argv, { cwd: o.cwd, env: { ...o.env, SystemRoot: process.env.SystemRoot ?? "" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+          return { pid: p.pid, stdin: p.stdin, stdout: p.stdout, stderr: p.stderr, exited: p.exited, kill: () => p.kill() };
+        },
+        refresh: async () => {},
+        bindTokenFile: (path) => {
+          const file = path ?? join(dir, "launch", `token-${Math.random().toString(36).slice(2)}`);
+          writeFileSync(file, ended ? "" : sentinel);
+          files.push(file);
+          return file;
+        },
+        endTurn: () => {
+          if (ended) return;
+          ended = true;
+          live.delete(sentinel);
+          for (const f of files) writeFileSync(f, "");
+        },
+        release: () => {},
+      };
+      return { ok: true, launch };
+    },
+  };
+  return { hook, live };
+}
+
+describe("Claude Code in a sandboxed session: background work keeps the turn's credentials", () => {
+  test("a turn Claude starts by itself after a background task still authenticates; revoked once it is over", async () => {
+    const bin = mockClaudeBinary();
+    const rec = sentinelHook();
+    const adapter = new ClaudeCodeAdapter(getProviderSpec("claude-code")!, { binaryFor: () => bin }, new PermissionBroker(), new NativeSessionBindings(join(scratch, "b-wake.json")));
+    adapter.setSandbox(rec.hook);
+    adapter.setDaemonHttpUrl("http://127.0.0.1:4790", "daemon-agent-token");
+    const selfTurns: unknown[] = [];
+    adapter.onVendorEvent((e) => {
+      if (e.type === "self_turn") selfTurns.push(e);
+    });
+    const cwd = mkdtempSync(join(scratch, "cwd-"));
+    const req = (text: string): StreamRequest => ({ ...request(claudeModel(), cwd, "sess-wake"), messages: [{ role: "user", content: text }] });
+    const text = (chunks: StreamChunk[]) => chunks.map((c) => (c.type === "text_delta" ? c.delta : "")).join("");
+    const until = async (check: () => boolean, what: string) => {
+      const deadline = Date.now() + 15_000;
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+        await Bun.sleep(10);
+      }
+    };
+    try {
+      const first = await collect(adapter.stream(req("BG_BASH:300 SHOW_TOKEN")));
+      expect(first.filter((c) => c.type === "error")).toEqual([]);
+      expect(text(first)).toContain("WAITING");
+      // The turn is over, its command isn't: the sentinel stays live.
+      await Bun.sleep(20);
+      expect([...rec.live]).toEqual(["tcs_sentinel_1"]);
+
+      // The task ends; Claude answers by itself and its MCP server still holds a live token.
+      await until(() => selfTurns.length === 1, "the turn Claude starts by itself");
+      const woken = await collect(adapter.stream({ ...req(""), attach: true }));
+      expect(text(woken)).toContain("GOT bg-finished TOKEN=tcs_sentinel_1");
+
+      // Nothing runs any more: revoked, and the token file is blank.
+      await until(() => rec.live.size === 0, "the sentinel revoked");
+
+      // A plain turn on the same process: its own sentinel, revoked as it ends.
+      const plain = await collect(adapter.stream(req("hi")));
+      expect(plain.filter((c) => c.type === "error")).toEqual([]);
+      await Bun.sleep(20);
+      expect(rec.live.size).toBe(0);
+    } finally {
+      adapter.shutdown();
+    }
+  }, 60_000);
+
+  test("a background task stopped by the user: no turn follows, revoked at once; the process exiting revokes too", async () => {
+    const bin = mockClaudeBinary();
+    const rec = sentinelHook();
+    const adapter = new ClaudeCodeAdapter(getProviderSpec("claude-code")!, { binaryFor: () => bin }, new PermissionBroker(), new NativeSessionBindings(join(scratch, "b-wake2.json")));
+    adapter.setSandbox(rec.hook);
+    adapter.setDaemonHttpUrl("http://127.0.0.1:4790", "daemon-agent-token");
+    const cwd = mkdtempSync(join(scratch, "cwd-"));
+    const req = (content: string): StreamRequest => ({ ...request(claudeModel(), cwd, "sess-wake2"), messages: [{ role: "user", content }] });
+    const until = async (check: () => boolean, what: string) => {
+      const deadline = Date.now() + 15_000;
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+        await Bun.sleep(10);
+      }
+    };
+    try {
+      await collect(adapter.stream(req("BG_BASH:5000")));
+      await Bun.sleep(20);
+      expect(rec.live.size).toBe(1);
+      expect(await adapter.stopTasks("sess-wake2")).toBe(true);
+      await until(() => rec.live.size === 0, "the sentinel revoked after the stop");
+
+      // Again, and this time the process goes away with the task still running.
+      await collect(adapter.stream(req("BG_BASH:5000")));
+      await Bun.sleep(20);
+      expect(rec.live.size).toBe(1);
+      adapter.shutdown();
+      await until(() => rec.live.size === 0, "the sentinel revoked with the process");
+    } finally {
+      adapter.shutdown();
+    }
+  }, 60_000);
+});
+
 describe("Claude Code in a sandboxed session: no daemon token, no gateway secret (L4, L5)", () => {
   test("no session token: the turn fails with the reason, never falling back to the daemon's", async () => {
     const bin = mockClaudeBinary();

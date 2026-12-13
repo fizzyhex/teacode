@@ -34,6 +34,12 @@ import type { ClaudeSandboxHook, ClaudeSandboxLaunch } from "../../sandbox/vendo
 
 /** How long an idle Claude process lives before it exits (tests shorten it). */
 export const claudeIdle = { ms: 20 * 60_000 };
+/**
+ * How long a sandboxed turn's credentials stay live after a background task
+ * ends with no turn running: Claude starts its follow-up turn by itself (and
+ * calls the API at once), before teacode has bound a turn to show it.
+ */
+export const claudeWake = { ms: 60_000 };
 
 /**
  * The newest user message's attached images as Anthropic `image` blocks
@@ -535,6 +541,17 @@ class ClaudeCodeSession {
   readonly sandbox: ClaudeSandboxLaunch | null;
   /** Sandboxed: the file its MCP server reads the current turn's token from (rewritten each turn). */
   tokenFile?: string;
+  /**
+   * Sandboxed: the last turn's claim on its credentials (the token sentinel
+   * in tokenFile), kept live past that turn while Claude still works in the
+   * background, so the turn it then starts by itself can call teacode's
+   * tools. Ended once nothing runs any more, by the next teacode turn
+   * (which brings its own), and when the process exits.
+   */
+  private heldClaim: Pick<ClaudeSandboxLaunch, "endTurn"> | null = null;
+  /** A task ended with no turn running: Claude is about to start one by itself (until then). */
+  private wakeUntil = 0;
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   /** The last teacode turn's request: a turn Claude starts by itself runs for the same agent. */
   private lastReq: StreamRequest | null = null;
   /** Turns Claude started by itself that no teacode turn shows yet, oldest first. */
@@ -637,7 +654,10 @@ class ClaudeCodeSession {
       // Sandboxed: only the sandbox's environment (no daemon variables, and no credential but srt's sentinel).
       env: sandbox ? { ...sandbox.env, ...CLAUDE_MCP_ENV } : CLAUDE_MCP_ENV,
       ...(sandbox ? { spawn: (a: string[], o: { cwd?: string; env: Record<string, string> }) => sandbox.spawn(a, o) } : {}),
-      onMessage: (msg) => this.onMessage(msg, opts),
+      onMessage: (msg) => {
+        this.onMessage(msg, opts);
+        this.settleClaim();
+      },
       onExit: (code, stderr) => {
         for (const [, w] of this.controlWaiters) w(false);
         this.controlWaiters.clear();
@@ -649,6 +669,8 @@ class ClaudeCodeSession {
           this.turn = null;
         }
         this.endBackgroundWork();
+        // Nothing of a turn's outlives the process.
+        this.releaseClaim();
         sandbox?.release();
         opts.onExit();
       },
@@ -767,6 +789,36 @@ class ClaudeCodeSession {
   interrupt(): void {
     if (this.turn) this.turn.interrupted = true;
     void this.control({ subtype: "interrupt" }, 5_000);
+  }
+
+  /**
+   * A turn's credentials at its end: revoked now, or (background work still
+   * running) held until it settles. Idempotent per claim.
+   */
+  holdClaim(claim: Pick<ClaudeSandboxLaunch, "endTurn">): void {
+    if (this.heldClaim && this.heldClaim !== claim) this.heldClaim.endTurn();
+    this.heldClaim = claim;
+    // The turn's queue closes just before the turn is let go.
+    queueMicrotask(() => this.settleClaim());
+  }
+
+  /** The held claim ends now (a new turn binds its own, or the process is gone). */
+  releaseClaim(): void {
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = null;
+    this.wakeUntil = 0;
+    const claim = this.heldClaim;
+    this.heldClaim = null;
+    claim?.endTurn();
+  }
+
+  /** Background tasks, subagents, a turn of its own or a card still running: Claude may yet call back. */
+  private get needsCredentials(): boolean {
+    return this.hasPendingWork || this.carried.size > 0 || Date.now() < this.wakeUntil;
+  }
+
+  private settleClaim(): void {
+    if (this.heldClaim && (!this.proc.isAlive || !this.needsCredentials)) this.releaseClaim();
   }
 
   /** Lets an idle process finish and exit (its transcript is flushed on the way out). */
@@ -1056,7 +1108,20 @@ class ClaudeCodeSession {
   }
 
   /** A turn Claude started by itself: it waits, buffered, for a teacode turn to show it. */
+  /** Keeps a held claim through the gap before the turn Claude starts by itself. */
+  private expectWake(): void {
+    this.wakeUntil = Date.now() + claudeWake.ms;
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = null;
+      this.settleClaim();
+    }, claudeWake.ms + 10);
+    this.wakeTimer.unref?.();
+  }
+
   private startSelfTurn(): TurnSink | null {
+    // The turn it was waiting for: it holds the credentials now.
+    this.wakeUntil = 0;
     const req = this.lastReq;
     if (!req || !this.owner) return null;
     if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -1127,6 +1192,8 @@ class ClaudeCodeSession {
   /** A task ended: a background card finishes (whichever turn it was in), a background subagent too. */
   private onTaskNotification(msg: Record<string, unknown>): void {
     if (msg.owned_by_subagent === true) return;
+    // Ended on its own with no turn running: Claude follows it up with a turn of its own.
+    if (msg.status !== "stopped" && msg.status !== "killed" && !this.turn) this.expectWake();
     const toolUseId = s(msg.tool_use_id) ?? this.toolByTask.get(s(msg.task_id) ?? "");
     if (!toolUseId) return;
     const status: "completed" | "failed" | "stopped" =
@@ -1674,6 +1741,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     if (session?.proc.isAlive && !session.busy) {
       // This turn's token goes in the file its MCP server reads; the live
       // process already holds its own claim on the sandbox.
+      // The last turn's credentials, held for background work, give way to this turn's.
+      session.releaseClaim();
       if (sandbox && session.tokenFile) sandbox.bindTokenFile(session.tokenFile);
       sandbox?.release();
       if (session.model !== req.model.id) {
@@ -1783,8 +1852,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     queue.onClose(() => {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
-      // The turn's sentinels die with it.
-      sandbox?.endTurn();
+      // The turn's sentinels die with it, or once the background work it left
+      // running settles (a turn Claude starts by itself then still authenticates).
+      if (sandbox) active.holdClaim(sandbox);
     });
     const prompt = text ?? this.promptText(req, fresh);
     active.runTurn(req, queue, surfaceNote ? `${surfaceNote}\n\n${prompt}` : prompt, images);

@@ -13,6 +13,8 @@
 // a background subagent (WAIT_MSG: it waits for a message passed on to it with
 // SendMessage); FG_AGENT a foreground one, whose report comes only in the tool
 // result. A `stop_task` control request stops a running task.
+// SHOW_TOKEN (with BG_BASH): the turn it starts by itself reports, a moment
+// into it (as its first API call would), the token teacode's MCP server reads.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -103,6 +105,18 @@ function finishTask(taskId: string, toolUseId: string, status: string, summary: 
   send({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status, end_time: Date.now() } });
   send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: toolUseId, status, output_file: outputFile, summary });
   tasksChanged();
+}
+
+/** What teacode's MCP server would present now: its token file's content. */
+function mcpToken(): string {
+  const at = argv.indexOf("--mcp-config");
+  if (at < 0) return "(no mcp)";
+  try {
+    const file = JSON.parse(readFileSync(argv[at + 1]!, "utf8")).mcpServers?.teacode?.env?.TEACODE_DAEMON_TOKEN_FILE;
+    return file ? readFileSync(file, "utf8") : "(no token file)";
+  } catch {
+    return "(unreadable)";
+  }
 }
 
 /** The turn the CLI starts by itself after a task ends: no input, its own init and result. */
@@ -264,10 +278,16 @@ function onUser(text: string): void {
     bgBash(delay, "bg-finished", "toolu_bg_bash", "b_bash_1", "bash");
     message("msg_b2", [{ type: "text", text: "WAITING" }]);
     result();
+    const showToken = text.includes("SHOW_TOKEN");
     setTimeout(() => {
       if (stoppedTasks.has("b_bash_1")) return;
       finishTask("b_bash_1", "toolu_bg_bash", "completed", "Sleep then echo", join(tmpdir(), `mock-claude-${process.pid}-bash.output`));
-      selfTurn("GOT bg-finished");
+      if (!showToken) return selfTurn("GOT bg-finished");
+      send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+      setTimeout(() => {
+        message(`msg_self_${++selfTurns}`, [{ type: "text", text: `GOT bg-finished TOKEN=${mcpToken()}` }]);
+        send({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 }, origin: { kind: "task-notification" } });
+      }, 300);
     }, delay);
     return;
   }
