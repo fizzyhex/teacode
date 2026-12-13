@@ -801,16 +801,34 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       });
     };
 
+    /** The agent message the text so far belongs to (`messageId`, where the agent sends one). */
+    let messageId: string | undefined;
+    /** Text was streamed since the last break. */
+    let textOpen = false;
+    const endText = () => {
+      if (!textOpen) return;
+      textOpen = false;
+      queue.push({ type: "text_break" });
+    };
     const onUpdate = (update: Record<string, unknown>) => {
       const kind = String(update.sessionUpdate ?? "");
       if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
         const content = update.content as { type?: string; text?: string } | undefined;
+        // A new message: the text before it is a reply of its own.
+        const id = kind === "agent_message_chunk" && typeof update.messageId === "string" ? update.messageId : undefined;
+        if (id && id !== messageId) {
+          endText();
+          messageId = id;
+        }
         if (content?.type === "text" && content.text) {
+          if (kind === "agent_message_chunk") textOpen = true;
           queue.push({ type: kind === "agent_message_chunk" ? "text_delta" : "thinking_delta", delta: content.text });
         }
       } else if (kind === "tool_call" || kind === "tool_call_update") {
         const id = String(update.toolCallId ?? "");
         if (!id) return;
+        // A tool call ends the text before it, teacode's own tools (never cards here) too.
+        if (kind === "tool_call" && !tools.has(id)) endText();
         const title = String(update.title ?? "");
         const rawName = String((update as { name?: unknown }).name ?? "");
         if (isTeacodeBashTool(rawName) || isTeacodeBashTool(title)) return;

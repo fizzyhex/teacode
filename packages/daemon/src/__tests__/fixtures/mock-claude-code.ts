@@ -3,8 +3,14 @@
 // its pid and whether the prompt was seeded with the prior conversation.
 // A message containing RUN_TOOL starts a Bash tool and waits: an `interrupt`
 // control request then rejects the tool the way Claude Code does.
+// A message containing MULTI_STEP plays a turn of several API round trips, as
+// recorded from Claude Code 2.1.346: text, a Read of a picture, text, an MCP
+// tool returning a picture (and where Claude saved it), one returning only a
+// picture, then the answer.
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { describeInput } from "./describe-input.ts";
 
@@ -43,8 +49,66 @@ function result(): void {
   send({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
 }
 
+/** An 8x8 PNG (the probe's swatch). */
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+
+function streamEvent(event: Record<string, unknown>): void {
+  send({ type: "stream_event", event, parent_tool_use_id: null });
+}
+
+/** One content block, streamed then sent whole, as Claude Code does. */
+function block(msgId: string, index: number, b: Record<string, unknown>): void {
+  const start = b.type === "text" ? { type: "text", text: "" } : b.type === "thinking" ? { type: "thinking", thinking: "" } : { ...b, input: {} };
+  streamEvent({ type: "content_block_start", index, content_block: start });
+  if (b.type === "text") streamEvent({ type: "content_block_delta", index, delta: { type: "text_delta", text: b.text } });
+  if (b.type === "thinking") streamEvent({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: b.thinking } });
+  send({ type: "assistant", message: { id: msgId, role: "assistant", content: [b] }, parent_tool_use_id: null });
+  streamEvent({ type: "content_block_stop", index });
+}
+
+function message(id: string, blocks: Array<Record<string, unknown>>): void {
+  streamEvent({ type: "message_start", message: { id, role: "assistant", content: [] } });
+  blocks.forEach((b, i) => block(id, i, b));
+  streamEvent({ type: "message_delta", delta: { stop_reason: blocks.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn" } });
+  streamEvent({ type: "message_stop" });
+}
+
+function toolResult(id: string, content: unknown, extra: Record<string, unknown> = {}): void {
+  send({ type: "user", message: { role: "user", content: [{ tool_use_id: id, type: "tool_result", content }] }, parent_tool_use_id: null, ...extra });
+}
+
+function multiStep(): void {
+  const picture = join(process.cwd(), "red.png");
+  writeFileSync(picture, new Uint8Array(Buffer.from(PNG, "base64")));
+  const saved = join(tmpdir(), `mock-claude-${process.pid}`, "tool-results");
+  mkdirSync(saved, { recursive: true });
+  const blob = join(saved, "mcp-imgprobe-blob-1.png");
+  writeFileSync(blob, new Uint8Array(Buffer.from(PNG, "base64")));
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
+
+  message("msg_1", [
+    { type: "text", text: "Let me look at the picture." },
+    { type: "tool_use", id: "toolu_read", name: "Read", input: { file_path: picture } },
+  ]);
+  toolResult("toolu_read", [image], { tool_use_result: { type: "image", file: { base64: PNG, type: "image/png" } } });
+  message("msg_2", [
+    { type: "thinking", thinking: "It is red. Now the swatch." },
+    { type: "text", text: "Now I'll check the swatch." },
+    { type: "tool_use", id: "toolu_mcp", name: "mcp__imgprobe__get_swatch", input: {} },
+  ]);
+  toolResult("toolu_mcp", [{ type: "text", text: "here is the swatch" }, image, { type: "text", text: `[Image: source: ${blob}]` }]);
+  message("msg_3", [{ type: "tool_use", id: "toolu_inline", name: "mcp__imgprobe__render", input: {} }]);
+  toolResult("toolu_inline", [image]);
+  message("msg_4", [{ type: "text", text: "Both are red." }]);
+  result();
+}
+
 function onUser(text: string): void {
   send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+  if (text.includes("MULTI_STEP")) {
+    multiStep();
+    return;
+  }
   if (text.startsWith("/review")) {
     // One of the commands listed in `initialize`: echo what arrived.
     send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: `SLASH:${text}` } } });

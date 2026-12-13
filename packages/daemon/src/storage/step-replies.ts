@@ -56,3 +56,17 @@ export function labelStepReplies(
     if (label) s.author = { ...s.author, label };
   }
 }
+
+/**
+ * Replies a step wrote before its last one: a vendor agent's "Let me look"
+ * before its tools, say. A surface that posts only a turn's answer (Discord)
+ * leaves them out; the transcript shows them in place.
+ */
+export function interimReplyIds(entries: readonly SessionLogEntry[]): Set<string> {
+  const out = new Set<string>();
+  for (const e of entries) {
+    if (e.type !== "assistant" || !e.sectionIds || e.sectionIds.length < 2) continue;
+    for (const id of e.sectionIds.slice(0, -1)) out.add(id);
+  }
+  return out;
+}

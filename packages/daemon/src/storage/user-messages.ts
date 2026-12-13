@@ -130,7 +130,7 @@ export function activitySince(entries: SessionLogEntry[], fromIndex: number): { 
   for (let i = fromIndex + 1; i < entries.length; i++) {
     const e = entries[i]!;
     if (e.type === "assistant") {
-      if (e.text.trim()) replies++;
+      if (e.text.trim()) replies += Math.max(1, e.sectionIds?.length ?? 0);
       replies += e.toolCalls?.filter((c) => c.name === "write").length ?? 0;
     } else if (e.type === "tool_state") {
       if (seenTools.has(e.tool.id)) continue;

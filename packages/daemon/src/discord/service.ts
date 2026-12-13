@@ -20,6 +20,7 @@ import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmen
 import type { APIAttachment } from "discord-api-types/v10";
 import { ModelPolicyError, SteerRefusedError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
+import { interimReplyIds } from "../storage/step-replies.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
 import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
 import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
@@ -1114,8 +1115,10 @@ export class DiscordService {
     const meta = await engine.store.loadMeta(e.sessionId);
     const endSeq = meta?.nextResponseSeq;
     await new Promise((resolve) => setTimeout(resolve, this.opts.settleMs ?? DEFAULT_SETTLE_MS));
+    // A vendor agent's text before its tools ("Let me look") is in the transcript, not the answer.
+    const interim = interimReplyIds(await engine.store.readLog(e.sessionId).catch(() => []));
     const sections = (await engine.store.listSections(e.sessionId)).filter((s) => {
-      if (s.subagentId || t?.dropped.has(s.id)) return false;
+      if (s.subagentId || t?.dropped.has(s.id) || interim.has(s.id)) return false;
       if (t?.sectionIds.has(s.id)) return true;
       const seq = sectionSeq(s.id);
       return seq !== null && t?.startSeq !== undefined && seq >= t.startSeq && (endSeq === undefined || seq < endSeq);

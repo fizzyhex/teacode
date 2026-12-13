@@ -13,6 +13,8 @@
 //    started (the prompt and the embedded writing guide are fixed per process);
 //  - pictures (attached, or from tools) are left out of the text.
 
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { FineTuneContext, FineTuneMessage, FineTuneTool } from "@teacode/protocol";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { AGY_DISCORD_SYSTEM_PROMPT, AGY_STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
@@ -21,6 +23,7 @@ import { isNativeAgentTransport } from "../models/registry.ts";
 import type { CanonicalMessage, ToolDefinition } from "../models/types.ts";
 import type { SessionEngine } from "../engine/session-engine.ts";
 import type { SessionLogEntry } from "../storage/session-store.ts";
+import { getSessionChatDir } from "../storage/paths.ts";
 
 /** When this daemon process started: a turn since then ran with the system prompt it builds now. */
 export const DAEMON_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
@@ -65,7 +68,7 @@ export async function findTurnAnswer(engine: SessionEngine, sessionId: string, t
     const turn = entries[end] as Extract<SessionLogEntry, { type: "turn" }>;
     return {
       kind: "ok",
-      text: e.text,
+      text: await lastReplyText(engine, sessionId, e),
       thinking: e.thinking?.trim() ? e.thinking : null,
       sectionId: e.sectionId ?? null,
       index: i,
@@ -75,6 +78,18 @@ export async function findTurnAnswer(engine: SessionEngine, sessionId: string, t
     };
   }
   return { kind: "no-text" };
+}
+
+/**
+ * The step's final text: a vendor agent's step can say something, run tools,
+ * then say more (`sectionIds`); its answer is the last of those, as Discord
+ * posted it. The log's `text` joins them all.
+ */
+async function lastReplyText(engine: SessionEngine, sessionId: string, e: Extract<SessionLogEntry, { type: "assistant" }>): Promise<string> {
+  if (!e.sectionIds || e.sectionIds.length < 2 || !e.sectionId) return e.text;
+  const file = join(getSessionChatDir(engine.store.paths, sessionId), `${e.sectionId}.md`);
+  const text = await readFile(file, "utf8").catch(() => null);
+  return text?.trim() ? text : e.text;
 }
 
 export function toolsAsFunctions(defs: readonly ToolDefinition[]): FineTuneTool[] {

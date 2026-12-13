@@ -1287,6 +1287,8 @@ export const WireStreamChunkSchema = z.discriminatedUnion("type", [
   /** At the end of a reply: its thinking blocks with their signatures (Anthropic, Claude on Bedrock). */
   z.object({ type: z.literal("thinking_blocks"), blocks: z.array(SignedThinkingSchema) }),
   z.object({ type: z.literal("text_delta"), delta: z.string() }),
+  /** The text so far is one message: what follows lands as a reply of its own. */
+  z.object({ type: z.literal("text_break") }),
   z.object({ type: z.literal("tool_call_start"), id: z.string(), name: z.string() }),
   z.object({ type: z.literal("tool_call_delta"), id: z.string(), name: z.string(), partialArgs: z.string() }),
   z.object({
@@ -2662,6 +2664,11 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     /** Who is writing it, so a reply names its author while it streams. */
     author: SectionAuthorSchema.optional(),
     subagentId: z.string().optional(),
+    /**
+     * When the reply began, by the daemon's clock: a client places it among
+     * the turn's tools by this rather than its own clock. Older daemons: none.
+     */
+    createdAt: z.string().optional(),
   }),
   z.object({
     type: z.literal("section.updated"),

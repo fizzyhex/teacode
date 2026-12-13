@@ -761,7 +761,8 @@ export function Transcript({
           <span class="shimmer-text">
             {thinking?.agent ? `${thinking.agent} is working…` : "Working…"}
           </span>
-          {thinking?.text && (
+          {/* Reasoning from before the reply now streaming sits above it, not here. */}
+          {thinking?.text && !thinking.stale && (
             <span class="thinking-snippet">
               {thinking.text.slice(-120).trim()}
             </span>

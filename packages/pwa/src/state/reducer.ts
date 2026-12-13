@@ -14,7 +14,25 @@ import type {
 export interface StreamingThinking {
   turnId: string;
   agent?: string;
+  /** The reasoning since the turn's latest reply or tool: what comes next, not the whole turn's. */
   text: string;
+  /** A reply began after `text`: the next reasoning starts afresh. */
+  stale?: boolean;
+}
+
+/**
+ * Live reasoning follows the turn: it belongs after the latest reply or
+ * tool, so a reply that lands or a tool that starts ends it, and one that
+ * starts streaming makes the next reasoning start afresh.
+ */
+function settleThinking(
+  thinkingByKey: Record<string, StreamingThinking>,
+  key: string,
+  how: "clear" | "stale",
+): Record<string, StreamingThinking> {
+  const prev = thinkingByKey[key];
+  if (!prev || (how === "clear" ? !prev.text && !prev.stale : prev.stale || !prev.text)) return thinkingByKey;
+  return { ...thinkingByKey, [key]: how === "clear" ? { ...prev, text: "", stale: false } : { ...prev, stale: true } };
 }
 
 export interface SessionViewPatch {
@@ -165,7 +183,7 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
     case "thinking.delta": {
       const key = turnKey(event.sessionId, event.subagentId);
       const prev = state.thinkingByKey[key];
-      const nextText = (prev?.turnId === event.turnId ? prev.text : "") + event.delta;
+      const nextText = (prev?.turnId === event.turnId && !prev.stale ? prev.text : "") + event.delta;
       return {
         ...state,
         thinkingByKey: {
@@ -211,8 +229,11 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
     }
 
     case "section.delta": {
-      if (!state.session || state.session.id !== event.sessionId) return state;
+      const thinkingByKey = settleThinking(state.thinkingByKey, turnKey(event.sessionId, event.subagentId), "stale");
+      if (!state.session || state.session.id !== event.sessionId) return thinkingByKey === state.thinkingByKey ? state : { ...state, thinkingByKey };
       const now = new Date().toISOString();
+      // The daemon's clock, so the reply sits among the turn's tools (stamped by it) where it began.
+      const began = event.createdAt ?? now;
       const applyDelta = (sections: ChatSection[]): ChatSection[] => {
         const idx = sections.findIndex((s) => s.id === event.sectionId);
         if (idx === -1) {
@@ -227,7 +248,7 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
               // A streaming reply names its author like a landed one.
               ...(event.author ? { agentId: event.author.agent, author: event.author } : {}),
               subagentId: event.subagentId,
-              createdAt: now,
+              createdAt: began,
               updatedAt: now,
             },
           ];
@@ -247,19 +268,20 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
             sections: applyDelta(sub.sections),
           }))
         : { ...state.session, sections: applyDelta(state.session.sections) };
-      return { ...state, session };
+      return { ...state, session, thinkingByKey };
     }
 
     case "section.updated": {
-      if (!state.session || state.session.id !== event.sessionId) return state;
       const sec = event.section;
+      const thinkingByKey = settleThinking(state.thinkingByKey, turnKey(event.sessionId, sec.subagentId), "clear");
+      if (!state.session || state.session.id !== event.sessionId) return thinkingByKey === state.thinkingByKey ? state : { ...state, thinkingByKey };
       const session = sec.subagentId
         ? updateSubagent(state.session, sec.subagentId, (sub) => ({
             ...sub,
             sections: upsertById(sub.sections, sec),
           }))
         : { ...state.session, sections: upsertById(state.session.sections, sec) };
-      return { ...state, session };
+      return { ...state, session, thinkingByKey };
     }
 
     case "section.dropped": {
@@ -283,7 +305,12 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
 
     case "tool.started":
     case "tool.finished": {
-      if (!state.session || state.session.id !== event.sessionId) return state;
+      // A tool that starts (not one nested in another) ends the reasoning before it.
+      const thinkingByKey =
+        event.type === "tool.started" && !event.tool.parentToolId
+          ? settleThinking(state.thinkingByKey, turnKey(event.sessionId, event.subagentId), "clear")
+          : state.thinkingByKey;
+      if (!state.session || state.session.id !== event.sessionId) return thinkingByKey === state.thinkingByKey ? state : { ...state, thinkingByKey };
       const tool: ToolRunInfo = event.tool;
       const session = event.subagentId
         ? updateSubagent(state.session, event.subagentId, (sub) => ({
@@ -291,7 +318,7 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
             tools: upsertById(sub.tools, tool),
           }))
         : { ...state.session, tools: upsertById(state.session.tools, tool) };
-      return { ...state, session };
+      return { ...state, session, thinkingByKey };
     }
 
     case "tool.backgrounded": {

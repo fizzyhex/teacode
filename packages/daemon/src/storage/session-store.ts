@@ -103,8 +103,17 @@ export type SessionLogEntry =
        */
       thinkingBlocks?: SignedThinking[];
       toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
-      /** The section `text` was written to. Absent from older logs (see step-replies.ts). */
+      /**
+       * The section `text` was written to: with several (`sectionIds`), the
+       * last, the step's answer. Absent from older logs (see step-replies.ts).
+       */
       sectionId?: string;
+      /**
+       * Every section the step wrote, in order, when there were several (a
+       * vendor agent's text, its tools, more text); `text` is them joined by
+       * a blank line.
+       */
+      sectionIds?: string[];
       usage?: CacheStats;
       /** The context's size after this reply, as the transport measured it (vendor agents). */
       context?: { tokens: number; window?: number };
@@ -665,7 +674,7 @@ export class SessionStore {
           cutTime = Date.parse(dropped[0]!.timestamp);
           for (const e of dropped) {
             if (e.type === "section_author") cutSections.add(e.sectionId);
-            if (e.type === "assistant" && e.sectionId) cutSections.add(e.sectionId);
+            if (e.type === "assistant") for (const id of [...(e.sectionIds ?? []), ...(e.sectionId ? [e.sectionId] : [])]) cutSections.add(id);
           }
           entries = entries.slice(0, keep);
           droppedEntries = dropped.length;

@@ -458,6 +458,11 @@ class CodexServer {
           if (method === "item/completed") this.compacted(turn);
           break;
         }
+        // Each agent message is a reply of its own: the next one (after its tools) doesn't run on.
+        if (item.type === "agentMessage") {
+          if (method === "item/completed") turn.queue.push({ type: "text_break" });
+          break;
+        }
         const id = String(item.id ?? "");
         if (!id) break;
         if (item.type === "plan" && typeof item.text === "string") {

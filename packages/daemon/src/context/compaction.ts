@@ -289,6 +289,8 @@ export async function summarizeEntries(
         reasoning: "none",
       })) {
         if (chunk.type === "text_delta") summary += chunk.delta;
+        // A vendor agent's next message: kept apart, not glued on.
+        else if (chunk.type === "text_break" && summary.trim()) summary += "\n\n";
       }
       if (summary.trim().length > 0) {
         return summary.trim();

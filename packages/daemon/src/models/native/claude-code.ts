@@ -220,6 +220,9 @@ interface ToolCard {
   path?: string;
   diff?: { diff: string; addedLines: number; removedLines: number };
   output?: string;
+  /** A picture the tool showed: a file on disk, or the image itself. */
+  imagePath?: string;
+  imageData?: { base64: string; mimeType: string };
   status: "running" | "completed" | "failed" | "interrupted";
 }
 
@@ -293,15 +296,45 @@ export function claudeToolCard(name: string, input: Record<string, unknown>, cwd
   }
 }
 
-function toolResultText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((c) => (c && typeof c === "object" && (c as { type?: string }).type === "text" ? String((c as { text?: string }).text ?? "") : ""))
-      .filter(Boolean)
-      .join("\n");
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+/** The line Claude Code adds under an MCP tool's image: where it saved it. */
+const IMAGE_SOURCE_LINE = /^\[Image: source: (.+)\]$/;
+
+/** A tool result's text, and the first picture in it (as Claude Code passes them on). */
+export function toolResultParts(content: unknown): { text: string; image?: { base64: string; mimeType: string }; imageFile?: string } {
+  if (typeof content === "string") return { text: content };
+  if (!Array.isArray(content)) return { text: "" };
+  const lines: string[] = [];
+  let image: { base64: string; mimeType: string } | undefined;
+  let imageFile: string | undefined;
+  for (const c of content) {
+    if (!c || typeof c !== "object") continue;
+    const block = c as { type?: string; text?: unknown; source?: { type?: string; data?: unknown; media_type?: unknown } };
+    if (block.type === "text" && typeof block.text === "string") {
+      const saved = IMAGE_SOURCE_LINE.exec(block.text.trim());
+      if (saved) {
+        imageFile ??= saved[1]!.trim();
+        continue;
+      }
+      if (block.text) lines.push(block.text);
+    } else if (block.type === "image" && block.source?.type === "base64" && typeof block.source.data === "string" && !image) {
+      image = { base64: block.source.data, mimeType: typeof block.source.media_type === "string" ? block.source.media_type : "image/png" };
+    }
   }
-  return "";
+  return { text: lines.join("\n"), ...(image ? { image } : {}), ...(imageFile ? { imageFile } : {}) };
+}
+
+/** Puts a tool result's picture on its card: the file it read or saved when it is there, else the image itself. */
+function attachResultImage(card: ToolCard, parts: ReturnType<typeof toolResultParts>): void {
+  if (card.imagePath || card.imageData) return;
+  const file =
+    card.name === "read" && card.path && IMAGE_FILE.test(card.path) && existsSync(card.path)
+      ? card.path
+      : parts.imageFile && IMAGE_FILE.test(parts.imageFile) && existsSync(parts.imageFile)
+        ? parts.imageFile
+        : undefined;
+  if (file) card.imagePath = file;
+  else if (parts.image) card.imageData = parts.image;
 }
 
 interface TurnSink {
@@ -316,6 +349,8 @@ interface TurnSink {
   contextTokens?: number;
   /** A compact_boundary seen, held until its summary (the next user message) arrives. */
   compaction?: Extract<StreamChunk, { type: "compaction" }>;
+  /** Text was streamed since the last `text_break`. */
+  textOpen?: boolean;
 }
 
 /** Context tokens one main-thread API call used (Orca's claudeTokenUsage, output included). */
@@ -655,10 +690,24 @@ class ClaudeCodeSession {
     }
 
     if (type === "stream_event") {
-      const ev = msg.event as { type?: string; delta?: { type?: string; text?: string; thinking?: string } } | undefined;
+      const ev = msg.event as
+        | { type?: string; delta?: { type?: string; text?: string; thinking?: string }; content_block?: { type?: string } }
+        | undefined;
+      // Each API round trip is a message of its own, and a new text block or a
+      // tool call ends the text before it: what was said so far is a reply, apart
+      // from what follows (teacode's own MCP tools are never cards here, so the
+      // tool's block is the sign).
+      const blockType = ev?.type === "content_block_start" ? ev.content_block?.type : undefined;
+      const ends = ev?.type === "message_start" || blockType === "text" || blockType === "tool_use" || blockType === "server_tool_use" || blockType === "mcp_tool_use";
+      if (ends && turn.textOpen) {
+        turn.textOpen = false;
+        turn.queue.push({ type: "text_break" });
+      }
       if (ev?.type === "content_block_delta") {
-        if (ev.delta?.type === "text_delta" && ev.delta.text) turn.queue.push({ type: "text_delta", delta: ev.delta.text });
-        else if (ev.delta?.type === "thinking_delta" && ev.delta.thinking) turn.queue.push({ type: "thinking_delta", delta: ev.delta.thinking });
+        if (ev.delta?.type === "text_delta" && ev.delta.text) {
+          turn.textOpen = true;
+          turn.queue.push({ type: "text_delta", delta: ev.delta.text });
+        } else if (ev.delta?.type === "thinking_delta" && ev.delta.thinking) turn.queue.push({ type: "thinking_delta", delta: ev.delta.thinking });
       }
     } else if (type === "assistant") {
       const tokens = claudeContextTokens((msg.message as { usage?: unknown })?.usage);
@@ -680,7 +729,9 @@ class ClaudeCodeSession {
         const id = String(block.tool_use_id ?? "");
         const card = turn.tools.get(id);
         if (!card) continue;
-        const output = toolResultText(block.content);
+        const parts = toolResultParts(block.content);
+        const output = parts.text;
+        if (!block.is_error) attachResultImage(card, parts);
         if (block.is_error && turn.interrupted) {
           // Cut short by the interrupt: not a failure, and Claude's rejection
           // boilerplate isn't what the tool printed.
@@ -710,6 +761,7 @@ class ClaudeCodeSession {
       command: card.command,
       path: card.path,
       output: card.output,
+      ...(card.imagePath ? { imagePath: card.imagePath } : card.imageData ? { imageData: card.imageData } : {}),
       exitCode: card.status === "running" || card.status === "interrupted" ? undefined : card.status === "failed" ? 1 : 0,
       diff: card.diff?.diff,
       addedLines: card.diff?.addedLines,

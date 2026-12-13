@@ -138,6 +138,7 @@ import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { maxTurnSteps, stepLimitMarker } from "./turn-steps.ts";
 import { TurnPerfMeter } from "./turn-perf.ts";
 import { OpenSections } from "./open-sections.ts";
+import { StepWriter } from "./step-writer.ts";
 import { labelStepReplies } from "../storage/step-replies.ts";
 import { displayNameForModelId } from "../models/openai-compat.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
@@ -366,6 +367,8 @@ export class SessionEngine {
   private readonly keyGenerations = new Map<string, number>();
   /** Vendor tool runs of each running turn, for the interrupt note. */
   private readonly turnTools = new Map<string, Map<string, { info: ToolRunInfo; finished: boolean }>>();
+  /** The step streaming now, by turn key: a tool teacode runs for the agent ends the text before it. */
+  private readonly stepWriters = new Map<string, StepWriter>();
   /**
    * Turn keys reserved from the moment a turn is decided until it (and its
    * bookkeeping) finishes. With activeTurns this is what "busy" means; it
@@ -828,6 +831,7 @@ export class SessionEngine {
     output?: string;
     memoryUndo?: ToolRunInfo["memoryUndo"];
   }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string; note?: string }> {
+    await this.closeStepText(opts.sessionId, opts.subagentId);
     const id = `tc-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
     await mkdir(tmpDir, { recursive: true });
@@ -1443,6 +1447,16 @@ export class SessionEngine {
     }
   }
 
+  /**
+   * A tool teacode runs for a vendor agent (its MCP bash, a `tc` command)
+   * starts: what the agent said before it is a reply of its own, before it,
+   * even when the agent's stream hasn't said so yet.
+   */
+  private async closeStepText(sessionId: string, subagentId?: string): Promise<void> {
+    const writer = this.stepWriters.get(subagentId ? `${sessionId}:${subagentId}` : sessionId);
+    await writer?.closeText().catch(() => {});
+  }
+
   async runBashFromMcp(opts: {
     sessionId: string;
     command: string;
@@ -1459,6 +1473,7 @@ export class SessionEngine {
     isError: boolean;
     media?: Array<{ kind: MediaKind; mimeType: string; base64: string; uri: string }>;
   }> {
+    await this.closeStepText(opts.sessionId, opts.subagentId);
     const meta = await this.store.loadMeta(opts.sessionId);
     const isResearcher =
       opts.agentRole === "researcher" || (await this.isResearcherTurn(opts.sessionId, opts.subagentId));
@@ -3865,7 +3880,6 @@ export class SessionEngine {
         const tools =
           effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
 
-        let assistantText = "";
         let assistantThinking = "";
         /** The reply's thinking blocks as the provider signed them (Anthropic, Claude on Bedrock). */
         let thinkingBlocks: SignedThinking[] | undefined;
@@ -3885,15 +3899,17 @@ export class SessionEngine {
           }
         >();
 
-        // Track plain text fallback section (e.g. from agy-acp)
-        let plainTextSection: { id: string; path: string; displayPath: string } | null = null;
-
-        // Track ACP-executed external tool calls so they stream into tool cards & terminal logs
-        const externalTools = new Map<
-          string,
-          { info: ToolRunInfo; logPath: string; emittedOutputLen: number; finished: boolean }
-        >();
-        this.turnTools.set(turnKey, externalTools);
+        // The step's text, as replies, and the tools a vendor agent runs itself, as cards, in the order they come.
+        const writer = new StepWriter({
+          store: this.store,
+          emit: (e) => this.emit(e),
+          openSections,
+          sessionId,
+          subagentId: opts.subagentId,
+          author: replyAuthor,
+        });
+        this.turnTools.set(turnKey, writer.tools);
+        this.stepWriters.set(turnKey, writer);
 
         // What this step sends, to tell afterwards whether the server kept all of it.
         const sentEstimate = estimatePromptTokens({ systemPrompt, messages, tools });
@@ -3938,23 +3954,9 @@ export class SessionEngine {
               subagentId: opts.subagentId,
             });
           } else if (chunk.type === "text_delta") {
-            assistantText += chunk.delta;
-            if (!plainTextSection) {
-              plainTextSection = await this.store.allocateNextSectionPath(
-                sessionId,
-                opts.subagentId,
-              );
-            }
-            openSections.update(plainTextSection, assistantText);
-            this.emit({
-              type: "section.delta",
-              sessionId,
-              sectionId: plainTextSection.id,
-              displayPath: plainTextSection.displayPath,
-              delta: chunk.delta,
-              author: replyAuthor,
-              subagentId: opts.subagentId,
-            });
+            await writer.textDelta(chunk.delta);
+          } else if (chunk.type === "text_break") {
+            await writer.closeText();
           } else if (chunk.type === "tool_call_start") {
             if (chunk.name === "write") {
               const preallocated = await this.store.allocateNextSectionPath(
@@ -3990,99 +3992,7 @@ export class SessionEngine {
               arguments: chunk.arguments,
             });
           } else if (chunk.type === "external_tool_update") {
-            let ext = externalTools.get(chunk.id);
-            const tmpDir = getSessionTmpDir(this.store.paths, sessionId, opts.subagentId);
-            const safeId = chunk.id.replace(/[^a-zA-Z0-9._-]/g, "_");
-            let resolvedImagePath = chunk.imagePath;
-            if (!resolvedImagePath && chunk.imageData) {
-              await mkdir(tmpDir, { recursive: true });
-              const extMap: Record<string, string> = {
-                "image/png": "png",
-                "image/jpeg": "jpg",
-                "image/jpg": "jpg",
-                "image/gif": "gif",
-                "image/webp": "webp",
-                "image/bmp": "bmp",
-                "image/svg+xml": "svg",
-              };
-              const fileExt = extMap[chunk.imageData.mimeType.toLowerCase()] ?? "png";
-              const imgFile = join(tmpDir, `${safeId}.${fileExt}`);
-              await writeFile(imgFile, Buffer.from(chunk.imageData.base64, "base64")).catch(() => {});
-              resolvedImagePath = imgFile;
-            }
-
-            if (!ext) {
-              await mkdir(tmpDir, { recursive: true });
-              const logPath = join(tmpDir, `${safeId}.log`);
-              const logDisplayPath = toDisplayPath(this.store.paths, logPath);
-              const info: ToolRunInfo = {
-                id: chunk.id,
-                sessionId,
-                tool: chunk.name,
-                title: chunk.title,
-                status: chunk.status,
-                command: chunk.command,
-                logPath: logDisplayPath,
-                imagePath: resolvedImagePath,
-                exitCode: chunk.exitCode,
-                path: chunk.path,
-                diff: chunk.diff,
-                addedLines: chunk.addedLines,
-                removedLines: chunk.removedLines,
-                detail: chunk.detail,
-                startedAt: new Date().toISOString(),
-                ...(chunk.review ? { review: chunk.review } : {}),
-              };
-              ext = { info, logPath, emittedOutputLen: 0, finished: false };
-              externalTools.set(chunk.id, ext);
-              await this.store.appendLog(sessionId, { type: "tool_state", tool: info }, opts.subagentId);
-              this.emit({ type: "tool.started", sessionId, tool: info, subagentId: opts.subagentId });
-            } else {
-              ext.info.title = chunk.title || ext.info.title;
-              if (chunk.command) ext.info.command = chunk.command;
-              if (resolvedImagePath && !ext.info.imagePath) ext.info.imagePath = resolvedImagePath;
-              if (chunk.exitCode !== undefined) ext.info.exitCode = chunk.exitCode;
-              if (chunk.path) ext.info.path = chunk.path;
-              if (chunk.diff) {
-                ext.info.diff = chunk.diff;
-                ext.info.addedLines = chunk.addedLines;
-                ext.info.removedLines = chunk.removedLines;
-              }
-              if (chunk.detail) ext.info.detail = chunk.detail;
-              if (chunk.review) ext.info.review = chunk.review;
-              if (chunk.name && chunk.name !== ext.info.tool) ext.info.tool = chunk.name;
-            }
-
-            if (chunk.output && chunk.output.length > ext.emittedOutputLen) {
-              const delta = chunk.output.slice(ext.emittedOutputLen);
-              ext.emittedOutputLen = chunk.output.length;
-              await writeFile(ext.logPath, chunk.output, "utf8").catch(() => {});
-              this.emit({
-                type: "tool.output",
-                sessionId,
-                toolId: chunk.id,
-                chunk: delta,
-                subagentId: opts.subagentId,
-              });
-            }
-
-            if (chunk.status !== "running" && !ext.finished) {
-              ext.finished = true;
-              ext.info = {
-                ...ext.info,
-                status: chunk.status,
-                exitCode:
-                  chunk.status === "interrupted"
-                    ? undefined
-                    : (chunk.exitCode ?? (chunk.status === "failed" ? 1 : 0)),
-                finishedAt: new Date().toISOString(),
-              };
-              if (chunk.output) {
-                await writeFile(ext.logPath, chunk.output, "utf8").catch(() => {});
-              }
-              await this.store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, opts.subagentId);
-              this.emit({ type: "tool.finished", sessionId, tool: ext.info, subagentId: opts.subagentId });
-            }
+            await writer.externalTool(chunk);
           } else if (chunk.type === "compaction") {
             // The vendor agent compacted its own context mid-turn: mark it in the transcript.
             if (!opts.subagentId) await this.compactor.recordVendor(sessionId, resolved.model, chunk).catch(() => {});
@@ -4157,7 +4067,7 @@ export class SessionEngine {
           const overflowed = turnError ? isContextOverflowError(turnError) : truncated;
           if (overflowed) {
             const keptNothing =
-              !assistantText.trim() && liveWriteState.size === 0 && (!turnError || completedToolCalls.length === 0);
+              !writer.text.trim() && liveWriteState.size === 0 && (!turnError || completedToolCalls.length === 0);
             if (keptNothing && !overflowRetried) {
               if (await this.compactor.compactAfterOverflow(sessionId, resolved.model)) {
                 overflowRetried = true;
@@ -4179,15 +4089,12 @@ export class SessionEngine {
           !abortController.signal.aborted &&
           isDegenerateReply({
             stopReason: stepStopReason,
-            text: assistantText,
+            text: writer.text,
             toolCalls: completedToolCalls.filter((c) => c.name !== "write").length,
             writes: liveWriteState.size,
           })
         ) {
-          if (plainTextSection) {
-            openSections.settle(plainTextSection.id);
-            this.emit({ type: "section.dropped", sessionId, sectionId: plainTextSection.id, subagentId: opts.subagentId });
-          }
+          writer.dropOpen();
           if (!opts.subagentId && !overflowRetried && (await this.compactor.compactAfterOverflow(sessionId, resolved.model))) {
             overflowRetried = true;
             continue;
@@ -4204,18 +4111,15 @@ export class SessionEngine {
 
         // The step's text is a reply, whether or not tool calls follow it
         // ("Let me check the tests:"): it lands as a section like any other.
-        let persistedPlainTextSection: ChatSection | null = null;
-        if (plainTextSection && assistantText.trim().length > 0) {
-          const section = await this.store.writeSection(sessionId, assistantText, {
-            author: replyAuthor,
-            subagentId: opts.subagentId,
-            preallocated: plainTextSection,
-          });
-          openSections.settle(plainTextSection.id);
-          this.emit({ type: "section.updated", sessionId, section });
-          persistedPlainTextSection = section;
-          if (completedToolCalls.length === 0) finalSummaryText = assistantText;
-        }
+        // A vendor agent's step can hold several (text, its tools, more text):
+        // its last is the answer.
+        await writer.closeText();
+        this.stepWriters.delete(turnKey);
+        const assistantText = writer.text;
+        const lastReply = writer.last;
+        const persistedPlainTextSection: ChatSection | null = lastReply?.section ?? null;
+        if (lastReply && completedToolCalls.length === 0) finalSummaryText = lastReply.text;
+        const replySectionIds = writer.sectionIds;
 
         await this.store.appendLog(
           sessionId,
@@ -4228,6 +4132,7 @@ export class SessionEngine {
             thinkingBlocks: storedThinkingBlocks(thinkingBlocks, assistantThinking),
             toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,
             sectionId: persistedPlainTextSection?.id,
+            ...(replySectionIds.length > 1 ? { sectionIds: replySectionIds } : {}),
             usage: lastCacheStats,
             context: lastContext,
           },
@@ -4456,6 +4361,7 @@ export class SessionEngine {
         }
       }
       this.turnTools.delete(turnKey);
+      this.stepWriters.delete(turnKey);
       // A reply cut off by a stop or an error keeps what was already shown.
       for (const { target, text } of openSections.take()) {
         const section = await this.store

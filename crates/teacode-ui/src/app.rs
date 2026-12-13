@@ -874,7 +874,10 @@ struct SessionLiveState {
     streaming_authors: HashMap<String, SectionAuthor>,
     streaming_active: bool,
     active_model: Option<String>,
+    /// The reasoning since the turn's latest reply or tool (see `SessionLiveState::thinking`).
     active_thinking: String,
+    /// A reply began streaming after `active_thinking`: the next reasoning starts afresh.
+    thinking_stale: bool,
     thinking_expanded: bool,
     /// Live streamed tool output per tool id so inline cards can preview output in real time.
     tool_outputs: HashMap<String, String>,
@@ -888,6 +891,37 @@ struct SessionLiveState {
     /// A message was sent and its turn hasn't finished yet. Set on send,
     /// cleared when the turn finishes, the send fails, or the daemon drops.
     awaiting_reply: bool,
+}
+
+/// What happened in a running turn, for its live reasoning (`SessionLiveState::thinking`).
+enum LiveStep<'a> {
+    Thinking(&'a str),
+    /// A reply began streaming.
+    ReplyStarted,
+    /// A reply landed or a tool started.
+    ItemLanded,
+}
+
+impl SessionLiveState {
+    /// Live reasoning follows the turn: it sits after the latest reply or tool
+    /// (above a reply streaming after it), so one that lands or a tool that
+    /// starts ends it, and reasoning after a reply began starts afresh.
+    fn thinking(&mut self, step: LiveStep<'_>) {
+        match step {
+            LiveStep::Thinking(delta) => {
+                if self.thinking_stale {
+                    self.active_thinking.clear();
+                    self.thinking_stale = false;
+                }
+                self.active_thinking.push_str(delta);
+            }
+            LiveStep::ReplyStarted => self.thinking_stale = !self.active_thinking.is_empty(),
+            LiveStep::ItemLanded => {
+                self.active_thinking.clear();
+                self.thinking_stale = false;
+            }
+        }
+    }
 }
 
 /// Sheets the desktop shell (the tray) can open from outside the window.
@@ -2690,6 +2724,7 @@ impl TeaCodeApp {
                 live.streaming_active = true;
                 live.active_model = Some(model);
                 live.active_thinking.clear();
+                live.thinking_stale = false;
                 live.thinking_expanded = false;
                 live.active_turn_id = Some(turn_id);
                 live.active_turn_started_at = started_at;
@@ -2714,11 +2749,14 @@ impl TeaCodeApp {
             }
             DaemonEvent::ThinkingDelta { session_id, delta, subagent_id, .. } => {
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
-                self.live_sessions.entry(key).or_default().active_thinking.push_str(&delta);
+                self.live_sessions.entry(key).or_default().thinking(LiveStep::Thinking(&delta));
             }
             DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, author, subagent_id } => {
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
                 let live = self.live_sessions.entry(key).or_default();
+                if !live.streaming_sections.iter().any(|s| s.0 == section_id) {
+                    live.thinking(LiveStep::ReplyStarted);
+                }
                 if let Some(author) = author {
                     live.streaming_authors.insert(section_id.clone(), author);
                 }
@@ -2740,6 +2778,7 @@ impl TeaCodeApp {
                 if let Some(live) = self.live_sessions.get_mut(&key) {
                     live.streaming_sections.retain(|s| s.0 != section.id);
                     live.streaming_authors.remove(&section.id);
+                    live.thinking(LiveStep::ItemLanded);
                 }
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(sub_id) = section.subagent_id.as_deref() {
@@ -2768,6 +2807,12 @@ impl TeaCodeApp {
             }
             DaemonEvent::ToolStarted { session_id, tool, subagent_id }
             | DaemonEvent::ToolFinished { session_id, tool, subagent_id } => {
+                // A tool that starts (not one inside another) ends the reasoning before it.
+                if tool.status == ToolRunStatus::Running && tool.parent_tool_id.is_none() {
+                    if let Some(live) = self.live_sessions.get_mut(&Self::live_key(&session_id, subagent_id.as_deref())) {
+                        live.thinking(LiveStep::ItemLanded);
+                    }
+                }
                 let tid = tool.id.clone();
                 let exited = match tool.status {
                     ToolRunStatus::Completed => Some(tool.exit_code.unwrap_or(0)),
@@ -15101,20 +15146,19 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
     if !is_read {
         return None;
     }
-    let candidate = tool
-        .command
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!tool.title.trim().is_empty()).then_some(tool.title.as_str()))?;
-    let resolved = resolve_candidate_path(candidate, cwd);
-    if crate::util::is_non_local_path(candidate) || crate::util::is_non_local(&resolved) {
-        return None;
-    }
-    if is_image_extension(&resolved) && resolved.exists() {
-        Some(resolved)
-    } else {
-        None
-    }
+    // The command (a `tc read`), the title, then the file the tool read (a
+    // vendor agent's Read card names it only there).
+    let command = tool.command.as_deref().filter(|s| !s.trim().is_empty());
+    let title = (!tool.title.trim().is_empty()).then_some(tool.title.as_str());
+    let primary = command.or(title);
+    let path = tool.path.as_deref().filter(|s| !s.trim().is_empty());
+    [primary, path].into_iter().flatten().find_map(|candidate| {
+        let resolved = resolve_candidate_path(candidate, cwd);
+        if crate::util::is_non_local_path(candidate) || crate::util::is_non_local(&resolved) {
+            return None;
+        }
+        (is_image_extension(&resolved) && resolved.exists()).then_some(resolved)
+    })
 }
 
 fn open_path_external(path: &Path) -> std::io::Result<()> {
@@ -16014,6 +16058,50 @@ mod tests {
         assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
         assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path(Path::new("a.txt")), None);
+    }
+
+    /// A vendor agent's Read card names the file only in `path`: an image there is drawn.
+    #[test]
+    fn a_read_cards_path_resolves_to_its_image() {
+        let dir = std::env::temp_dir().join(format!("tc-read-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"x").unwrap();
+        let tool: ToolRunInfo = serde_json::from_value(serde_json::json!({
+            "id": "t1", "sessionId": "s1", "tool": "read", "title": "Read work/shot.png", "status": "completed",
+            "command": null, "logPath": null, "path": png.to_string_lossy(), "exitCode": 0,
+            "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+        }))
+        .unwrap();
+        assert_eq!(resolve_tool_image_path(&tool, None), Some(png.clone()));
+        // Not an image, or not there: no picture.
+        let txt = ToolRunInfo { path: Some(dir.join("notes.txt").to_string_lossy().into_owned()), ..tool.clone() };
+        assert_eq!(resolve_tool_image_path(&txt, None), None);
+        let gone = ToolRunInfo { path: Some(dir.join("gone.png").to_string_lossy().into_owned()), ..tool };
+        assert_eq!(resolve_tool_image_path(&gone, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live reasoning follows the turn: a reply that lands or a tool that starts
+    /// ends it; reasoning after a reply began streaming starts afresh.
+    #[test]
+    fn live_thinking_resets_per_step() {
+        let mut live = SessionLiveState::default();
+        live.thinking(LiveStep::Thinking("plan "));
+        live.thinking(LiveStep::Thinking("it"));
+        assert_eq!(live.active_thinking, "plan it");
+        // The reply it led to streams below it: kept.
+        live.thinking(LiveStep::ReplyStarted);
+        assert_eq!(live.active_thinking, "plan it");
+        live.thinking(LiveStep::Thinking("next"));
+        assert_eq!(live.active_thinking, "next");
+        live.thinking(LiveStep::ItemLanded);
+        assert_eq!(live.active_thinking, "");
+        // A reply with no reasoning before it marks nothing.
+        live.thinking(LiveStep::ReplyStarted);
+        live.thinking(LiveStep::Thinking("a"));
+        live.thinking(LiveStep::Thinking("b"));
+        assert_eq!(live.active_thinking, "ab");
     }
 
     /// A file's name is never read as a command: `&` in it once split

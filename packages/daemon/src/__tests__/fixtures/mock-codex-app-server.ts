@@ -46,6 +46,21 @@ async function runTurn(threadId: string, params: any): Promise<void> {
   const turnId = `turn-${nextId++}`;
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (JSON.stringify(params.input).includes("RUN_TOOL")) return runInterruptedTurn(threadId, turnId);
+  if (JSON.stringify(params.input).includes("MULTI_MESSAGE")) {
+    // An agent message, a command, then another message: items of their own.
+    const say = (id: string, text: string) => {
+      send({ method: "item/started", params: { threadId, item: { type: "agentMessage", id, text: "" } } });
+      send({ method: "item/agentMessage/delta", params: { threadId, itemId: id, delta: text } });
+      send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", id, text } } });
+    };
+    say("msg-1", "Let me look.");
+    const cmd = { type: "commandExecution", id: "cmd-ls", command: "ls", status: "inProgress" };
+    send({ method: "item/started", params: { threadId, item: cmd } });
+    send({ method: "item/completed", params: { threadId, item: { ...cmd, status: "completed", exitCode: 0, aggregatedOutput: "a.txt" } } });
+    say("msg-2", "Found it.");
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+    return;
+  }
   if (JSON.stringify(params.input).includes("AUTH_REFRESH")) {
     // The API refused the sign-in: Codex asks its client for a fresh one.
     const answer = await request("account/chatgptAuthTokens/refresh", { reason: "unauthorized", previousAccountId: null });

@@ -33,6 +33,7 @@ import { markTipSent, type SessionMeta } from "../storage/session-store.ts";
 import { errorNote, placeDetailsFooter, renderAnswer, type TurnSummary } from "./answer.ts";
 import { chunkDelayMs, shortReplyLines } from "./chunks.ts";
 import { turnTools } from "./details.ts";
+import { interimReplyIds } from "../storage/step-replies.ts";
 import { plainName } from "./proxy/format.ts";
 import { DISCORD_TIP } from "./proxy/index.ts";
 import { turnSummaryLine } from "./render/markdown-v2.ts";
@@ -210,9 +211,10 @@ export class ProseLab {
     const wait = Date.parse(turn.finishedAt) + (this.opts.settleMs ?? DEFAULT_SETTLE_MS) - Date.now();
     if (wait > 0) await Bun.sleep(wait);
 
-    // The answer as the adapter reads it: the main agent's replies, in order.
+    // The answer as the adapter reads it: the main agent's replies, in order, a vendor agent's text before its tools left out.
+    const interim = interimReplyIds(await engine.store.readLog(sessionId));
     const markdown = (await engine.store.listSections(sessionId))
-      .filter((s) => !s.subagentId && sectionSeq(s.id) !== null)
+      .filter((s) => !s.subagentId && sectionSeq(s.id) !== null && !interim.has(s.id))
       .sort((a, b) => sectionSeq(a.id)! - sectionSeq(b.id)!)
       .map((s) => s.content.trim())
       .filter(Boolean)

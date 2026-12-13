@@ -94,6 +94,12 @@ export type StreamChunk =
   /** At the end of a reply: its thinking blocks with their signatures (Anthropic, Claude on Bedrock). */
   | { type: "thinking_blocks"; blocks: SignedThinking[] }
   | { type: "text_delta"; delta: string }
+  /**
+   * The agent's text so far ends here: what follows is a new message
+   * (a vendor agent's next API round trip, or its next text item), so it
+   * lands as a reply of its own, in order with the tools between them.
+   */
+  | { type: "text_break" }
   | { type: "tool_call_start"; id: string; name: string }
   | { type: "tool_call_delta"; id: string; name: string; partialArgs: string }
   | { type: "tool_call_done"; id: string; name: string; arguments: Record<string, unknown> }

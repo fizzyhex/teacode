@@ -346,6 +346,29 @@ describe("talking to teacode", () => {
     expect(detail.messages[0]!.author!.avatarUrl).toContain("/avatars/1/abc.png");
   });
 
+  test("a vendor agent's text before its tools stays in the transcript; only its answer is posted", async () => {
+    await configured();
+    adapter.plan = () => [
+      { type: "text_delta", delta: "Let me look at the files." },
+      { type: "external_tool_update", id: "v1", name: "read", title: "Read a.txt", status: "running" },
+      { type: "external_tool_update", id: "v1", name: "read", title: "Read a.txt", status: "completed", output: "x" },
+      { type: "text_delta", delta: "One more check." },
+      { type: "text_break" },
+      { type: "text_delta", delta: "All **good**." },
+      { type: "done", stopReason: "end_turn" },
+    ];
+    fake.dispatch("MESSAGE_CREATE", message());
+    const answer = await until(() => sends("C1").find((c) => textOf(c).includes("All **good**.")), "answer");
+    await sleep(100);
+    expect(sends("C1")).toHaveLength(1);
+    expect(textOf(answer)).not.toContain("Let me look");
+    expect(textOf(answer)).not.toContain("One more check");
+    // The transcript keeps all three, in order.
+    const [session] = await sessionsTitled("#general");
+    const sections = (await engine.getSession(session!.id))!.sections.map((s) => s.content);
+    expect(sections).toEqual(["Let me look at the files.", "One more check.", "All **good**."]);
+  });
+
   test("typing and a reaction while it works; the reaction goes when it's done", async () => {
     await configured();
     adapter.gated = true;

@@ -137,6 +137,16 @@ async function handle(msg: any): Promise<void> {
         send({ id, result: { stopReason: "end_turn" } });
         return;
       }
+      if (JSON.stringify(params.prompt).includes("MULTI_MESSAGE")) {
+        // Text, a tool, then two messages told apart by their ids.
+        update(sid, { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "Let me look." } });
+        update(sid, { sessionUpdate: "tool_call", toolCallId: "m1", title: "Read a.txt", kind: "read", status: "in_progress", locations: [{ path: "a.txt" }] });
+        update(sid, { sessionUpdate: "tool_call_update", toolCallId: "m1", status: "completed" });
+        update(sid, { sessionUpdate: "agent_message_chunk", messageId: "a2", content: { type: "text", text: "Found it." } });
+        update(sid, { sessionUpdate: "agent_message_chunk", messageId: "a3", content: { type: "text", text: "Anything else?" } });
+        send({ id, result: { stopReason: "end_turn" } });
+        return;
+      }
       if (JSON.stringify(params.prompt).includes("RUN_TOOL")) {
         // A long tool the user interrupts: the agent fails it with a rejection.
         update(sid, { sessionUpdate: "tool_call", toolCallId: "t9", title: "Run sleep", kind: "execute", status: "in_progress", rawInput: { command: "sleep 100" } });

@@ -331,4 +331,68 @@ describe("session state reducer", () => {
     });
     expect(state.session?.subagents[0].status).toBe("completed");
   });
+
+  test("a vendor turn's text, tools and text keep their order; live reasoning follows it", () => {
+    let state = makePatch();
+    const at = (s: number) => `2026-12-13T10:00:${String(s).padStart(2, "0")}.000Z`;
+    const tool = (id: string, s: number) => ({
+      id,
+      sessionId: "sess1",
+      tool: "read",
+      title: `Read ${id}`,
+      status: "running" as const,
+      startedAt: at(s),
+    });
+    const section = (id: string, content: string, s: number) => ({
+      id,
+      path: `/c/${id}.md`,
+      displayPath: `~/.chat/sess1/${id}.md`,
+      content,
+      pinned: false,
+      createdAt: at(s),
+      updatedAt: at(s),
+    });
+    state = applyDaemonEvent(state, { type: "turn.started", sessionId: "sess1", turnId: "t1", agent: "Claude", model: "cc/opus" });
+    state = applyDaemonEvent(state, { type: "thinking.delta", sessionId: "sess1", turnId: "t1", delta: "plan it" });
+    expect(state.thinkingByKey.sess1?.text).toBe("plan it");
+    // The daemon's clock places a streaming reply, not the client's.
+    state = applyDaemonEvent(state, {
+      type: "section.delta",
+      sessionId: "sess1",
+      sectionId: "response-00001",
+      displayPath: "~/.chat/sess1/response-00001.md",
+      delta: "Let me look.",
+      createdAt: at(1),
+    });
+    expect(state.session?.sections[0].createdAt).toBe(at(1));
+    // Its reasoning came before it: kept, but the next reasoning starts afresh.
+    expect(state.thinkingByKey.sess1).toMatchObject({ text: "plan it", stale: true });
+    state = applyDaemonEvent(state, { type: "section.updated", sessionId: "sess1", section: section("response-00001", "Let me look.", 2) });
+    expect(state.thinkingByKey.sess1?.text).toBe("");
+    state = applyDaemonEvent(state, { type: "thinking.delta", sessionId: "sess1", turnId: "t1", delta: "read it" });
+    state = applyDaemonEvent(state, { type: "tool.started", sessionId: "sess1", tool: tool("tool-a", 3) });
+    // A tool that starts ends the reasoning before it.
+    expect(state.thinkingByKey.sess1?.text).toBe("");
+    state = applyDaemonEvent(state, { type: "thinking.delta", sessionId: "sess1", turnId: "t1", delta: "now answer" });
+    expect(state.thinkingByKey.sess1?.text).toBe("now answer");
+    state = applyDaemonEvent(state, {
+      type: "section.delta",
+      sessionId: "sess1",
+      sectionId: "response-00002",
+      displayPath: "~/.chat/sess1/response-00002.md",
+      delta: "Found it.",
+      createdAt: at(4),
+    });
+    state = applyDaemonEvent(state, { type: "thinking.delta", sessionId: "sess1", turnId: "t1", delta: "more" });
+    // Reasoning after the answer began streaming starts afresh.
+    expect(state.thinkingByKey.sess1?.text).toBe("more");
+    expect(state.thinkingByKey.sess1?.stale).toBeFalsy();
+
+    // In time order: the first reply, its tool, then the answer.
+    const items = [
+      ...state.session!.sections.map((s) => ({ key: s.createdAt, id: s.id })),
+      ...state.session!.tools.map((t) => ({ key: t.startedAt, id: t.id })),
+    ].sort((a, b) => a.key.localeCompare(b.key));
+    expect(items.map((i) => i.id)).toEqual(["response-00001", "tool-a", "response-00002"]);
+  });
 });
