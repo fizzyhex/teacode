@@ -5117,10 +5117,16 @@ export class SessionEngine {
     return agent ? { ...chunk, path: agent.subagentId } : chunk;
   }
 
-  /** A card of an earlier turn whose background work ended (or changed). */
+  /**
+   * A card of an earlier turn whose background work ended (or changed). Sent
+   * for a stopped turn's card too, which may come while that turn still winds
+   * down (not carried yet): the turn's own card takes it, else it would be
+   * dropped and the card then carried with nothing left to end it.
+   */
   private async updateCarriedTool(sessionId: string, subagentId: string | undefined, chunk: ExternalToolChunk): Promise<void> {
     const carried = this.vendorCarried.get(chunk.id);
-    if (!carried || carried.sessionId !== sessionId) return;
+    const run = carried?.sessionId === sessionId ? carried.run : this.turnTools.get(scheduleKey(sessionId, subagentId))?.get(chunk.id);
+    if (!run) return;
     const writer = new StepWriter({
       store: this.store,
       emit: (e) => this.emit(e),
@@ -5129,9 +5135,9 @@ export class SessionEngine {
       subagentId,
       author: { agent: "", provider: "", model: "", label: "" },
     });
-    writer.tools.set(chunk.id, carried.run);
+    writer.tools.set(chunk.id, run);
     await writer.externalTool(this.withVendorAgentPath(chunk));
-    if (carried.run.finished) this.vendorCarried.delete(chunk.id);
+    if (carried && run.finished) this.vendorCarried.delete(chunk.id);
     void this.emitSessionUpdated(sessionId);
   }
 
