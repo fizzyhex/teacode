@@ -11,6 +11,7 @@ import {
   sessions,
   signOut,
 } from "../state/store.ts";
+import { openSubagentPills } from "../state/subagent-tabs.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
 import { Composer } from "./Composer.tsx";
 import { ModelProfileHost } from "./ModelProfile.tsx";
@@ -148,6 +149,8 @@ export function SessionView() {
 
   const problem = connectionProblem();
   const owner = isOwner.value;
+  // Subagents that handed back while not viewed have no pill (their card opens them).
+  const pills = openSubagentPills(session, subId);
 
   return (
     <main class="session-pane">
@@ -185,7 +188,7 @@ export function SessionView() {
         </div>
       </header>
 
-      {session.subagents.length > 0 && (
+      {pills.length > 0 && (
         <nav ref={tabsRef} class="subagent-bar" aria-label="Subagents">
           <button
             type="button"
@@ -197,7 +200,7 @@ export function SessionView() {
           >
             Main
           </button>
-          {session.subagents.map((sub) => (
+          {pills.map((sub) => (
             <button
               key={sub.id}
               type="button"

@@ -1,4 +1,4 @@
-import { batch, computed, signal } from "@preact/signals";
+import { batch, computed, effect, signal } from "@preact/signals";
 import { defaultDeviceName, detectClientKind, isStandalonePwa, sessionFolder } from "../lib/format.ts";
 import {
   clearInstallHandoff,
@@ -91,6 +91,7 @@ import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
 import { applyApprovalsEvent, approvalsSheetOpen } from "./approvals.ts";
 import { applyTipsEvent, loadTips } from "./tips.ts";
 import { applyProseLabEvent } from "./prose-lab.ts";
+import { applySubagentTabsEvent, openSubagentTab, resetSubagentTabs, settleSubagentTabs } from "./subagent-tabs.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -164,6 +165,11 @@ export const sessionViewedAt = signal<Record<string, string>>(
   typeof window !== "undefined" ? loadSessionViewedMap() : {},
 );
 export const unreadSessionIds = signal<Record<string, boolean>>({});
+
+// Subagent pills (state/subagent-tabs.ts): the one being viewed is open, and
+// subagents first seen finished (a session opened) start closed.
+effect(() => openSubagentTab(activeSession.value?.id, activeSubagentId.value));
+effect(() => settleSubagentTabs(activeSession.value, activeSubagentId.peek()));
 
 export function markSessionViewed(sessionId: string, timestamp?: string): void {
   const now = new Date().toISOString();
@@ -615,6 +621,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
   applyContextEvent(event);
   const writing = trackStreamingSections(streamingSections.value, event);
   if (writing !== streamingSections.value) streamingSections.value = writing;
+  applySubagentTabsEvent(event, { sessionId: activeSession.value?.id, subagentId: activeSubagentId.value });
   const prevSessions = sessions.value;
   const next = applyDaemonEvent(
     {
@@ -907,6 +914,7 @@ export function signOut(): void {
   clearInstallHandoff();
   subscribedSessionId = null;
   openedSessionId = null;
+  resetSubagentTabs();
   batch(() => {
     guestEnded.value = leaving;
     storedAuth.value = null;

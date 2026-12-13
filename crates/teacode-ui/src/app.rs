@@ -127,6 +127,7 @@ mod session_perf;
 mod session_removal;
 mod session_rename;
 mod session_status;
+mod subagent_tabs;
 mod titlebar;
 mod turn_tools;
 mod user_md;
@@ -1004,6 +1005,8 @@ pub struct TeaCodeApp {
     newly_created_sessions: std::collections::HashSet<String>,
     drafts: HashMap<String, String>,
     closed_subagent_tabs: std::collections::HashSet<(String, String)>,
+    /// Subagents this window has seen (running, or in a loaded detail): see `subagent_tabs`.
+    known_subagent_tabs: std::collections::HashSet<(String, String)>,
 
     /// Per-session live streaming state so switching sessions never discards or kills active work.
     live_sessions: HashMap<String, SessionLiveState>,
@@ -1440,6 +1443,7 @@ impl TeaCodeApp {
             newly_created_sessions: std::collections::HashSet::new(),
             drafts: HashMap::new(),
             closed_subagent_tabs: std::collections::HashSet::new(),
+            known_subagent_tabs: std::collections::HashSet::new(),
             live_sessions: HashMap::new(),
             last_cache_stats: None,
             active_tab: None,
@@ -2455,6 +2459,7 @@ impl TeaCodeApp {
                                 self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
                                 self.chat_scroll.scroll_to_bottom();
                             }
+                            self.settle_subagent_tabs(&detail);
                             details_mut!(self).insert(id.clone(), detail);
                             self.sync_session_docs(&id, cx);
                             // Instance pills in the draft take their numbers from the subagent list.
@@ -2945,6 +2950,7 @@ impl TeaCodeApp {
                 agent_type,
             } => {
                 self.closed_subagent_tabs.remove(&(session_id.clone(), subagent_id.clone()));
+                self.known_subagent_tabs.insert((session_id.clone(), subagent_id.clone()));
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if !detail.subagents.iter().any(|s| s.id == subagent_id) {
                         detail.subagents.push(SubagentDetail {
@@ -2982,6 +2988,8 @@ impl TeaCodeApp {
                         };
                     }
                 }
+                // Handed back: its tab closes here unless it's being read.
+                self.on_subagent_handed_back(&session_id, &subagent_id);
                 if self.is_active(&session_id) && !closed_by_user.unwrap_or(false) {
                     match error {
                         Some(e) => self.toast(format!("Sub-agent {subagent_id} failed: {e}"), true, cx),
