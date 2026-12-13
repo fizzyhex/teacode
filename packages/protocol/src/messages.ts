@@ -194,7 +194,8 @@ export const ModelInfoSchema = z.object({
   /**
    * Stock mode is on (`models.setBehavior`): a vendor agent keeps its own
    * system prompt and tools, and teacode appends only what it has no
-   * equivalent for. Absent: off.
+   * equivalent for. On by default for models that offer it (the daemon sets
+   * it unless the owner turned it off). Absent: off.
    */
   stock: z.boolean().optional(),
   /** Optional prose is on (`models.setBehavior`): teacode's prose guidance is appended to its prompt. Absent: off. */

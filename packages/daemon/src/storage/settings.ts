@@ -149,9 +149,13 @@ export function cleanNickname(raw: string | null | undefined): string | null {
   return [...one].slice(0, MODEL_NICKNAME_MAX).join("").trim();
 }
 
-/** A model's behaviour settings as stored: only the ones that are on. */
+/**
+ * A model's behaviour settings as stored: only the ones that differ from the
+ * default. Stock mode is on by default (stored only as `stock: false` when the
+ * owner turns it off); prose is off by default (stored only as `prose: true`).
+ */
 export interface ModelBehaviors {
-  stock?: true;
+  stock?: false;
   prose?: true;
 }
 
@@ -161,8 +165,9 @@ function parseModelBehaviors(raw: unknown): Record<string, ModelBehaviors> {
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!key.includes("/") || !value || typeof value !== "object") continue;
     const v = value as Record<string, unknown>;
-    const entry: ModelBehaviors = { ...(v.stock === true ? { stock: true } : {}), ...(v.prose === true ? { prose: true } : {}) };
-    if (entry.stock || entry.prose) out[key] = entry;
+    // A stored `stock: true` predates stock mode being the default: it is the default now.
+    const entry: ModelBehaviors = { ...(v.stock === false ? { stock: false } : {}), ...(v.prose === true ? { prose: true } : {}) };
+    if (entry.stock === false || entry.prose) out[key] = entry;
   }
   return out;
 }

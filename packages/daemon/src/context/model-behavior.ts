@@ -4,8 +4,9 @@ import { OPTIONAL_PROSE } from "./prose.ts";
 import { AGY_STATIC_SYSTEM_PROMPT, agyDiscordSystemPrompt, LICENSING_SYSTEM_PROMPT, withMemoryText } from "./system-prompt.ts";
 
 /**
- * Per-model behaviour settings (`models.setBehavior`, owner only, off by
- * default; kept in settings.json `modelBehaviors` like nicknames):
+ * Per-model behaviour settings (`models.setBehavior`, owner only; kept in
+ * settings.json `modelBehaviors` like nicknames). Stock mode is on by default
+ * for every model that offers it; prose is off by default:
  *
  * - **Stock mode**: teacode becomes an interface to a vendor agent. The agent
  *   keeps its own system prompt and tools, and teacode appends only what that

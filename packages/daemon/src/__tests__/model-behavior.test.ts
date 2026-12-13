@@ -224,8 +224,8 @@ describe("byte stability", () => {
       const on2 = await send("four");
       expect(on1).toBe(`${STATIC_SYSTEM_PROMPT}\n${OPTIONAL_PROSE}`);
       expect(on2).toBe(on1);
-      // Stock mode on an API model changes nothing.
-      registry.setModelBehaviors({ "mock/alpha": { prose: true, stock: true } });
+      // Stock mode (on by default; turning it off too) changes nothing for an API model.
+      registry.setModelBehaviors({ "mock/alpha": { prose: true, stock: false } });
       expect(await send("five")).toBe(on1);
     } finally {
       await engine.shutdown();
@@ -273,7 +273,7 @@ describe("which models offer which settings", () => {
     expect(behaviorsFor(model("x", "pi-ai", { role: "researcher" }))).toEqual([]);
   });
 
-  test("the registry puts the owner's settings on rows, only where they apply, and drops a peer's", () => {
+  test("the registry puts the owner's settings on rows, only where they apply, and drops a peer's; stock mode is on by default", () => {
     const r = new ModelRegistry({ enableAgyProbe: false, openAICompat: null });
     const opus = model("claude-code", "claude-code", { id: "opus" });
     const qwen = model("ollama", "pi-ai", { id: "qwen" });
@@ -283,23 +283,26 @@ describe("which models offer which settings", () => {
     const remote = `remote:${device.id}:claude-code`;
     expect(r.findModel(remote, "opus")?.stock).toBeUndefined();
     expect(r.findModel(remote, "opus")?.behaviors).toBeUndefined();
-    r.setModelBehaviors({ "claude-code/opus": { stock: true, prose: true }, "ollama/qwen": { stock: true, prose: true } });
+    // Nothing stored: a vendor agent is in stock mode, an API model (which doesn't offer it) isn't.
+    expect(r.findModel("claude-code", "opus")).toMatchObject({ stock: true, behaviors: ["stock", "prose"] });
+    expect(r.findModel("ollama", "qwen")?.stock).toBeUndefined();
+    r.setModelBehaviors({ "claude-code/opus": { prose: true }, "ollama/qwen": { prose: true } });
     expect(r.findModel("claude-code", "opus")).toMatchObject({ stock: true, prose: true, behaviors: ["stock", "prose"] });
     const q = r.findModel("ollama", "qwen")!;
     expect(q.prose).toBe(true);
     expect(q.stock).toBeUndefined();
-    r.setModelBehaviors({});
+    r.setModelBehaviors({ "claude-code/opus": { stock: false } });
     expect(r.findModel("claude-code", "opus")?.stock).toBeUndefined();
     expect(r.findModel("claude-code", "opus")?.behaviors).toEqual(["stock", "prose"]);
   });
 
-  test("settings keep only valid, switched-on entries", async () => {
+  test("settings keep only valid entries that depart from the default (stock off, prose on)", async () => {
     const home = await mkdtemp(join(tmpdir(), "teacode-behaviors-"));
     try {
-      writeSettings(home, { modelBehaviors: { "claude-code/opus": { stock: true } } });
-      expect(readSettings(home).modelBehaviors).toEqual({ "claude-code/opus": { stock: true } });
-      // Junk in the file reads as nothing.
-      writeSettings(home, { modelBehaviors: { nokey: { stock: true }, "a/b": { stock: false }, "c/d": { prose: "yes" } } as never });
+      writeSettings(home, { modelBehaviors: { "claude-code/opus": { stock: false }, "codex/x": { prose: true } } });
+      expect(readSettings(home).modelBehaviors).toEqual({ "claude-code/opus": { stock: false }, "codex/x": { prose: true } });
+      // Junk in the file reads as nothing; so does a `stock: true` saved before stock mode was the default.
+      writeSettings(home, { modelBehaviors: { nokey: { stock: false }, "a/b": { stock: true }, "c/d": { prose: "yes" } } as never });
       expect(readSettings(home).modelBehaviors).toEqual({});
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -340,25 +343,27 @@ describe("models.setBehavior over RPC", () => {
     const other = await TestClient.connect(url, server.access.getOwnerToken(), { name: "Phone" });
     clients.push(owner, other);
     const listed = await owner.call<ModelInfo[]>("models.list", {});
-    expect(listed.find((m) => m.id === "opus")).toMatchObject({ behaviors: ["stock", "prose"] });
-    expect(listed.find((m) => m.id === "opus")?.stock).toBeUndefined();
+    // Stock mode is on by default.
+    expect(listed.find((m) => m.id === "opus")).toMatchObject({ behaviors: ["stock", "prose"], stock: true });
 
-    expect(await owner.call("models.setBehavior", { provider: "claude-code", model: "opus", stock: true })).toEqual({ stock: true, prose: false });
-    await other.waitForEvent((e) => e.type === "models.updated" && e.models.some((m) => m.id === "opus" && m.stock === true));
+    expect(await owner.call("models.setBehavior", { provider: "claude-code", model: "opus", stock: false })).toEqual({ stock: false, prose: false });
+    await other.waitForEvent((e) => e.type === "models.updated" && e.models.some((m) => m.id === "opus" && m.stock === undefined));
     // A setting left out keeps its value.
-    expect(await owner.call("models.setBehavior", { provider: "claude-code", model: "opus", prose: true })).toEqual({ stock: true, prose: true });
+    expect(await owner.call("models.setBehavior", { provider: "claude-code", model: "opus", prose: true })).toEqual({ stock: false, prose: true });
     const saved = JSON.parse(await readFile(join(root, "home", "settings.json"), "utf8"));
-    expect(saved.modelBehaviors).toEqual({ "claude-code/opus": { stock: true, prose: true } });
+    expect(saved.modelBehaviors).toEqual({ "claude-code/opus": { stock: false, prose: true } });
 
     await server.stop();
     engine.registry.setModelBehaviors({});
     start();
     const again = await TestClient.connect(url, server.access.getOwnerToken(), { name: "Desk" });
     clients.push(again);
-    expect((await again.call<ModelInfo[]>("models.list", {})).find((m) => m.id === "opus")).toMatchObject({ stock: true, prose: true });
+    const reloaded = (await again.call<ModelInfo[]>("models.list", {})).find((m) => m.id === "opus");
+    expect(reloaded?.prose).toBe(true);
+    expect(reloaded?.stock).toBeUndefined();
 
-    // Both off: the entry goes.
-    await again.call("models.setBehavior", { provider: "claude-code", model: "opus", stock: false, prose: false });
+    // Both back to their defaults: the entry goes.
+    await again.call("models.setBehavior", { provider: "claude-code", model: "opus", stock: true, prose: false });
     expect(JSON.parse(await readFile(join(root, "home", "settings.json"), "utf8")).modelBehaviors).toEqual({});
 
     const session = await again.call<{ id: string }>("session.create", { title: "Shared", cwd: root });

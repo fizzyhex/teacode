@@ -221,7 +221,7 @@ const ROWS = {
   gemini: model("gemini", "acp", { id: "pro", agentAlias: "Gemini" }),
 };
 
-function engineWith(opts: { memory: boolean; behaviors?: Record<string, { stock?: true; prose?: true }> }) {
+function engineWith(opts: { memory: boolean; behaviors?: Record<string, { stock?: false; prose?: true }> }) {
   const root = scratch();
   const home = join(root, "home");
   const repo = join(root, "repo");
@@ -259,7 +259,8 @@ describe("memory in a session, by model and stock mode", () => {
   for (const c of cases) {
     test(`${c.name}: memory ${c.memory ? "kept" : "left to the agent"}`, async () => {
       const key = `${c.row.provider}/${c.row.id}`;
-      const { engine, adapter, repo } = engineWith({ memory: true, behaviors: c.stock ? { [key]: { stock: true } } : {} });
+      // Stock mode is on by default: only "off" is stored.
+      const { engine, adapter, repo } = engineWith({ memory: true, behaviors: c.stock ? {} : { [key]: { stock: false } } });
       try {
         const session = await engine.createSession({ title: "m", cwd: repo });
         await engine.sendMessage({ sessionId: session.id, ...to(c.row, "hello") });
@@ -304,7 +305,7 @@ describe("memory in a session, by model and stock mode", () => {
   });
 
   test("a tc delegate subagent gets the index note in its first message when memory is on for its model", async () => {
-    const { engine, adapter, repo } = engineWith({ memory: true, behaviors: { "claude-code/opus": { stock: true } } });
+    const { engine, adapter, repo } = engineWith({ memory: true });
     try {
       const session = await engine.createSession({ title: "d", cwd: repo });
       const on = await engine.delegateSubagent({ sessionId: session.id, prompt: "look around", model: "codex/gpt" });

@@ -1807,10 +1807,10 @@ export class DaemonRpcServer implements UiCommandRouter {
         const key = nicknameKey(params.provider as string, params.model as string);
         const all = { ...readSettings(this.home).modelBehaviors };
         const prev = all[key] ?? {};
-        const pick = (v: unknown, was: true | undefined) => (typeof v === "boolean" ? v : was === true);
-        const stock = pick(params.stock, prev.stock);
-        const prose = pick(params.prose, prev.prose);
-        if (stock || prose) all[key] = { ...(stock ? { stock: true as const } : {}), ...(prose ? { prose: true as const } : {}) };
+        // Stock mode defaults to on, prose to off: only a departure from the default is kept.
+        const stock = typeof params.stock === "boolean" ? params.stock : prev.stock !== false;
+        const prose = typeof params.prose === "boolean" ? params.prose : prev.prose === true;
+        if (!stock || prose) all[key] = { ...(!stock ? { stock: false as const } : {}), ...(prose ? { prose: true as const } : {}) };
         else delete all[key];
         // Save first: a setting that can't be kept shouldn't show.
         writeSettings(this.home, { modelBehaviors: all });

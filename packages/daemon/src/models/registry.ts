@@ -208,7 +208,7 @@ export class ModelRegistry {
   /** Nicknames by `<provider>/<model id>` (settings.json `nicknames`). */
   private nicknames = new Map<string, string>();
 
-  /** Behaviour settings that are on, by `<provider>/<model id>` (settings.json `modelBehaviors`). */
+  /** Behaviour settings that differ from the default, by `<provider>/<model id>` (settings.json `modelBehaviors`). */
   private behaviors = new Map<string, ModelBehaviors>();
 
   /** `m` with the owner's nickname and behaviour settings (see context/model-behavior.ts) on it. */
@@ -222,7 +222,8 @@ export class ModelRegistry {
       ...rest,
       ...(nick ? { nickname: nick } : {}),
       ...(offered.length > 0 ? { behaviors: offered } : {}),
-      ...(on?.stock && offered.includes("stock") ? { stock: true } : {}),
+      // Stock mode is on unless the owner turned it off.
+      ...(on?.stock !== false && offered.includes("stock") ? { stock: true } : {}),
       ...(on?.prose && offered.includes("prose") ? { prose: true } : {}),
     };
     // The same object when nothing changed, so an unchanged list compares equal.
