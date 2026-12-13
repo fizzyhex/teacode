@@ -232,6 +232,40 @@ describe("Claude's own subagents as teacode subagents", () => {
     await expect(engine.submitChat({ sessionId, subagentId: sub.id, text: "hello?" })).rejects.toThrow(/finished/);
   }, 60_000);
 
+  test("a long tool call's heartbeat (parent_tool_use_id = the call itself) opens no subagent", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc SLOW_MCP" });
+    await until(() => finished() >= 1, "the turn");
+    await until(() => events.some((e) => e.type === "subagent.finished"), "the subagent to finish");
+    const detail = (await engine.getSession(sessionId))!;
+    // Only the real subagent, from the Agent call.
+    expect(detail.subagents.map((s) => [s.title, s.status])).toEqual([["Wait a while", "completed"]]);
+    expect(events.filter((e) => e.type === "subagent.spawned").length).toBe(1);
+    const sub = detail.subagents[0]!;
+    expect(sub.tools.map((t) => [t.id, t.status])).toEqual([["toolu_sub_slow", "completed"]]);
+    // The MCP card opens nothing; the Agent card opens the subagent.
+    const mcp = detail.tools.find((t) => t.id === "toolu_slow_mcp")!;
+    expect(mcp.status).toBe("completed");
+    expect(mcp.path).toBeUndefined();
+    expect(detail.tools.find((t) => t.id === "toolu_agent_slow")).toMatchObject({ tool: "delegate", path: sub.id, status: "completed" });
+    expect(await mainTexts(engine, sessionId)).toEqual(["all done"]);
+  }, 60_000);
+
+  test("after a restart, empty Claude 'subagents' a heartbeat once opened are left out, and their cards open nothing", async () => {
+    const { engine, sessionId } = await startSession();
+    // As an older daemon left them: a running, empty vendor subagent the MCP card points at, beside a real one.
+    const base = { sessionId, model: "claude-code/opus", displayName: "Opus", vendor: "claude-code" as const, createdAt: new Date().toISOString() };
+    for (const id of ["ghost1", "real01"]) await store.createSubagentDir(sessionId, id);
+    await store.saveSubagentMeta({ ...base, id: "ghost1", title: "Subagent", prompt: "", status: "running" });
+    await store.saveSubagentMeta({ ...base, id: "real01", title: "Research", agentType: "general-purpose", prompt: "Look into it", status: "running" });
+    const card = { id: "toolu_luau", sessionId, tool: "mcp__teacode__studio__execute_luau", title: "studio · execute_luau", status: "completed" as const, path: "ghost1", startedAt: base.createdAt };
+    await store.appendLog(sessionId, { type: "tool_state", tool: card });
+    const detail = (await engine.getSession(sessionId))!;
+    // The real one shows, stopped (no Claude process runs it); the ghost is gone.
+    expect(detail.subagents.map((s) => [s.id, s.status])).toEqual([["real01", "stopped"]]);
+    expect(detail.tools.find((t) => t.id === "toolu_luau")!.path).toBeUndefined();
+  }, 30_000);
+
   test("a background subagent: runs on after the turn, takes a message, reports, then Claude's own turn", async () => {
     const { engine, events, sessionId, finished } = await startSession();
     await engine.submitChat({ sessionId, text: "@Cc BG_AGENT WAIT_MSG" });

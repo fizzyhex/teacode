@@ -23,6 +23,9 @@
 // the main thread takes the steers in ("FOLDED: ..."). STEER_TEXT writes its
 // reply and waits for one: the steer comes after the result, as a turn of its
 // own ("AFTER: ..."). Both start a moment late (their init too).
+// SLOW_MCP: an MCP tool call running past 30 s gets Claude Code's heartbeat, a
+// `tool_progress` whose parent_tool_use_id is the call's own id (probe capture
+// slow-mcp-progress2), then a foreground subagent whose own long tool gets one too.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -301,6 +304,35 @@ function fgAgent(): void {
   result();
 }
 
+/** Claude Code's heartbeat for a tool call running 30 s on: it names the call itself as its parent. */
+function heartbeat(toolUseId: string, toolName: string, n: number): void {
+  send({ type: "tool_progress", tool_use_id: `${toolUseId}-heartbeat-${n}`, tool_name: toolName, parent_tool_use_id: toolUseId, elapsed_time_seconds: 30 * (n + 1), heartbeat: true, uuid: randomUUID() });
+}
+
+function slowMcp(): void {
+  const mcp = "toolu_slow_mcp";
+  const tool = "mcp__teacode__studio__execute_luau";
+  message("msg_m1", [{ type: "tool_use", id: mcp, name: tool, input: { code: "wait(40)" } }]);
+  heartbeat(mcp, tool, 0);
+  heartbeat(mcp, tool, 1);
+  toolResult(mcp, [{ type: "text", text: "luau done" }], { tool_use_result: [{ type: "text", text: "luau done" }] });
+  const ptu = "toolu_agent_slow";
+  const taskId = "a_slow_1";
+  const description = "Wait a while";
+  message("msg_m2", [{ type: "tool_use", id: ptu, name: "Agent", input: { description, prompt: "Sleep a bit", subagent_type: "general-purpose" } }]);
+  send({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: ptu, description, subagent_type: "general-purpose", is_backgrounded: false, task_type: "local_agent", prompt: "Sleep a bit", accepts_messages: true });
+  sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ type: "text", text: "Sleep a bit" }] } });
+  subAssistant(ptu, taskId, description, [{ type: "tool_use", id: "toolu_sub_slow", name: "Bash", input: { command: "sleep 40", description: "Sleep" } }]);
+  heartbeat("toolu_sub_slow", "Bash", 0);
+  sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ tool_use_id: "toolu_sub_slow", type: "tool_result", content: "", is_error: false }] } });
+  send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: ptu, status: "completed", output_file: "x", summary: "Slept." });
+  toolResult(ptu, [{ type: "text", text: "Slept." }], {
+    tool_use_result: { status: "completed", agentId: taskId, content: [{ type: "text", text: "Slept." }], resolvedModel: "claude-haiku-mock", totalToolUseCount: 1 },
+  });
+  message("msg_m3", [{ type: "text", text: "all done" }]);
+  result();
+}
+
 function multiStep(): void {
   const picture = join(process.cwd(), "red.png");
   writeFileSync(picture, new Uint8Array(Buffer.from(PNG, "base64")));
@@ -348,6 +380,10 @@ function onUser(text: string): void {
     result();
     relayWaiter?.();
     relayWaiter = null;
+    return;
+  }
+  if (text.includes("SLOW_MCP")) {
+    slowMcp();
     return;
   }
   if (text.includes("MULTI_STEP")) {

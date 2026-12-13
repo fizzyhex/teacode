@@ -27,6 +27,7 @@ import type {
   SessionAgentSummary,
   SessionDetail,
   SessionSummary,
+  SubagentDetail,
   ToolRunInfo,
   TurnInfo,
   UsageLimit,
@@ -290,6 +291,24 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /** How long an interrupted vendor turn gets to wind down before the next one starts. */
 const INTERRUPT_GRACE_MS = 15_000;
 const NOT_A_SECTION = "That isn't a section of this session.";
+
+/**
+ * A mirrored Claude subagent that ended (no Claude process runs it) with
+ * nothing in it at all: no prompt, title, type, message, reply or tool. A long
+ * tool call's heartbeat opened these by mistake (see ClaudeCodeAdapter.onAgentMessage).
+ */
+function isVendorGhost(sub: SubagentDetail): boolean {
+  return (
+    Boolean(sub.vendor) &&
+    sub.status !== "running" &&
+    !sub.prompt &&
+    (!sub.title || sub.title === "Subagent") &&
+    !sub.agentType &&
+    sub.messages.length === 0 &&
+    sub.sections.length === 0 &&
+    sub.tools.length === 0
+  );
+}
 
 function sendPayload(opts: ChatSendPayload): ChatSendPayload {
   const payload: ChatSendPayload = { text: opts.text };
@@ -1785,6 +1804,18 @@ export class SessionEngine {
         if (!live || live.finished) sub.status = "stopped";
         else if (!sub.turns.some((t) => t.id === live.turnId)) sub.turns.push({ id: live.turnId, startedAt: live.startedAt });
       }
+    }
+    // Ended Claude "subagents" with nothing in them: what a long tool call's
+    // heartbeat once opened by mistake. They're no subagents: left out, and the
+    // cards that pointed at them open nothing.
+    const ghosts = new Set(detail.subagents.filter(isVendorGhost).map((sub) => sub.id));
+    if (ghosts.size > 0) {
+      detail.subagents = detail.subagents.filter((sub) => !ghosts.has(sub.id));
+      const unlink = (tools: ToolRunInfo[]) => {
+        for (const t of tools) if (t.path && ghosts.has(t.path) && t.tool !== "delegate") delete t.path;
+      };
+      unlink(detail.tools);
+      for (const sub of detail.subagents) unlink(sub.tools);
     }
     return detail;
   }

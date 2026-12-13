@@ -987,6 +987,9 @@ class ClaudeCodeSession {
     }
     // A subagent's messages go to its own tab.
     if (msg.parent_tool_use_id) {
+      // Claude's heartbeat for a tool call running 30 s on names the call itself
+      // as its parent (any tool, an MCP one too): nothing of a subagent.
+      if (type === "tool_progress") return;
       this.onAgentMessage(msg);
       return;
     }
@@ -1341,6 +1344,12 @@ class ClaudeCodeSession {
     return agent;
   }
 
+  /** Tool call `id` is an Agent (or Task) call this process made: in the turn, carried on, or a subagent's own. */
+  private isAgentCall(id: string): boolean {
+    const card = this.turn?.tools.get(id) ?? this.carried.get(id) ?? [...this.agents.values()].find((a) => a.tools.has(id))?.tools.get(id);
+    return card?.name === "delegate";
+  }
+
   private agentOut(agent: AgentMirror, chunk: StreamChunk, model?: string): void {
     this.emitVendor({ type: "agent_output", ...this.ownerIds, agentId: agent.toolUseId, chunk, ...(model ? { model } : {}) });
   }
@@ -1351,14 +1360,18 @@ class ClaudeCodeSession {
    */
   private onAgentMessage(msg: Record<string, unknown>): void {
     const toolUseId = String(msg.parent_tool_use_id);
-    const agent =
-      this.agents.get(toolUseId) ??
-      this.openAgent(toolUseId, {
+    let agent = this.agents.get(toolUseId);
+    if (!agent) {
+      // Only an Agent call's subagent opens a tab (its task_started usually came first).
+      const isAgent = (msg.type === "assistant" || msg.type === "user") && (this.isAgentCall(toolUseId) || Boolean(s(msg.agent_id)));
+      if (!isAgent) return;
+      agent = this.openAgent(toolUseId, {
         taskId: s(msg.agent_id) ?? toolUseId,
         title: s(msg.task_description),
         agentType: s(msg.subagent_type),
         background: false,
       });
+    }
     if (agent.finished) return;
     const message = (msg.message ?? {}) as { model?: unknown; content?: unknown };
     const model = s(message.model);
