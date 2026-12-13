@@ -4,8 +4,8 @@ import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, DISCORD_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, TIP_HELP, WAIT_HELP } from "../context/system-prompt.ts";
-import { tipCommandFromArgv } from "../tips/command.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, DISCORD_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { MEMORY_HELP } from "../memory/memory-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -33,7 +33,7 @@ function buildMainHelp(): string {
       Fetch a webpage as clean Markdown (researcher-only; uses donsetch or native fetch).`
     : "";
 
-  return `teacode (alias: tc) — token-efficient agent tools
+  return `teacode (alias: tc) — agent tools
 
 Usage:
   teacode <tool> [args...]
@@ -54,10 +54,8 @@ Tools:
       Send a markdown message to the user (accepts positional text or stdin).
   ask ['<json>'] | --wait <id> | --status <id>
       Ask the user 1-4 multiple-choice questions in a card and wait for the answers (tc ask --help).
-  tip "<title>" [--why <text>] [--action <label>] [--unless <check>] [-- <command...>] | --status <id> | --remove <id>
-      Leave the user a decision they own; the command runs only if they accept (tc tip --help).
   notify [message]
-      Trigger/wake the agent with a message (accepts positional text or stdin).
+      Wakes you up with a message (accepts positional text or stdin).
   wait <sh-id> [--timeout <seconds>]
       Wait for a background shell to finish and print its output.
   ps
@@ -73,7 +71,9 @@ Tools:
   skill <name|list>
       Load a skill's full SKILL.md instructions or list enabled skills.
   mcp <list [server]|describe <tool>|call <tool> [json]>
-      Use the tools of the user's MCP servers.${researcherSection}
+      Use the tools of the user's MCP servers.
+  memory <save|list|show|search|delete> [args...]
+      Memory that persists across sessions, when the user turned it on (tc memory --help).${researcherSection}
 
 Run \`teacode <tool> --help\` for detailed options.`;
 }
@@ -106,7 +106,6 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   ask: ASK_HELP,
-  tip: TIP_HELP,
   wait: WAIT_HELP,
   ps: PS_HELP,
   stop: STOP_HELP,
@@ -117,6 +116,7 @@ Wake/trigger the agent with a <note> message. Reads stdin if no positional messa
   tab: TAB_HELP,
   skill: SKILL_HELP,
   mcp: MCP_HELP,
+  memory: MEMORY_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
 Search the web (researcher-only, backed by donsetch).`,
   web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
@@ -651,67 +651,6 @@ async function waitForAsk(rawId: string): Promise<string> {
     }
     if (res.status !== "pending") return String(res.text ?? "");
   }
-}
-
-/** `tc tip`: leave the user a decision (see TIP_HELP). */
-async function cmdTip(args: string[]): Promise<void> {
-  const dash = args.indexOf("--");
-  const opts = dash >= 0 ? args.slice(0, dash) : args;
-  const command = dash >= 0 ? args.slice(dash + 1) : [];
-  if (opts.includes("--help") || opts.includes("-h")) {
-    console.log(TOOL_HELP.tip);
-    return;
-  }
-  const values: Record<string, string> = {};
-  const positional: string[] = [];
-  for (let i = 0; i < opts.length; i++) {
-    const a = opts[i]!;
-    const m = /^--(why|action|key|unless|status|remove)(?:=(.*))?$/s.exec(a);
-    if (m) {
-      const value = m[2] ?? opts[++i];
-      if (value === undefined) throw new Error(`${a} needs a value.\n\n${TOOL_HELP.tip}`);
-      values[m[1]!] = value;
-    } else if (/^-{1,2}[a-z]/i.test(a)) {
-      throw new Error(`Unknown option ${a}.\n\n${TOOL_HELP.tip}`);
-    } else positional.push(a);
-  }
-  if (!DAEMON_HTTP || !SESSION_ID) {
-    throw new Error("teacode tip requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
-  }
-  const call = async (endpoint: string, body: Record<string, unknown>) => {
-    const res = await fetch(`${DAEMON_HTTP}${endpoint}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
-      },
-      body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID || undefined, ...body }),
-    });
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      console.error(`tc tip: ${typeof json.error === "string" ? json.error : `daemon error ${res.status}`}`);
-      process.exit(res.status === 400 ? 2 : 1);
-    }
-    return json;
-  };
-  if (values.status !== undefined || values.remove !== undefined) {
-    const res = values.status !== undefined
-      ? await call("/api/tip/status", { tipId: values.status })
-      : await call("/api/tip/remove", { tipId: values.remove });
-    console.log(String(res.text ?? ""));
-    return;
-  }
-  const title = positional.join(" ").trim();
-  if (!title) throw new Error(`Missing the tip's title.\n\n${TOOL_HELP.tip}`);
-  const res = await call("/api/tip", {
-    title,
-    why: values.why,
-    action: values.action,
-    key: values.key,
-    unless: values.unless,
-    command: command.length > 0 ? tipCommandFromArgv(command) : undefined,
-  });
-  console.log(String(res.text ?? ""));
 }
 
 /** Poll window per `/api/shell/wait` call; the daemon holds each one at most this long. */
@@ -1816,6 +1755,27 @@ async function cmdMcp(args: string[]): Promise<void> {
   process.exit(1);
 }
 
+async function cmdMemory(args: string[]): Promise<void> {
+  const sub = args[0];
+  const wantsHelp = !sub || ["--help", "-h", "help"].includes(sub) || args.includes("--help") || args.includes("-h");
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    if (wantsHelp) {
+      console.log(TOOL_HELP.memory);
+      return;
+    }
+    throw new Error("teacode memory requires an active teacode session.");
+  }
+  // Only `save` takes a body on stdin, and only when none came as arguments.
+  const stdin = sub === "save" || sub === "add" || sub === "update" ? await readStdinIfPiped() : null;
+  const res = await postDaemon("/api/memory", { args, stdin: stdin ?? undefined });
+  const output = res && typeof res.output === "string" ? res.output : "";
+  if (res && res.isError) {
+    console.error(output || `memory ${sub} failed`);
+    process.exit(1);
+  }
+  console.log(output);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -1844,9 +1804,6 @@ async function main(): Promise<void> {
       break;
     case "ask":
       await cmdAsk(rest);
-      break;
-    case "tip":
-      await cmdTip(rest);
       break;
     case "delegate":
       await cmdDelegate(rest);
@@ -1884,6 +1841,9 @@ async function main(): Promise<void> {
     // Hidden from `tc --help`: the Discord tip points at `tc discord --help`.
     case "discord":
       await cmdDiscord(rest);
+      break;
+    case "memory":
+      await cmdMemory(rest);
       break;
     default:
       console.error(`Unknown teacode tool: ${cmd}\n`);

@@ -22,7 +22,7 @@ import { ProseLab } from "../discord/prose-lab.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { CodexAppServerAdapter } from "../models/native/codex.ts";
 import { codexModelsFromRows } from "../models/native/codex.ts";
-import { NativeSessionBindings, nativeAgentInstructions, surfaceChangeNote } from "../models/native/common.ts";
+import { NativeSessionBindings, vendorInstructionsFor, surfaceChangeNote } from "../models/native/common.ts";
 import { PermissionBroker } from "../models/native/permissions.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
@@ -81,10 +81,10 @@ describe("a session's own writing guide", () => {
   });
 
   test("vendor instructions and the surface-change note use it", () => {
-    const instructions = nativeAgentInstructions({ role: "default", surface: "discord", prose: LAB_PROSE });
+    const instructions = vendorInstructionsFor({ role: "default", surface: "discord", prose: LAB_PROSE });
     expect(instructions).toContain(LAB_PROSE);
     expect(instructions).not.toContain(EMBEDDED);
-    expect(nativeAgentInstructions({ role: "default", surface: "discord" })).toContain(DISCORD_SURFACE_PROMPT);
+    expect(vendorInstructionsFor({ role: "default", surface: "discord" })).toContain(DISCORD_SURFACE_PROMPT);
     expect(surfaceChangeNote({ role: "default", surface: "discord", prose: LAB_PROSE }, "")).toContain(LAB_PROSE);
   });
 });
@@ -259,7 +259,7 @@ describe("proseLab.run", () => {
         if (chunk.type === "text_delta") out += chunk.delta;
       }
       const report = JSON.parse(out) as { developerInstructions: string | null; input: string };
-      expect(report.developerInstructions).toBe(nativeAgentInstructions({ role: "default", surface: "discord", prose: LAB_PROSE }));
+      expect(report.developerInstructions).toBe(vendorInstructionsFor({ role: "default", surface: "discord", prose: LAB_PROSE }));
       expect(report.developerInstructions).not.toContain(EMBEDDED);
       expect(report.input).toContain("<prior_conversation>");
       expect(report.input).toContain("[User]\nearlier ask");

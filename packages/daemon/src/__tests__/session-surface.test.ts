@@ -9,7 +9,12 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
+import { agyAgentPrompt } from "../context/model-behavior.ts";
+import { OPTIONAL_PROSE } from "../context/prose.ts";
+import { MEMORY_PROMPT_SECTION, NATIVE_MEMORY_LINE } from "../memory/memory-text.ts";
+import { TEACODE_AGY_DISCORD_AGENT_NAME, teacodeAgyAgentName } from "../models/agy-acp.ts";
 import {
+  AGY_DISCORD_SYSTEM_PROMPT,
   DISCORD_STATIC_SYSTEM_PROMPT,
   DISCORD_SURFACE_PROMPT,
   LICENSING_SYSTEM_PROMPT,
@@ -22,7 +27,7 @@ import { SessionEngine } from "../engine/session-engine.ts";
 import { AcpAgent, AcpProviderAdapter, modelsFromControls } from "../models/native/acp.ts";
 import { ClaudeCodeAdapter } from "../models/native/claude-code.ts";
 import { CodexAppServerAdapter, codexModelsFromRows } from "../models/native/codex.ts";
-import { NATIVE_AGENT_INSTRUCTIONS, NativeSessionBindings, nativeAgentInstructions } from "../models/native/common.ts";
+import { NATIVE_AGENT_INSTRUCTIONS, NativeSessionBindings, vendorInstructionsFor } from "../models/native/common.ts";
 import { PermissionBroker } from "../models/native/permissions.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
@@ -67,15 +72,18 @@ afterAll(async () => {
   }
 });
 
+/** The opening line of teacode's own system prompt (off Discord). */
+const IDENTITY = "You are the user's agent working with the user towards their goals, using your own judgement along the way.";
+
 describe("the system prompt for a session's surface", () => {
   test("Discord: the static prompt, the writing guide and the send line; TeaCode alone: neither", () => {
     const discord = systemPromptFor("default", "discord");
     expect(discord).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
     // On Discord the agent is teapilot: the same static prompt under that opening line.
     expect(discord.startsWith("You are teapilot, the user's agent :3\n")).toBe(true);
-    expect(STATIC_SYSTEM_PROMPT.startsWith("You are the user's agent.\n")).toBe(true);
-    expect(discord).toContain(STATIC_SYSTEM_PROMPT.slice("You are the user's agent.".length));
-    expect(discord).not.toContain("You are the user's agent.");
+    expect(STATIC_SYSTEM_PROMPT.startsWith(`${IDENTITY}\n`)).toBe(true);
+    expect(discord).toContain(STATIC_SYSTEM_PROMPT.slice(IDENTITY.length));
+    expect(discord).not.toContain(IDENTITY);
     expect(discord).toContain(PROSE);
     expect(discord).toContain(SEND_LINE);
     // The guide comes before the line that applies it to Discord's messages.
@@ -90,18 +98,18 @@ describe("the system prompt for a session's surface", () => {
   test("researcher and licensing agents keep their own prompts", () => {
     expect(systemPromptFor("researcher", "discord")).toBe(RESEARCHER_SYSTEM_PROMPT);
     expect(systemPromptFor("licensing", "discord")).toBe(LICENSING_SYSTEM_PROMPT);
-    expect(buildMessagesFromLog([], "researcher", "discord").systemPrompt).toBe(RESEARCHER_SYSTEM_PROMPT);
-    expect(buildMessagesFromLog([], "default", "discord").systemPrompt).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
+    expect(buildMessagesFromLog([], "researcher", { surface: "discord" }).systemPrompt).toBe(RESEARCHER_SYSTEM_PROMPT);
+    expect(buildMessagesFromLog([], "default", { surface: "discord" }).systemPrompt).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
   });
 
   test("vendor instructions: TeaCode's, plus the Discord section for a Discord session; licensing unchanged", () => {
-    expect(nativeAgentInstructions({ role: "default" })).toBe(NATIVE_AGENT_INSTRUCTIONS);
-    const discord = nativeAgentInstructions({ role: "default", surface: "discord" });
+    expect(vendorInstructionsFor({ role: "default" })).toBe(NATIVE_AGENT_INSTRUCTIONS);
+    const discord = vendorInstructionsFor({ role: "default", surface: "discord" });
     expect(discord.startsWith(`You are teapilot, the user's agent :3\n\n${NATIVE_AGENT_INSTRUCTIONS}`)).toBe(true);
     expect(discord).toContain(DISCORD_SURFACE_PROMPT);
     expect(discord).toContain(PROSE);
     expect(discord).toContain(SEND_LINE);
-    expect(nativeAgentInstructions({ role: "licensing", surface: "discord" })).toBe(LICENSING_SYSTEM_PROMPT);
+    expect(vendorInstructionsFor({ role: "licensing", surface: "discord" })).toBe(LICENSING_SYSTEM_PROMPT);
   });
 });
 
@@ -263,7 +271,7 @@ describe("vendor agents", () => {
     const report = async (req: StreamRequest) => JSON.parse(text(await run(adapter, req))) as Report;
     try {
       const discord = await report(request("claude-code", "claude-discord", { surface: "discord" }));
-      expect(discord.appendSystemPrompt).toBe(nativeAgentInstructions({ role: "default", surface: "discord" }));
+      expect(discord.appendSystemPrompt).toBe(vendorInstructionsFor({ role: "default", surface: "discord" }));
       expect(discord.appendSystemPrompt).toContain(PROSE);
       expect(discord.appendSystemPrompt).toContain(SEND_LINE);
       // Written to the session's tmp folder, off the command line.
@@ -303,7 +311,7 @@ describe("vendor agents", () => {
     const report = async (a: CodexAppServerAdapter, req: StreamRequest) => JSON.parse(text(await run(a, req))) as Report;
     try {
       const discord = await report(adapter, request("codex", "codex-discord", { surface: "discord" }));
-      expect(discord.developerInstructions).toBe(nativeAgentInstructions({ role: "default", surface: "discord" }));
+      expect(discord.developerInstructions).toBe(vendorInstructionsFor({ role: "default", surface: "discord" }));
       expect(discord.developerInstructions).toContain(PROSE);
       expect(discord.input).not.toContain("<teacode_context>");
 
@@ -340,7 +348,7 @@ describe("vendor agents", () => {
     const report = async (req: StreamRequest) => JSON.parse(text(await run(adapter, req))) as Report;
     try {
       const discord = await report(request("mock", "acp-discord", { surface: "discord", content: "REPORT_PROMPT" }));
-      expect(discord.prompt).toContain(`<teacode_context>\n${nativeAgentInstructions({ role: "default", surface: "discord" })}\n</teacode_context>`);
+      expect(discord.prompt).toContain(`<teacode_context>\n${vendorInstructionsFor({ role: "default", surface: "discord" })}\n</teacode_context>`);
       expect(discord.prompt).toContain(SEND_LINE);
 
       const plain = await report(request("mock", "acp-plain", { content: "REPORT_PROMPT" }));
@@ -365,7 +373,7 @@ describe("vendor agents", () => {
     const report = async (req: StreamRequest) => JSON.parse(text(await run(adapter, req))) as Report;
     try {
       const discord = await report(request("mock", "rules-discord", { surface: "discord", content: "REPORT_PROMPT" }));
-      expect(discord.rules).toBe(nativeAgentInstructions({ role: "default", surface: "discord" }));
+      expect(discord.rules).toBe(vendorInstructionsFor({ role: "default", surface: "discord" }));
       expect(discord.prompt).not.toContain("<teacode_context>");
       const plain = await report(request("mock", "rules-plain", { content: "REPORT_PROMPT" }));
       expect(plain.rules).toBe(NATIVE_AGENT_INSTRUCTIONS);
@@ -373,4 +381,54 @@ describe("vendor agents", () => {
       agent.stop();
     }
   }, 30_000);
+});
+
+describe("the Discord surface with stock mode, prose and memory (merged with main)", () => {
+  const vendor = (over: Partial<ModelInfo> = {}): ModelInfo => ({
+    id: "m",
+    provider: "claude-code",
+    transport: "claude-code",
+    displayName: "Claude Code",
+    agentAlias: "claude",
+    contextWindow: 100_000,
+    supportsReasoning: false,
+    defaultReasoning: "none",
+    supportsPromptCache: true,
+    ...over,
+  });
+
+  test("the Discord guide stands in for the model's optional prose; stock mode and memory still apply", () => {
+    const prose = vendorInstructionsFor({ role: "default", surface: "discord", model: vendor({ prose: true }) });
+    expect(prose).not.toContain(OPTIONAL_PROSE.trim().slice(0, 40));
+    expect(prose).toContain(DISCORD_SURFACE_PROMPT);
+    expect(prose).toBe(vendorInstructionsFor({ role: "default", surface: "discord" }));
+    // Off Discord the prose is appended as before.
+    expect(vendorInstructionsFor({ role: "default", model: vendor({ prose: true }) })).toContain(OPTIONAL_PROSE.trim().slice(0, 40));
+
+    const stock = vendorInstructionsFor({ role: "default", surface: "discord", model: vendor({ stock: true }) });
+    expect(stock).toContain(DISCORD_SURFACE_PROMPT);
+    // Claude Code in stock mode keeps its own question tool: no `tc ask` line.
+    expect(stock).not.toContain("tc ask");
+
+    const memory = vendorInstructionsFor({ role: "default", surface: "discord", memory: true });
+    expect(memory).toContain(NATIVE_MEMORY_LINE);
+    expect(memory.indexOf(NATIVE_MEMORY_LINE)).toBeLessThan(memory.indexOf(DISCORD_SURFACE_PROMPT));
+  });
+
+  test("the built-in loop: the memory section before the Discord section, each variant static", () => {
+    const withMemory = systemPromptFor("default", "discord", undefined, { memory: true });
+    expect(withMemory).toContain(MEMORY_PROMPT_SECTION);
+    expect(withMemory.indexOf(MEMORY_PROMPT_SECTION)).toBeLessThan(withMemory.indexOf(DISCORD_SURFACE_PROMPT));
+    expect(withMemory).toBe(systemPromptFor("default", "discord", undefined, { memory: true }));
+    expect(systemPromptFor("default", "discord")).not.toContain(MEMORY_PROMPT_SECTION);
+    expect(buildMessagesFromLog([], "default", { surface: "discord", memory: true }).systemPrompt).toBe(withMemory);
+  });
+
+  test("Antigravity's Discord agents: teapilot with the Discord section, memory as its own variant", () => {
+    expect(agyAgentPrompt(false, false, true)).toBe(AGY_DISCORD_SYSTEM_PROMPT);
+    expect(agyAgentPrompt(true, false, true)).toBe(AGY_DISCORD_SYSTEM_PROMPT);
+    expect(agyAgentPrompt(false, true, true)).toContain(MEMORY_PROMPT_SECTION);
+    expect(teacodeAgyAgentName({ discord: true })).toBe(TEACODE_AGY_DISCORD_AGENT_NAME);
+    expect(teacodeAgyAgentName({ discord: true, memory: true })).toBe("teacode-discord-memory");
+  });
 });

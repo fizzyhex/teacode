@@ -1,0 +1,10 @@
+{
+  "number": "CV-255",
+  "vendor": "Cedar Valley HVAC",
+  "invoice_date": "2026-08-05",
+  "received": "2026-08-07",
+  "lines": [
+    {"desc": "Compressor contactor", "system": "HVAC", "amount": 520.00},
+    {"desc": "Condensate drain line flush", "system": "HVAC", "amount": 90.00}
+  ]
+}

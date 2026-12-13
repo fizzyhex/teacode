@@ -1,0 +1,10 @@
+{
+  "number": "NW-5521",
+  "vendor": "Northwind Plumbing",
+  "invoice_date": "2026-05-18",
+  "received": "2026-05-20",
+  "lines": [
+    {"desc": "Condensate pump replacement", "system": "HVAC", "amount": 420.00},
+    {"desc": "Pipe lagging 20m", "system": "Plumbing", "amount": 135.50}
+  ]
+}

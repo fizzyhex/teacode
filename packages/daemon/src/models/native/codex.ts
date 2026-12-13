@@ -14,7 +14,6 @@ import {
   isTeacodeBashTool,
   NativeSessionBindings,
   type NativeSessionBinding,
-  nativeAgentInstructions,
   oneLine,
   promptForTurn,
   reasoningFromVendor,
@@ -22,6 +21,7 @@ import {
   surfaceChangeNote,
   surfaceKey,
   teacodeMcpServer,
+  vendorInstructionsFor,
   withoutNativeDelivered,
   isSessionKeyOf,
 } from "./common.ts";
@@ -774,7 +774,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     // The instructions for the session's surface now. A thread that carries on
     // gets them as config (Codex's own compaction rebuilds its context with
     // them); its history keeps the ones it started with.
-    const developerInstructions = nativeAgentInstructions(req);
+    // `developerInstructions` add to Codex's own instructions (`baseInstructions` would replace them):
+    // stock mode, memory, prose, the Discord surface.
+    const developerInstructions = vendorInstructionsFor(req);
     let bound = this.bindings.get(key, this.spec.id);
     if (bound?.forkOf) {
       // A forked teacode session's first turn: Codex copies the source thread

@@ -1,28 +1,23 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { TIP_LIMITS, TIP_SNOOZE_MS, type TipInfo, type TipResult } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
-import { gitBashPathDirs, resolveBashExecutable } from "../tools/shell.ts";
 
 /**
- * Tips: decisions left for the owner, shown in the transcript (see protocol
- * tips.ts). Built-in detectors raise some, agents leave others
- * with `tc tip`; either way the action runs only when the owner accepts it.
+ * Tips: decisions left for the owner by teacode's own detectors, shown in the
+ * transcript (see protocol tips.ts). The action runs only when the owner
+ * accepts it. Agents can't leave tips.
  *
- * Kept in `<TEACODE_HOME>/tips.json`, so they are this device's: a tip with a
- * `sessionId` shows in that session, one without in every session. The file
- * also remembers "Not now" (a key put off until a time) and "Don't show
- * again" (a key muted for good). Nothing here ever reaches a model's context.
+ * Kept in `<TEACODE_HOME>/tips.json`, so they are this device's and show in
+ * every session on it. The file also remembers "Not now" (a key put off until
+ * a time) and "Don't show again" (a key muted for good). Nothing here ever
+ * reaches a model's context.
  */
 
-/**
- * How accepting runs: argv as is (built-in tips), or a command through the
- * agents' shell (`tc tip`). `timeoutMs` cuts a command short (a tip's
- * `--unless` check).
- */
-export type TipRun = { argv: string[]; timeoutMs?: number } | { shell: string; cwd?: string; timeoutMs?: number };
+/** How accepting runs: argv as is. `timeoutMs` cuts it short (default RUN_TIMEOUT_MS). */
+export type TipRun = { argv: string[]; timeoutMs?: number };
 
 /** What a detector proposes. `key` starts with the detector's id and a colon. */
 export interface TipCandidate {
@@ -47,10 +42,6 @@ export type TipRunner = (run: TipRun) => Promise<{ exitCode: number | null; outp
 
 interface StoredTip extends TipInfo {
   run?: TipRun;
-  /** `tc tip --unless`: a check that, once it exits 0, says the tip no longer applies. */
-  unless?: { shell: string; cwd?: string };
-  /** A run's tip the user closed (the outcome stays for `tc tip --status`). */
-  hidden?: boolean;
 }
 
 interface TipsFile {
@@ -61,11 +52,7 @@ interface TipsFile {
   snoozed: Record<string, string>;
 }
 
-export type AddTipResult =
-  | { ok: true; tip: TipInfo }
-  | { ok: false; reason: "muted" | "snoozed" | "limit"; until?: string };
-
-/** A successful run of teacode's own tip shows this long, then the tip is gone (an agent's stays as a note). */
+/** A successful run shows this long, then the tip is gone. */
 export const TIP_DONE_LINGER_MS = 6_000;
 /** Detectors re-check this often. */
 const REFRESH_INTERVAL_MS = 10 * 60_000;
@@ -73,8 +60,6 @@ const REFRESH_INTERVAL_MS = 10 * 60_000;
 const MAX_STORED = 100;
 /** Longest a tip's command may run. */
 const RUN_TIMEOUT_MS = 120_000;
-/** Longest a tip's `--unless` check may run (cut short, it counts as "still applies"). */
-export const UNLESS_TIMEOUT_MS = 15_000;
 
 const ID_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
 
@@ -85,14 +70,33 @@ function newTipId(): string {
   return id;
 }
 
-export function normalizeTipId(raw: string): string {
-  return raw.trim().replace(/^tip-/i, "").toLowerCase();
-}
-
 /** What clients see: how the action runs stays here. */
 function publicTip(t: StoredTip): TipInfo {
-  const { run: _run, unless: _unless, hidden: _hidden, ...info } = t;
+  const { run: _run, ...info } = t;
   return info;
+}
+
+/**
+ * A tip as tips.json holds it, or null for one to forget: those agents left
+ * (`tc tip`, since removed), closed ones and any whose run isn't argv.
+ */
+function storedTip(raw: unknown): StoredTip | null {
+  if (!raw || typeof raw !== "object") return null;
+  const t = raw as Record<string, unknown>;
+  if (typeof t.id !== "string" || typeof t.key !== "string" || typeof t.title !== "string") return null;
+  if (t.source === "agent" || t.sessionId !== undefined || t.hidden || t.state === "dismissed") return null;
+  if (t.run !== undefined && !Array.isArray((t.run as { argv?: unknown }).argv)) return null;
+  const {
+    source: _source,
+    sessionId: _sessionId,
+    subagentId: _subagentId,
+    agent: _agent,
+    unless: _unless,
+    hidden: _hidden,
+    muted: _muted,
+    ...tip
+  } = t;
+  return tip as unknown as StoredTip;
 }
 
 function tail(text: string, max: number): string {
@@ -100,36 +104,22 @@ function tail(text: string, max: number): string {
   return trimmed.length <= max ? trimmed : `…${trimmed.slice(trimmed.length - max + 1)}`;
 }
 
-/** Runs a tip's action: argv directly, or the command through the agents' bash. Output is stdout then stderr. */
+/** Runs a tip's action (argv, from the home folder). Output is stdout then stderr. */
 export const defaultTipRunner: TipRunner = async (run) => {
-  let argv: string[];
-  let cwd: string | undefined;
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     // Never the agents' callback credentials: the command is the user's, not an agent's.
     if (v !== undefined && !k.startsWith("TEACODE_DAEMON_")) env[k] = v;
   }
-  if ("argv" in run) {
-    argv = run.argv;
-  } else {
-    const shell = resolveBashExecutable();
-    argv = [shell.binary, ...shell.argsPrefix, run.shell];
-    cwd = run.cwd;
-    const front = gitBashPathDirs(shell);
-    if (front.length > 0) {
-      const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-      env[pathKey] = [...front, env[pathKey] ?? ""].filter(Boolean).join(delimiter);
-    }
-  }
-  const proc = Bun.spawn(argv, {
-    cwd: cwd ?? homedir(),
+  const proc = Bun.spawn(run.argv, {
+    cwd: homedir(),
     env,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
   });
-  const timer = setTimeout(() => proc.kill(), ("timeoutMs" in run && run.timeoutMs) || RUN_TIMEOUT_MS);
+  const timer = setTimeout(() => proc.kill(), run.timeoutMs || RUN_TIMEOUT_MS);
   try {
     const [out, err, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -186,7 +176,7 @@ export class TipService {
     try {
       const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<TipsFile>;
       return {
-        tips: Array.isArray(raw.tips) ? raw.tips.filter((t) => t && typeof t.id === "string" && typeof t.key === "string") : [],
+        tips: Array.isArray(raw.tips) ? raw.tips.map(storedTip).filter((t): t is StoredTip => t !== null) : [],
         muted: Array.isArray(raw.muted) ? raw.muted.filter((k) => typeof k === "string") : [],
         snoozed: raw.snoozed && typeof raw.snoozed === "object" ? (raw.snoozed as Record<string, string>) : {},
       };
@@ -196,9 +186,9 @@ export class TipService {
   }
 
   private save(): void {
-    // Closed tips go first when there are too many.
+    // Run ones go first when there are too many.
     if (this.data.tips.length > MAX_STORED) {
-      const closed = this.data.tips.filter((t) => t.state === "dismissed" || t.state === "done");
+      const closed = this.data.tips.filter((t) => t.state === "done");
       const drop = new Set(closed.slice(0, this.data.tips.length - MAX_STORED).map((t) => t.id));
       this.data.tips = this.data.tips.filter((t) => !drop.has(t.id));
     }
@@ -219,27 +209,14 @@ export class TipService {
   }
 
   /**
-   * What `tips.list` returns: open tips, any being run and a failure until
-   * closed. A success of an agent's tip stays (its transcript keeps a
-   * one-line note where the agent left it); one of teacode's own, a moment.
+   * What `tips.list` returns: open tips, any being run, a failure until
+   * closed and a success for a moment.
    */
   list(): TipInfo[] {
     const nowMs = this.now();
     return this.data.tips
-      .filter((t) => {
-        if (t.state === "dismissed" || t.hidden) return false;
-        if (t.state === "done" && t.source !== "agent") {
-          return nowMs - Date.parse(t.result?.finishedAt ?? t.createdAt) < TIP_DONE_LINGER_MS;
-        }
-        return true;
-      })
+      .filter((t) => t.state !== "done" || nowMs - Date.parse(t.result?.finishedAt ?? t.createdAt) < TIP_DONE_LINGER_MS)
       .map(publicTip);
-  }
-
-  /** Any tip, closed ones too (`tc tip --status`). */
-  get(id: string): TipInfo | null {
-    const tip = this.data.tips.find((t) => t.id === normalizeTipId(id));
-    return tip ? publicTip(tip) : null;
   }
 
   /** Whether a key may show now: not muted, not put off. */
@@ -251,61 +228,7 @@ export class TipService {
   }
 
   private live(key: string): StoredTip | undefined {
-    return this.data.tips.find((t) => t.key === key && !t.hidden && t.state !== "dismissed" && t.state !== "done");
-  }
-
-  /** An agent's tip (`tc tip`). The same key again updates the open tip instead of adding one. */
-  addFromAgent(opts: {
-    sessionId: string;
-    subagentId?: string;
-    agent?: string;
-    title: string;
-    why?: string;
-    action?: { label: string; command: string };
-    key?: string;
-    cwd?: string;
-    /** A check that, once it exits 0, takes the tip away (`--unless`). */
-    unless?: string;
-  }): AddTipResult {
-    // Without a key of its own, the same title and command are the same tip.
-    const own = opts.key?.trim().slice(0, TIP_LIMITS.key);
-    const key = `agent:${own || createHash("sha256").update(`${opts.title}\n${opts.action?.command ?? ""}`).digest("hex").slice(0, 16)}`;
-    const blocked = this.blocked(key);
-    if (blocked) return { ok: false, ...blocked };
-    const existing = this.live(key);
-    if (existing && existing.state === "running") return { ok: true, tip: publicTip(existing) };
-    if (!existing) {
-      const open = this.data.tips.filter((t) => t.sessionId === opts.sessionId && t.state === "open").length;
-      if (open >= TIP_LIMITS.perSession) return { ok: false, reason: "limit" };
-    }
-    const tip: StoredTip = {
-      id: existing?.id ?? this.freshId(),
-      key,
-      source: "agent",
-      title: opts.title,
-      ...(opts.why ? { why: opts.why } : {}),
-      ...(opts.action ? { action: opts.action } : {}),
-      sessionId: opts.sessionId,
-      ...(opts.agent ? { agent: opts.agent } : {}),
-      state: "open",
-      createdAt: this.iso(),
-      ...(opts.action ? { run: { shell: opts.action.command, ...(opts.cwd ? { cwd: opts.cwd } : {}) } } : {}),
-      ...(opts.subagentId ? { subagentId: opts.subagentId } : {}),
-      ...(opts.unless ? { unless: { shell: opts.unless, ...(opts.cwd ? { cwd: opts.cwd } : {}) } } : {}),
-    };
-    if (existing) this.data.tips = this.data.tips.filter((t) => t.id !== existing.id);
-    this.data.tips.push(tip);
-    this.changed();
-    return { ok: true, tip: publicTip(tip) };
-  }
-
-  /** An agent takes its tip back (`tc tip --remove`). Only its session's, and only while it's open. */
-  withdraw(sessionId: string, id: string): TipInfo | null {
-    const tip = this.data.tips.find((t) => t.id === normalizeTipId(id) && t.sessionId === sessionId);
-    if (!tip || tip.state !== "open") return null;
-    this.data.tips = this.data.tips.filter((t) => t !== tip);
-    this.changed();
-    return publicTip(tip);
+    return this.data.tips.find((t) => t.key === key && t.state !== "done");
   }
 
   private freshId(): string {
@@ -316,8 +239,8 @@ export class TipService {
 
   /** Run a tip's action. Resolves once it has started; the outcome follows as an update. */
   accept(id: string): TipInfo {
-    const tip = this.data.tips.find((t) => t.id === normalizeTipId(id));
-    if (!tip || tip.hidden || tip.state === "dismissed" || tip.state === "done") throw new Error("That tip is gone.");
+    const tip = this.data.tips.find((t) => t.id === id);
+    if (!tip || tip.state === "done") throw new Error("That tip is gone.");
     if (tip.state === "running") return publicTip(tip);
     if (!tip.action || !tip.run) throw new Error("That tip has nothing to run.");
     tip.state = "running";
@@ -330,7 +253,7 @@ export class TipService {
   /** Waits for a tip's run (tests). */
   private readonly runs = new Map<string, Promise<void>>();
   settled(id: string): Promise<void> {
-    return this.runs.get(normalizeTipId(id)) ?? Promise.resolve();
+    return this.runs.get(id) ?? Promise.resolve();
   }
 
   private execute(tip: StoredTip): Promise<void> {
@@ -347,7 +270,7 @@ export class TipService {
           finishedAt: this.iso(),
         };
       }
-      // Closed or withdrawn meanwhile: nothing to show.
+      // Closed meanwhile: nothing to show.
       if (!this.data.tips.includes(tip)) return;
       tip.state = result.ok ? "done" : "failed";
       tip.result = result;
@@ -359,8 +282,8 @@ export class TipService {
           this.opts.emit(this.list());
         }, TIP_DONE_LINGER_MS + 50);
         this.lingerTimers.add(timer);
-        // The condition a built-in tip was raised for should be gone now.
-        if (tip.source === "teacode") void this.refresh();
+        // The condition the tip was raised for should be gone now.
+        void this.refresh();
       }
     })().finally(() => this.runs.delete(tip.id));
     this.runs.set(tip.id, run);
@@ -369,29 +292,20 @@ export class TipService {
 
   /** "Not now" (put off for a few days) or "Don't show again" (`forever`). Also closes a failed tip. */
   dismiss(id: string, forever = false): boolean {
-    const tip = this.data.tips.find((t) => t.id === normalizeTipId(id));
-    if (!tip || tip.state === "dismissed" || tip.hidden) return false;
+    const tip = this.data.tips.find((t) => t.id === id);
+    if (!tip) return false;
     if (tip.state === "running") throw new Error("That tip is still running.");
     if (tip.state !== "done") {
       if (forever) {
         if (!this.data.muted.includes(tip.key)) this.data.muted.push(tip.key);
-        tip.muted = true;
       } else {
         this.data.snoozed[tip.key] = this.iso(this.now() + TIP_SNOOZE_MS);
       }
     }
-    // A run's outcome is kept for `tc tip --status`; the card just closes.
-    if (tip.state === "open") tip.state = "dismissed";
-    else tip.hidden = true;
+    // The key is remembered above; the tip itself is gone.
+    this.data.tips = this.data.tips.filter((t) => t !== tip);
     this.changed();
     return true;
-  }
-
-  /** Forget a deleted session's tips. */
-  dropSession(sessionId: string): void {
-    const before = this.data.tips.length;
-    this.data.tips = this.data.tips.filter((t) => t.sessionId !== sessionId);
-    if (this.data.tips.length !== before) this.changed();
   }
 
   // ---- Detectors -------------------------------------------------------------
@@ -423,36 +337,7 @@ export class TipService {
     if (this.now() - this.lastRefreshAt >= maxAgeMs) void this.refresh();
   }
 
-  /**
-   * Whether an agent tip's `--unless` check passes now: run like its action
-   * (bash in the session's folder, without the agent's credentials), cut
-   * short after a few seconds. Exit 0: the tip no longer applies.
-   */
-  async unlessHolds(shell: string, cwd?: string): Promise<boolean> {
-    try {
-      const { exitCode } = await this.runner({ shell, ...(cwd ? { cwd } : {}), timeoutMs: UNLESS_TIMEOUT_MS });
-      return exitCode === 0;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Runs every waiting agent tip's `--unless` check; a tip whose check passes is taken away. */
-  private async checkUnless(): Promise<boolean> {
-    const waiting = (t: StoredTip) => !t.hidden && (t.state === "open" || t.state === "failed");
-    const checked = this.data.tips.filter((t) => t.unless && waiting(t));
-    const holds = await Promise.all(checked.map((t) => this.unlessHolds(t.unless!.shell, t.unless!.cwd)));
-    // Accepted or closed meanwhile: left as it is.
-    const gone = new Set(checked.filter((t, i) => holds[i] && waiting(t)).map((t) => t.id));
-    if (gone.size === 0) return false;
-    this.data.tips = this.data.tips.filter((t) => !gone.has(t.id));
-    return true;
-  }
-
-  /**
-   * Re-run the detectors (new conditions become tips, gone ones take their
-   * tips away) and agent tips' `--unless` checks.
-   */
+  /** Re-run the detectors: new conditions become tips, gone ones take their tips away. */
   refresh(): Promise<void> {
     this.lastRefreshAt = this.now();
     if (this.refreshing) {
@@ -463,7 +348,6 @@ export class TipService {
       do {
         this.refreshAgain = false;
         await this.refreshOnce();
-        if (await this.checkUnless()) this.changed();
       } while (this.refreshAgain);
     })().finally(() => {
       this.refreshing = null;
@@ -485,7 +369,7 @@ export class TipService {
       const before = this.data.tips.length;
       this.data.tips = this.data.tips.filter(
         (t) =>
-          !(t.source === "teacode" && t.key.startsWith(`${detector.id}:`) && !keys.has(t.key) && (t.state === "open" || t.state === "failed")),
+          !(t.key.startsWith(`${detector.id}:`) && !keys.has(t.key) && (t.state === "open" || t.state === "failed")),
       );
       if (this.data.tips.length !== before) changed = true;
       for (const c of found) {
@@ -495,7 +379,6 @@ export class TipService {
         this.data.tips.push({
           id: this.freshId(),
           key: c.key,
-          source: "teacode",
           title: c.title,
           ...(c.why ? { why: c.why } : {}),
           ...(c.action ? { action: c.action } : {}),

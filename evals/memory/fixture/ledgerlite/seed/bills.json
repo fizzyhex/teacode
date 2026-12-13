@@ -1,0 +1,8 @@
+[
+  {"number": "NW-4410", "vendor": "Northwind Plumbing", "invoice_date": "2026-04-14", "received": "2026-04-16",
+   "period": "2026-04", "tax_rate": 8.0,
+   "lines": [{"desc": "Pipe lagging 10m", "system": "Plumbing", "amount": 80.00, "code": "5300"}]},
+  {"number": "CV-118", "vendor": "Cedar Valley HVAC", "invoice_date": "2026-05-09", "received": "2026-05-12",
+   "period": "2026-05", "tax_rate": 8.0,
+   "lines": [{"desc": "Filter set", "system": "HVAC", "amount": 215.00, "code": "5400"}]}
+]

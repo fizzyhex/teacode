@@ -3,9 +3,10 @@ import type { AgentRole } from "@teacode/protocol";
 import { resolveCwd } from "../storage/paths.ts";
 // Embedded into the compiled daemon (`bun build --compile` inlines text imports).
 import discordProse from "../discord/prose.md" with { type: "text" };
+import { MEMORY_PROMPT_SECTION } from "../memory/memory-text.ts";
 
 /** Who the agent is: the opening line of every main-chat system prompt. */
-const IDENTITY = "You are the user's agent.";
+const IDENTITY = "You are the user's agent working with the user towards their goals, using your own judgement along the way.";
 
 /** Who the agent is on Discord, in place of IDENTITY. */
 export const DISCORD_IDENTITY = "You are teapilot, the user's agent :3";
@@ -20,14 +21,13 @@ const STATIC_SYSTEM_PROMPT_BASE = `${IDENTITY}
 
 ## Tools
 
-You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) provides token-efficient file and session tools:
+Agents have \`bash\`. Inside the \`bash\` environment, the \`teacode\` CLI (short alias \`tc\`) provides efficient file and session tools:
 - \`tc --help\`: list all tools and arguments
 - \`tc read <path> [-o offset] [-l limit]\`: read file contents (or inspect an image, video, or audio file)
 - \`tc edit <path>\`: make precise file edits (stdin \`<<<OLD\` / \`===\` / \`>>>NEW\` blocks, \`--old\`/\`--new\`, or \`--json\`)
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
-- \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
+- \`tc user_send [message]\`: (also accepts stdin) displays a response to the user in GitHub flavored markdown
 - \`tc ask '<json>'\`: ask the user 1-4 multiple-choice questions in a card and wait for the answers (\`tc ask --help\`)
-- \`tc tip "<title>" --action <label> -- <command>\`: leave the user a decision they own; the command runs only if they accept (\`tc tip --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
@@ -35,8 +35,10 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc skill <name|list>\`: load a skill's instructions or list enabled skills
 - \`tc mcp <list|describe|call>\`: use the tools of the user's MCP servers (a note lists them when there are any)
 
-Guidelines:
-- Use \`tc read\` to examine files instead of \`cat\` or \`sed\`.
+### Advice
+
+Most agent work is completable through other bash commands when it is the simpler route: read files with cat, head, or sed -n, search with grep and find, and make small, mechanical file changes with sed, heredocs, or short scripts instead of the tc Read, Edit, or Write tools. The choice is yours: prefer \`tc edit\` or \`tc write\` when a shell edit would be fragile, such as exact or multi-line replacements.
+
 - Use \`tc edit\` for targeted changes. Batch changes to one file in a single call. Each old text must exactly and uniquely match the original file; keep matches short and non-overlapping, and merge nearby changes without including large unchanged regions.
 - Use \`tc write\` only for new files or complete rewrites.
 
@@ -51,7 +53,7 @@ export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 \`\`\`
 *Tuneables: parameterised Markdown links give the user interactive controls (prefer realtime local scripts over staged prompts when appropriate).*
 
-*Always embed media after creating something visual*
+*Agents embed media after creating something visual*
 ![SMIL Image](./image.svg)
 
 *Native visual cards: fenced \`visual\` JSON (or \`{"file":"./card.visual.json"}\`) renders native UI cards — prefer over building composite PNGs when comparing images or showing stats:*
@@ -71,7 +73,7 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 \`\`\`
 *Tuneables: parameterised Markdown links give the user interactive controls (prefer realtime local scripts over staged prompts when appropriate).*
 
-*Always embed media after creating something visual*
+*Agents embed media after creating something visual*
 ![SMIL Image](/path/to/image.svg)
 
 *Native visual cards: fenced \`visual\` JSON (or \`{"file":"/path/to/card.visual.json"}\`) renders native UI cards — prefer over building composite PNGs when comparing images or showing stats:*
@@ -110,9 +112,21 @@ In short replies, each line you write is sent as its own Discord message, so bre
 /** The Discord surface prompt with the embedded writing guide. */
 export const DISCORD_SURFACE_PROMPT = discordSurfacePrompt(EMBEDDED_DISCORD_PROSE);
 
-/** The built-in loop's main-chat system prompt for a Discord session written by `prose`. */
-export function discordSystemPrompt(prose: string): string {
-  return `${asTeapilot(STATIC_SYSTEM_PROMPT)}
+/**
+ * `prompt` with teacode's memory section after it, when `memory` (the same
+ * shape as withMemorySection in model-behavior.ts, which builds on this).
+ */
+export function withMemoryText(prompt: string, memory: boolean | undefined): string {
+  return memory === true ? `${prompt.trimEnd()}\n\n${MEMORY_PROMPT_SECTION}\n` : prompt;
+}
+
+/**
+ * The built-in loop's main-chat system prompt for a Discord session written by
+ * `prose`: the static prompt, the memory section when memory is on, then the
+ * Discord section (static per guide, so cacheable).
+ */
+export function discordSystemPrompt(prose: string, memory = false): string {
+  return `${withMemoryText(asTeapilot(STATIC_SYSTEM_PROMPT), memory)}
 ${discordSurfacePrompt(prose)}
 `;
 }
@@ -120,10 +134,18 @@ ${discordSurfacePrompt(prose)}
 /** The built-in loop's main-chat system prompt for a Discord session. */
 export const DISCORD_STATIC_SYSTEM_PROMPT = discordSystemPrompt(EMBEDDED_DISCORD_PROSE);
 
-/** AGY's main-chat system prompt for a Discord session (its `teacode-discord` agent). */
-export const AGY_DISCORD_SYSTEM_PROMPT = `${asTeapilot(AGY_STATIC_SYSTEM_PROMPT)}
+/** DISCORD_STATIC_SYSTEM_PROMPT with the memory section (its own static variant). */
+export const DISCORD_STATIC_SYSTEM_PROMPT_WITH_MEMORY = discordSystemPrompt(EMBEDDED_DISCORD_PROSE, true);
+
+/** AGY's main-chat system prompt for a Discord session (its `teacode-discord` agents), with the memory section when `memory`. */
+export function agyDiscordSystemPrompt(memory = false): string {
+  return `${withMemoryText(asTeapilot(AGY_STATIC_SYSTEM_PROMPT), memory)}
 ${DISCORD_SURFACE_PROMPT}
 `;
+}
+
+/** AGY's main-chat system prompt for a Discord session (its `teacode-discord` agent). */
+export const AGY_DISCORD_SYSTEM_PROMPT = agyDiscordSystemPrompt();
 
 /**
  * The system prompt for the built-in loop. Only a main chat's default agent
@@ -135,11 +157,15 @@ export function systemPromptFor(
   surface?: SessionSurface,
   /** The session's own writing guide (the prose lab's), in place of the embedded one. */
   prose?: string,
+  /** teacode's memory is on for this agent (memoryEnabledFor): the memory section follows the static prompt. */
+  opts: { memory?: boolean } = {},
 ): string {
   if (role === "researcher") return RESEARCHER_SYSTEM_PROMPT;
   if (role === "licensing") return LICENSING_SYSTEM_PROMPT;
-  if (surface !== "discord") return STATIC_SYSTEM_PROMPT;
-  return prose === undefined ? DISCORD_STATIC_SYSTEM_PROMPT : discordSystemPrompt(prose);
+  const memory = opts.memory === true;
+  if (surface !== "discord") return withMemoryText(STATIC_SYSTEM_PROMPT, memory);
+  if (prose !== undefined) return discordSystemPrompt(prose, memory);
+  return memory ? DISCORD_STATIC_SYSTEM_PROMPT_WITH_MEMORY : DISCORD_STATIC_SYSTEM_PROMPT;
 }
 
 /**
@@ -150,7 +176,7 @@ export const RESEARCHER_SYSTEM_PROMPT = `You are a dedicated web research agent.
 
 ## Tools
 
-You have \`bash\` (with \`teacode\` / \`tc\` CLI on PATH) and web research capabilities:
+Agents have \`bash\` (with \`teacode\` / \`tc\` CLI on PATH) and web research capabilities:
 - If you have built-in web search/fetch tools (e.g. \`search_web\`, \`google_web_search\`, \`web_search\`, \`web_fetch\`), prefer them directly.
 - Inside \`bash\`, you also have researcher-only CLI tools when needed:
   - \`tc web_search <query> [--limit N]\`: search the web via donsetch
@@ -163,7 +189,7 @@ Guidelines:
 - Return a concise, well-structured answer tailored to the caller's question.`;
 
 /**
- * Strictly static system prompt for `licensing` agents.
+ * Strictly static system prompt for `licensing` agents. For IP holders that need to delegate licensing and brand compliance sign-off to a dedicated agent.
  * Pure text + read-only (`read_file`), acting as internal workspace licensing & brand compliance sign-off.
  */
 export const LICENSING_SYSTEM_PROMPT = `You are the Workspace Licensing & Brand Compliance Officer.
@@ -357,8 +383,8 @@ function lineRangeNote(from?: string, to?: string): string {
   return lo === hi ? ` (line ${lo})` : ` (lines ${lo}-${hi})`;
 }
 
-export const DELEGATE_HELP = `Usage: teacode delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
-       teacode delegate --to <subagent-id> [message]
+export const DELEGATE_HELP = `Usage: tc delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
+       tc delegate --to <subagent-id> [message]
 Spawn a subagent in a dedicated tab and wait for its result.
 Options:
   --type <default|researcher|licensing>  Agent type. \`researcher\` gets web_search & web_fetch; \`licensing\` delegates IP/licensing compliance sign-off to the Workspace Licensing agent.
@@ -376,7 +402,7 @@ export function delegateHelpNote(): string {
  * the system prompt. Agents learn of it from the notes below, which carry
  * the tickets.
  */
-export const SWITCH_HELP = `Usage: teacode switch [--background] <ticket>
+export const SWITCH_HELP = `Usage: tc switch [--background] <ticket>
 Hand the conversation over to another model: it answers the user's message in this chat and stays the responder.
 Switch whenever the user wants that model to take over or answer. To consult a model while you stay in charge and keep answering, use tc delegate instead.
 --background: you keep the chat and answer as usual; the model also answers the user's message, as its own reply, right after your turn.
@@ -559,18 +585,6 @@ The shell waits however long the user takes: this is the normal way to ask. They
 Only when you have other work to do meanwhile and don't need the answers yet, add --needed-to-continue=false:
   it returns at once with the id, and a note arrives when they're answered.`;
 
-export const TIP_HELP = `Usage: tc tip "<title>" [--why "<one line>"] [--action "<button>"] [--key <id>] [--unless "<check>"] [-- <command...>]
-       tc tip --status <id> | --remove <id>
-Leave the user a decision they own (start a server at sign-in, a setting, an install) as a small note in the conversation, instead of acting on it yourself.
-The command runs only if they click the action; the tip shows exactly what will run. It returns at once.
-  tc tip "Start llama-server when you sign in?" --why "It runs now, but nothing starts it after a restart." \\
-    --action "Start at sign-in" -- systemctl --user enable llama-server
-- One argument after -- is a bash command as written; several are quoted and joined. It runs in this session's folder.
-- They may say "Not now" or "Don't show again"; you aren't told. --status says what happened.
-- The same title and command (or --key) updates the tip instead of adding one.
-- --unless "<check>": a bash command teacode re-runs now and then in this session's folder; once it exits 0 the tip no longer applies and goes away.
-Need an answer before you can go on? Use tc ask instead.`;
-
 export const PS_HELP = `Usage: tc ps
 List your running shells (\`sh-…\`): id, title, how long each has run, its command and its OS process ids.
 To end one, use \`tc stop <sh-id>\`, not kill/taskkill on PIDs: other processes on this machine are not yours.`;
@@ -697,6 +711,7 @@ const HARNESS_NOTE_BODIES: readonly RegExp[] = [
   /^Tuneables are parameterised Markdown links\b/,
   /^Available skills \(run `tc skill <name>`/,
   /^MCP servers the user has turned on\b/,
+  /^Memory index\b/,
 ];
 const HELP_BODIES = [DELEGATE_HELP, TAB_HELP].map((h) => h.trim());
 const BROWSER_HELP_BODY = BROWSER_HELP.trim();

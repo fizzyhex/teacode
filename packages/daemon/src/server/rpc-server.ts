@@ -44,6 +44,7 @@ import {
   gitSwitch,
 } from "../git/git.ts";
 import { FileSearchIndex } from "../storage/file-search.ts";
+import { memoryRoot } from "../memory/memory-store.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import {
   cleanNickname,
@@ -98,7 +99,6 @@ import {
   type SessionFileTranscript,
 } from "./web.ts";
 import { statTranscriptFiles } from "./file-stat.ts";
-import { handleTipApi } from "./tip-api.ts";
 import { TipService, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
 import { autostartDetector, claudeUpdateDetector } from "../tips/detectors.ts";
 import { updateDetector } from "../tips/update-check.ts";
@@ -291,7 +291,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   readonly mesh: MeshService;
   /** `peer.install` (created on first use). */
   private peerInstaller: PeerInstaller | null = null;
-  /** Decisions left for the owner (`tc tip`, built-in detectors). */
+  /** Decisions left for the owner by teacode's own detectors. */
   readonly tips: TipService;
 
   constructor(
@@ -328,6 +328,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
     this.engine.approvals.onOwnReviewerBlocked = () => void this.tips.refresh();
     this.engine.registry.setNicknames(initialSettings.nicknames);
+    this.engine.registry.setModelBehaviors(initialSettings.modelBehaviors);
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
     this.engine.mcp.setDevice(this.device);
@@ -459,10 +460,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     const port = this.opts.port ?? Number(process.env.TEACODE_PORT ?? 4789);
     const hostname = this.opts.hostname ?? process.env.TEACODE_HOST ?? "127.0.0.1";
 
-    this.unsubscribeEngine = this.engine.onEvent((event) => {
-      this.broadcastEvent(event);
-      if (event.type === "session.deleted") this.tips.dropSession(event.sessionId);
-    });
+    this.unsubscribeEngine = this.engine.onEvent((event) => this.broadcastEvent(event));
     this.tips.start();
     this.engine.setUiCommandRouter(this);
     // `tc switch` tickets act with their message author's access as it is now.
@@ -732,9 +730,6 @@ export class DaemonRpcServer implements UiCommandRouter {
         const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
         const bound = await authorizeAgentCall(this.engine, caller, body);
         if (!bound.ok) return bound.res;
-        if (url.pathname === "/api/tip" || url.pathname.startsWith("/api/tip/")) {
-          return await handleTipApi(this.tips, this.engine, url.pathname, body, bound.ctx);
-        }
         return await handleAgentApiHolding(this.engine, url.pathname, body, bound.ctx);
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
@@ -1808,6 +1803,20 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.engine.registry.setNicknames(nicknames);
         return { nickname };
       }
+      case "models.setBehavior": {
+        const key = nicknameKey(params.provider as string, params.model as string);
+        const all = { ...readSettings(this.home).modelBehaviors };
+        const prev = all[key] ?? {};
+        const pick = (v: unknown, was: true | undefined) => (typeof v === "boolean" ? v : was === true);
+        const stock = pick(params.stock, prev.stock);
+        const prose = pick(params.prose, prev.prose);
+        if (stock || prose) all[key] = { ...(stock ? { stock: true as const } : {}), ...(prose ? { prose: true as const } : {}) };
+        else delete all[key];
+        // Save first: a setting that can't be kept shouldn't show.
+        writeSettings(this.home, { modelBehaviors: all });
+        this.engine.registry.setModelBehaviors(all);
+        return { stock, prose };
+      }
       case "agentCommands.list":
         return this.engine.registry.agentCommands();
       case "promptSuggestions.watch":
@@ -1884,6 +1893,12 @@ export class DaemonRpcServer implements UiCommandRouter {
         return {
           ok: await this.engine.approvals.allowDenied(params.sessionId as string, params.toolId as string, params.always === true),
         };
+      case "memory.undo":
+        return this.engine.undoMemoryChange(
+          params.sessionId as string,
+          params.toolId as string,
+          typeof params.subagentId === "string" ? params.subagentId : undefined,
+        );
       case "licensing.set": {
         const model = params.model as string | null;
         const provider = typeof params.provider === "string" && params.provider.trim() ? params.provider.trim() : undefined;
@@ -2102,14 +2117,16 @@ export class DaemonRpcServer implements UiCommandRouter {
 
       // --- Daemon settings -----------------------------------------------------
       case "settings.get":
-        return settingsInfo(readSettings(this.home));
+        return settingsInfo(readSettings(this.home), { memoryDir: memoryRoot(this.home) });
       case "settings.set": {
         const patch: {
           availableToDevices?: boolean;
           endpoints?: ReturnType<typeof mergeEndpointKeys>;
           pushIdleMinutes?: number;
           appIcon?: ReturnType<typeof parseAppIcon>;
+          memory?: boolean;
         } = {};
+        if (typeof params.memory === "boolean") patch.memory = params.memory;
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);
@@ -2130,7 +2147,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         // Off stops it; RemoteManager only ever removes the serve handler teacode configured.
         if (patch.availableToDevices === true) void this.remote.serveStart().catch(() => {});
         else if (patch.availableToDevices === false) void this.remote.serveStop().catch(() => {});
-        const info: DaemonSettingsInfo = settingsInfo(saved);
+        const info: DaemonSettingsInfo = settingsInfo(saved, { memoryDir: memoryRoot(this.home) });
         this.broadcastEvent({ type: "settings.updated", settings: info });
         return info;
       }

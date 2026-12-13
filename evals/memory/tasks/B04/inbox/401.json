@@ -1,0 +1,9 @@
+{
+  "number": "NW-6102",
+  "vendor": "Northwind Plumbing",
+  "invoice_date": "2026-10-08",
+  "received": "2026-10-10",
+  "lines": [
+    {"desc": "Water heater flush", "system": "Plumbing", "amount": 260.00}
+  ]
+}

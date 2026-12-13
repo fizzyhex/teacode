@@ -266,6 +266,21 @@ export async function handleAgentApi(
     });
     return Response.json(result);
   }
+  if (pathname === "/api/memory") {
+    // The memory folder is the owner's, outside any sandbox (runMemoryCommand refuses by the session too).
+    if (ctx.sandboxed) {
+      return Response.json({ ok: false, isError: true, output: engine.memoryBarredFor({ sandbox: { enabled: true } }) });
+    }
+    const args = Array.isArray(body.args) ? body.args.filter((a): a is string => typeof a === "string").slice(0, 64) : [];
+    const result = await engine.runMemoryCommand({
+      sessionId: String(body.sessionId ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      args,
+      stdin: typeof body.stdin === "string" ? body.stdin.slice(0, 64_000) : null,
+    });
+    return Response.json(result);
+  }
   if (pathname === "/api/ask" || pathname.startsWith("/api/ask/")) return handleAskApi(engine, pathname, body);
   if (pathname === "/api/shell/wait") return handleShellWait(engine, body);
   if (pathname === "/api/shell/list") return handleShellList(engine, body);

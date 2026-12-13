@@ -20,7 +20,6 @@ import type {
   MediaKind,
   Mention,
   ModelInfo,
-  ModelTransport,
   ReasoningLevel,
   ScheduledMessage,
   ScheduleTrigger,
@@ -35,7 +34,7 @@ import type {
 } from "@teacode/protocol";
 import { instanceLabel, isPeerSessionRef, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
 import { SessionStore, markTipSent, newSessionId, tipSentInWindow, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
-import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
+import { absoluteSessionsRoot, createLazyFolder, defaultSessionsRoot, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
   isFriendAuthor,
@@ -73,6 +72,8 @@ import { toolOutputLimits } from "../context/tool-output.ts";
 import { storedThinkingBlocks } from "../context/signed-thinking.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
+import { memoryUndoneNote } from "../memory/memory-prompt.ts";
+import { MEMORY_INDEX_MACRO_ID, MemoryService } from "../memory/memory-service.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
@@ -104,6 +105,7 @@ import {
   userScriptRanNote,
   withFilePaths,
 } from "../context/system-prompt.ts";
+import { teacodeKeeps, withProse } from "../context/model-behavior.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { resolveBashExecutable, ShellManager } from "../tools/shell.ts";
@@ -299,6 +301,8 @@ export class SessionEngine {
   readonly skills: SkillRegistry;
   /** MCP servers every agent reaches through the teacode MCP server and `tc mcp`. */
   readonly mcp: McpHub;
+  /** Agent memory across sessions (`tc memory`, the index note; see memory/). */
+  readonly memory: MemoryService;
   readonly shells: ShellManager;
   /** Sandboxed sessions (sandbox/): their workers, network grants and kept write grants. */
   readonly sandbox: SandboxService;
@@ -415,9 +419,12 @@ export class SessionEngine {
       mcp?: McpHub;
       /** Overrides for the sandbox core (tests: a fake worker, availability, staging). */
       sandbox?: Partial<SandboxServiceDeps>;
+      memory?: MemoryService;
     } = {},
   ) {
     this.store = opts.store ?? new SessionStore();
+    this.memory =
+      opts.memory ?? new MemoryService({ home: teacodeHome(), sessionsRoot: () => absoluteSessionsRoot(defaultSessionsRoot()) });
     this.registry = opts.registry ?? new ModelRegistry();
     // Provider install progress, model-catalog changes and approval prompts.
     this.registry.onEvent((event) => {
@@ -819,6 +826,7 @@ export class SessionEngine {
     mimeType?: string;
     sizeBytes?: number;
     output?: string;
+    memoryUndo?: ToolRunInfo["memoryUndo"];
   }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string; note?: string }> {
     const id = `tc-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
@@ -887,6 +895,7 @@ export class SessionEngine {
       exitCode: opts.status === "failed" ? 1 : 0,
       startedAt: now,
       finishedAt: now,
+      ...(opts.memoryUndo ? { memoryUndo: opts.memoryUndo } : {}),
     };
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
@@ -3155,20 +3164,21 @@ export class SessionEngine {
           });
       if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
       if (deviceNote) agentText = agentText ? `${agentText}\n\n${deviceNote}` : deviceNote;
-      const macroApplied = await this.applyMacros(
-        sessionId,
-        msg.text,
-        agentText,
-        resolvedSub?.model.transport,
-        subagentId,
-        meta.cwd,
-      );
       const subRole: AgentRole =
         subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
           ? "researcher"
           : subMeta?.role === "licensing" || resolvedSub?.model.role === "licensing"
             ? "licensing"
             : "default";
+      const macroApplied = await this.applyMacros(
+        sessionId,
+        msg.text,
+        agentText,
+        resolvedSub?.model,
+        subagentId,
+        meta.cwd,
+        subRole,
+      );
       return {
         agentText: macroApplied.agentText,
         injectedMacros: macroApplied.injectedMacros,
@@ -3303,9 +3313,10 @@ export class SessionEngine {
       sessionId,
       msg.text,
       agentText,
-      resolvedPrimary?.model.transport,
+      resolvedPrimary?.model,
       undefined,
       meta.cwd,
+      resolvedPrimary?.model.role ?? "default",
     );
     await this.store.saveMeta(meta);
     return {
@@ -3339,14 +3350,58 @@ export class SessionEngine {
     return this.listMacros({ sessionId: opts.sessionId, cwd: opts.cwd });
   }
 
+  /**
+   * Why teacode memory is closed to a session whatever the setting, or null.
+   * The memory folder is the owner's and every session reads it, so a
+   * sandboxed session (friends drive those, e.g. on Discord) must not write
+   * to it, nor read the owner's notes; a prose lab session is a writing
+   * experiment and stays out of it too.
+   */
+  memoryBarredFor(meta: { sandbox?: { enabled?: boolean }; lab?: boolean } | null | undefined): string | null {
+    if (meta?.sandbox?.enabled === true) {
+      return "teacode memory is not available in a sandboxed session: what it saves would reach the owner's other sessions.";
+    }
+    if (meta?.lab === true) return "teacode memory is not available in a prose lab session.";
+    return null;
+  }
+
+  /** Whether teacode memory is on for an agent of `meta`'s session (memoryEnabledFor, unless memoryBarredFor). */
+  private memoryOnFor(meta: { sandbox?: { enabled?: boolean }; lab?: boolean } | null | undefined, role: AgentRole, model: ModelInfo | undefined): boolean {
+    return this.memoryBarredFor(meta) === null && this.memory.enabledFor({ role, model });
+  }
+
+  /**
+   * The memory index note for an agent's next message: once per context
+   * window, while memory is on for it (memoryOnFor: the setting, its role,
+   * its model's stock mode, the session). Null otherwise, or when the folder
+   * can't be read (`tc memory` says why).
+   */
+  private async memoryIndexNoteFor(
+    sessionId: string,
+    alreadyInjected: ReadonlySet<string>,
+    role: AgentRole,
+    model: ModelInfo | undefined,
+    cwd: string | undefined,
+  ): Promise<string | null> {
+    if (alreadyInjected.has(MEMORY_INDEX_MACRO_ID)) return null;
+    if (!this.memoryOnFor(await this.store.loadMeta(sessionId), role, model)) return null;
+    try {
+      return this.memory.indexNote(cwd);
+    } catch {
+      return null;
+    }
+  }
+
   private async applyMacros(
     sessionId: string,
     rawText: string,
     agentText: string,
-    transport?: ModelTransport,
+    model?: ModelInfo,
     subagentId?: string,
     cwd?: string,
+    role: AgentRole = "default",
   ): Promise<{ agentText: string; injectedMacros?: string[]; licensingPrompt?: string }> {
+    const transport = model?.transport;
     const resolvedCwd = cwd ? resolveCwd(cwd) : undefined;
     const discoveredSkills = await this.skills.discover(resolvedCwd);
     const skillMacroDefs: MacroDefinition[] = discoveredSkills.map((skill) => ({
@@ -3385,7 +3440,8 @@ export class SessionEngine {
 
     // Context-efficient autonomous discovery: for main sessions, inject a compact
     // name + 1-line description index of enabled skills once per compaction.
-    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID)) {
+    // Not for a vendor agent in stock mode that finds and loads skills itself.
+    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID) && (!model || teacodeKeeps(model, "skill"))) {
       const injectedNow = new Set(newlyInjectedIds);
       const enabledSkills = discoveredSkills.filter(
         (s) => s.enabled && !injectedNow.has(s.id) && !alreadyInjected.has(s.id),
@@ -3407,6 +3463,13 @@ export class SessionEngine {
         notes.push(mcpNote);
         newlyInjectedIds.push(MCP_INDEX_MACRO_ID);
       }
+    }
+
+    // Memory: a snapshot of its index once per context window (see memory/).
+    const memoryNote = await this.memoryIndexNoteFor(sessionId, alreadyInjected, role, model, resolvedCwd);
+    if (memoryNote) {
+      notes.push(memoryNote);
+      newlyInjectedIds.push(MEMORY_INDEX_MACRO_ID);
     }
 
     for (const note of notes) {
@@ -3790,7 +3853,14 @@ export class SessionEngine {
         const surface = !opts.subagentId && effectiveRole === "default" ? freshMeta.surface : undefined;
         // A prose lab session writes by its own copy of the Discord writing guide.
         const prose = surface === "discord" ? freshMeta.prose : undefined;
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole, surface, prose);
+        // The one memory gate (setting, role, stock mode, and not a sandboxed or prose lab session):
+        // the prompt section here, the vendor line in the adapters.
+        const memoryOn = this.memoryOnFor(freshMeta, effectiveRole, resolved.model);
+        const built = buildMessagesFromLog(logEntries, effectiveRole, { memory: memoryOn, surface, prose });
+        const messages = built.messages;
+        // The model's optional prose goes after the static prompt (and the memory section), so the prefix
+        // stays byte-stable. On Discord the session's writing guide stands in for it.
+        const systemPrompt = surface === "discord" ? built.systemPrompt : withProse(built.systemPrompt, resolved.model, effectiveRole);
 
         const tools =
           effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
@@ -3846,6 +3916,7 @@ export class SessionEngine {
           surface,
           ...(prose !== undefined ? { prose } : {}),
           signal: abortController.signal,
+          ...(memoryOn ? { memory: true } : {}),
         });
         // An interrupt (send now) lets a vendor agent wind down, so it is idle
         // before the next turn starts; a stop ends the stream at once.
@@ -4804,11 +4875,15 @@ export class SessionEngine {
     });
     void this.emitSessionUpdated(opts.sessionId);
 
+    // A subagent is a fresh context window: it gets the memory index note too, when memory is on for its model.
+    const sessionCwd = (await this.store.loadMeta(opts.sessionId))?.cwd;
+    const memoryNote = await this.memoryIndexNoteFor(opts.sessionId, new Set(), role, resolved.model, sessionCwd ? resolveCwd(sessionCwd) : undefined);
     const promptEntry = await this.store.appendLog(
       opts.sessionId,
       {
         type: "user",
         text: opts.prompt,
+        ...(memoryNote ? { agentText: `${opts.prompt}\n\n${memoryNote}`, injectedMacros: [MEMORY_INDEX_MACRO_ID] } : {}),
         mentions: [],
         sender: "parent",
       },
@@ -5512,6 +5587,77 @@ export class SessionEngine {
   private isOwnTab(meta: SessionMeta, tabId: string): boolean {
     if (tabId.startsWith(`${meta.id}:`)) return true;
     return (meta.browsers ?? []).some((b) => b.tabId === tabId || b.id === tabId);
+  }
+
+  /** `tc memory ...` (POST /api/memory): runs it in the session's folder and shows it as a row. */
+  async runMemoryCommand(opts: {
+    sessionId: string;
+    subagentId?: string;
+    parentToolId?: string;
+    args: string[];
+    stdin: string | null;
+  }): Promise<{ ok: boolean; output: string; isError?: boolean }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
+    const isHelp = opts.args.length === 0 || ["--help", "-h", "help"].includes(opts.args[0] ?? "");
+    const barred = this.memoryBarredFor(meta);
+    if (!isHelp && barred) return { ok: false, isError: true, output: barred };
+    if (!isHelp && !this.memory.settingOn()) {
+      return {
+        ok: false,
+        isError: true,
+        output: "Memory is off. The user can turn it on in Devices -> This device -> Memory.",
+      };
+    }
+    // The same gate as the prompt section and the index note, for the agent running this turn.
+    const active = this.activeModels.get(opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId);
+    if (!isHelp && active && !this.memory.enabledFor({ role: active.role, model: active.model })) {
+      return {
+        ok: false,
+        isError: true,
+        output:
+          active.role && active.role !== "default"
+            ? `teacode memory is not available to ${active.role} agents.`
+            : "teacode memory is off for this model: in stock mode it keeps its own memory. Use that instead.",
+      };
+    }
+    const result = this.memory.run(
+      opts.args,
+      opts.stdin,
+      meta.cwd ? resolveCwd(meta.cwd) : undefined,
+      opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId,
+    );
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      parentToolId: opts.parentToolId,
+      tool: "memory",
+      title: result.title,
+      status: result.isError ? "failed" : "completed",
+      detail: result.detail,
+      output: result.output,
+      ...(result.undoId ? { memoryUndo: { id: result.undoId } } : {}),
+    }).catch(() => {});
+    return { ok: !result.isError, output: result.output, ...(result.isError ? { isError: true } : {}) };
+  }
+
+  /**
+   * The owner's Undo on a memory row: puts the memory files back as they were
+   * before that save or delete (the daemon kept them, see MemoryJournal), marks
+   * the row undone, and tells the agent with a note so it doesn't save it again.
+   */
+  async undoMemoryChange(sessionId: string, toolId: string, subagentId?: string): Promise<ToolRunInfo> {
+    const entries = await this.store.readLog(sessionId, subagentId);
+    const tool = this.store.reconstructTools(entries).find((t) => t.id === toolId);
+    if (!tool?.memoryUndo) throw new Error("That row has no memory change to undo.");
+    if (tool.memoryUndo.undone) return tool;
+    const res = this.memory.undo(tool.memoryUndo.id);
+    if (!res.ok) throw new Error(res.error);
+    const updated: ToolRunInfo = { ...tool, memoryUndo: { ...tool.memoryUndo, undone: true }, detail: "undone" };
+    await this.store.appendLog(sessionId, { type: "tool_state", tool: updated }, subagentId);
+    this.emit({ type: "tool.finished", sessionId, tool: updated, subagentId });
+    if (!res.already) await this.injectNote(sessionId, formatNote(memoryUndoneNote(res.title)), subagentId);
+    return updated;
   }
 
   async runSkillCommand(opts: {

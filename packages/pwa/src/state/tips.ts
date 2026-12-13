@@ -1,18 +1,13 @@
-// Tips: decisions left for the owner (built-in detectors, `tc tip`), shown
+// Tips: decisions left for the owner by teacode's own detectors, shown
 // quietly in the transcript (TipNote.tsx). Owner only; never part of any
 // model's context: they're overlaid from the daemon's tips.json, not the log.
 import { computed, signal } from "@preact/signals";
-import { deviceTip, sessionTips } from "@teacode/protocol/tip-pick";
+import { deviceTip } from "@teacode/protocol/tip-pick";
 import type { DaemonEvent, TipInfo } from "../lib/protocol.ts";
 import { activeSession, activeSubagentId, isOwner, rpc, showToast } from "./store.ts";
 
-/** Every tip the daemon lists (open, running, just run, an agent's that succeeded). */
+/** Every tip the daemon lists (open, running, just run). */
 export const tips = signal<TipInfo[]>([]);
-
-/** The agent tips in the transcript drawn now, each where its agent left it. */
-export const transcriptTips = computed<TipInfo[]>(() =>
-  isOwner.value ? sessionTips(tips.value, activeSession.value?.id ?? null, activeSubagentId.value ?? null) : [],
-);
 
 /** teacode's own tip for this device, at most one, at the end of an idle session's transcript. */
 export const shownDeviceTip = computed<TipInfo | null>(() =>

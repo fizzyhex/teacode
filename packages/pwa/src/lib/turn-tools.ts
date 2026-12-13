@@ -17,6 +17,7 @@ export interface FoldToolInfo {
   imagePath?: string;
   parentToolId?: string;
   startedAt: string;
+  memoryUndo?: { id: string; undone?: boolean };
 }
 
 /** The bits of a turn this needs (`TurnInfo` has them). */
@@ -59,6 +60,8 @@ export interface TurnToolsPlan {
 export function foldsAway(t: FoldToolInfo): boolean {
   if (t.status === "running" || t.status === "backgrounded") return false;
   if (t.tool === "handover" || t.tool === "delegate") return false;
+  // A memory save or delete stays in view, so the owner can undo it.
+  if (t.memoryUndo) return false;
   if ((t.tool === "bash" || t.tool === "shell") && SWITCH_COMMAND.test(t.command ?? "")) return false;
   return !(t.mediaPath?.trim() || t.imagePath?.trim());
 }
@@ -84,7 +87,8 @@ export function planTurnTools(
     if (it.kind !== "tool") continue;
     const tool = it.data as FoldToolInfo;
     toolIds.add(tool.id);
-    if (tool.parentToolId && !foldsAway(tool) && !isImageRead(tool)) keptParents.add(tool.parentToolId);
+    // A memory row is a row of its own: the `tc memory` call around it still folds.
+    if (tool.parentToolId && !foldsAway(tool) && !isImageRead(tool) && !tool.memoryUndo) keptParents.add(tool.parentToolId);
   }
   const plan: TurnToolsPlan = { hidden: new Set(), turns: new Map(), turnOf: new Map() };
   for (const t of ended) plan.turns.set(t.id, { count: 0, expanded: expanded(t.id) });

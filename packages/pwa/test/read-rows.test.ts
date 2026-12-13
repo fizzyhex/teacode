@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import cases from "./fixtures/read-wrapper.json";
-import { dropReadWrappers, imageRuns, isImageRead, isReadWrapper, type ReadRowItem } from "../src/lib/read-rows.ts";
+import { dropReadWrappers, imageRuns, isImageRead, isReadWrapper, isSingleTcCommand, type ReadRowItem } from "../src/lib/read-rows.ts";
 import { planTurnTools, type FoldItem } from "../src/lib/turn-tools.ts";
 
 const at = (s: string) => `2026-01-01T00:00:${s}Z`;
@@ -109,5 +109,39 @@ describe("folding a turn that holds an image read", () => {
     const plan = planTurnTools(stood as FoldItem[], () => false);
     expect([...plan.hidden]).toEqual(["r1"]);
     expect(plan.turns.get("t1")!.count).toBe(1);
+  });
+});
+
+describe("a tc memory call shows its memory row alone", () => {
+  const mem = (id: string, s: string, parent: string) =>
+    tool(id, s, { tool: "memory", command: undefined, parentToolId: parent, memoryUndo: { id: "u1" } });
+
+  test("while the call still runs, only the memory row shows, in the call's place", () => {
+    const items = [
+      tool("sh", "10", { command: "tc memory save tabs -t feedback -d \"Use tabs\"", status: "running" }),
+      mem("m1", "11", "sh"),
+      tool("later", "20"),
+    ];
+    const out = dropReadWrappers(items);
+    expect(ids(out)).toEqual(["m1", "later"]);
+    expect((out[0]!.data as { startedAt: string }).startedAt).toBe(at("10"));
+  });
+
+  test("a heredoc body is part of the one command", () => {
+    const items = [tool("sh", "10", { command: "tc memory save x -t project -d \"d\" <<'EOF'\nbody; more\nEOF" }), mem("m1", "11", "sh")];
+    expect(ids(dropReadWrappers(items))).toEqual(["m1"]);
+  });
+
+  test("a chain, or a call before its memory row arrives, keeps the call", () => {
+    expect(ids(dropReadWrappers([tool("sh", "10", { command: "cd x && tc memory list" }), mem("m1", "11", "sh")]))).toEqual(["sh", "m1"]);
+    expect(ids(dropReadWrappers([tool("sh", "10", { command: "tc memory list", status: "running" })]))).toEqual(["sh"]);
+  });
+
+  test("the single-command rule matches the desktop's", () => {
+    expect(isSingleTcCommand("tc memory list")).toBe(true);
+    expect(isSingleTcCommand("teacode memory show a")).toBe(true);
+    expect(isSingleTcCommand("tc memory list | head")).toBe(false);
+    expect(isSingleTcCommand("echo hi; tc memory list")).toBe(false);
+    expect(isSingleTcCommand("ls")).toBe(false);
   });
 });

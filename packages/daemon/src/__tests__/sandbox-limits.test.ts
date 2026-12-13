@@ -172,8 +172,8 @@ describe("per-session agent tokens", () => {
     // No sessionId: the token's session.
     expect((await post(token, "/api/shell/list", {})).status).toBe(200);
     expect((await post(token, "/api/shell/list", { subagentId: "abc123" })).status).toBe(200);
-    // The tip API too.
-    expect((await post(token, "/api/tip/status", { sessionId: plain, tipId: "abcd" })).status).toBe(403);
+    // The memory API too.
+    expect((await post(token, "/api/memory", { sessionId: plain, args: ["list"] })).status).toBe(403);
   });
 
   test("the daemon's agent token can't act for a sandboxed session; an unsandboxed one keeps working", async () => {
@@ -245,14 +245,22 @@ describe("files the daemon opens for a sandboxed session", () => {
     expect(await engine.sandboxPathRefusal(plain, join(outside, "secret.png"))).toBeNull();
   });
 
-  test("MCP servers and tip commands are off", async () => {
+  test("MCP servers and teacode memory are off", async () => {
     const token = await shellToken(boxed);
     const tools = (await (await post(token, "/api/mcp/tools", {})).json()) as { tools: unknown[] };
     expect(tools.tools).toEqual([]);
     const call = (await (await post(token, "/api/mcp/call", { name: "x__y", arguments: {} })).json()) as { isError: boolean };
     expect(call.isError).toBe(true);
-    const tip = await post(token, "/api/tip", { title: "Run it?", unless: "true" });
-    expect(tip.status).toBe(403);
+    // Memory is the owner's, outside the sandbox: refused by the token and by the session.
+    const memory = (await (await post(token, "/api/memory", { args: ["list"] })).json()) as { ok: boolean; isError?: boolean; output: string };
+    expect(memory.ok).toBe(false);
+    expect(memory.isError).toBe(true);
+    expect(memory.output).toMatch(/not available in a sandboxed session/);
+    const direct = await engine.runMemoryCommand({ sessionId: boxed, args: ["save", "x"], stdin: null });
+    expect(direct.ok).toBe(false);
+    expect(direct.output).toMatch(/not available in a sandboxed session/);
+    expect(engine.memoryBarredFor({ lab: true })).toMatch(/prose lab/);
+    expect(engine.memoryBarredFor({})).toBeNull();
   });
 });
 

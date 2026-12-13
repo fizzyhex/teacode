@@ -45,7 +45,7 @@ use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus,
     LicensingPreference, MacroInfo,
-    MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
+    MediaAttachment, MemoryUndo, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
     ScheduledMessage, SectionAuthor, session_folder, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
     ToolRunStatus, TurnInfo,
     UsageLimit, UserMessage,
@@ -326,8 +326,6 @@ enum TimelineItem {
     TurnFailed(TurnInfo),
     /// An agent's questions (`tc ask`).
     Ask(crate::protocol::AskInfo),
-    /// An agent's tip (`tc tip`), where it left it (tips.rs).
-    Tip(crate::protocol::TipInfo),
     /// Where the context was compacted (context_ring.rs).
     Compaction(crate::protocol::CompactionInfo),
 }
@@ -342,7 +340,6 @@ impl TimelineItem {
             Self::TurnFinished(t) => &t.started_at,
             Self::TurnFailed(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
             Self::Ask(a) => &a.created_at,
-            Self::Tip(t) => &t.created_at,
             Self::Compaction(c) => &c.timestamp,
         }
     }
@@ -352,7 +349,7 @@ impl TimelineItem {
             Self::User(_) => 0,
             // The line of a turn, running or ended, comes before what the model does in it.
             Self::TurnActive { .. } | Self::TurnFinished(_) => 1,
-            Self::Tool(_) | Self::Section(_) | Self::Ask(_) | Self::Tip(_) => 2,
+            Self::Tool(_) | Self::Section(_) | Self::Ask(_) => 2,
             Self::TurnFailed(_) => 3,
             Self::Compaction(_) => 4,
         }
@@ -451,8 +448,6 @@ enum ConvRow {
     TurnError(String, String),
     /// An agent's questions, with a fingerprint of the card's UI state.
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
-    /// An agent's tip, where it left it (tips.rs).
-    Tip(crate::protocol::TipInfo),
     /// The active turn's thinking, in this session.
     Thinking(String),
     /// A section still streaming in, by id.
@@ -483,7 +478,6 @@ impl ConvRow {
             Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
             Self::TurnError(id, _) => format!("turn-error:{id}").into(),
             Self::Ask { ask, .. } => format!("a:{}", ask.id).into(),
-            Self::Tip(t) => format!("tip:{}", t.id).into(),
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
             // not replay its entrance when it lands.
@@ -519,7 +513,6 @@ impl ConvRow {
             Self::TurnFinished(t, tools) => of(4, &(t, tools)),
             Self::TurnError(id, err) => of(6, &(id, err)),
             Self::Ask { ask, ui } => of(5, &(ask, ui)),
-            Self::Tip(t) => of(7, t),
             Self::BottomPad(Some(t)) => of(8, t),
             Self::Compaction(c, expanded) => of(5, &(c, expanded)),
             _ => 0,
@@ -2291,6 +2284,11 @@ impl TeaCodeApp {
             }
             RpcInbox::Response { tag, result } if tag.starts_with("discord.") => {
                 self.handle_discord_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag == "memory.undo" => {
+                if let Err(err) = result {
+                    self.toast(err.to_string(), true, cx);
+                }
             }
             RpcInbox::Response { tag, result } if tag.starts_with("approvals.") => {
                 self.handle_approvals_response(&tag, result, cx);
@@ -9152,6 +9150,7 @@ impl TeaCodeApp {
             "user_send" => Icon::ChatCircle,
             "delegate" => Icon::Sparkle,
             "skill" => Icon::BookOpen,
+            "memory" => Icon::Stack,
             "search" => Icon::MagnifyingGlass,
             "fetch" => Icon::Globe,
             "plan" => Icon::ListChecks,
@@ -9283,6 +9282,39 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
+    /// Undo on a memory row (it puts the memory back as it was), or "undone" once it was.
+    fn memory_undo_control(&self, session_id: &str, tool_id: &str, m: &MemoryUndo, cx: &mut Context<Self>) -> AnyElement {
+        if m.undone {
+            // As tall as the button it replaces, so the row keeps its height.
+            return div()
+                .flex_shrink_0()
+                .h(px(scale::CONTROL_SM))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(colors::TEXT_MUTED())
+                .child("Undone")
+                .into_any_element();
+        }
+        let (s, t) = (session_id.to_string(), tool_id.to_string());
+        inline_action(SharedString::from(format!("memory-undo-{tool_id}")), "Undo", ActionTone::Secondary)
+            .tooltip(tooltip("Put this memory back as it was", None))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.undo_memory_change(&s, &t, cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element()
+    }
+
+    /// Asks the daemon to undo a memory row's change; the row updates from its `tool.finished`.
+    fn undo_memory_change(&mut self, session_id: &str, tool_id: &str, _cx: &mut Context<Self>) {
+        let mut params = json!({ "sessionId": session_id, "toolId": tool_id });
+        if let Some(sub) = self.active_subagent_id() {
+            params["subagentId"] = json!(sub);
+        }
+        self.client.call("memory.undo", "memory.undo", params);
+    }
+
     fn render_tool_card(
         &self,
         session_id: &str,
@@ -9363,6 +9395,9 @@ impl TeaCodeApp {
             if line.is_empty() { t.tool.clone() } else { line.to_string() }
         };
         let (menu_id, menu_cmd, menu_log) = (t.id.clone(), t.command.clone(), t.log_path.clone());
+        // A memory save or delete: Undo on its line; struck through once undone.
+        let memory_undo = t.memory_undo.clone();
+        let undone = memory_undo.as_ref().is_some_and(|m| m.undone);
         let diff_counts = match (t.added_lines, t.removed_lines) {
             (Some(a), Some(r)) if a > 0 || r > 0 => Some((a, r)),
             (Some(a), None) if a > 0 && t.tool == "edit" => Some((a, 0)),
@@ -9480,8 +9515,14 @@ impl TeaCodeApp {
                             .truncate()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if denied.is_some() { colors::TEXT_SECONDARY() } else { colors::TEXT_PRIMARY() })
-                            .when(denied.is_some(), |d| d.line_through())
+                            .text_color(if undone {
+                                colors::TEXT_MUTED()
+                            } else if denied.is_some() {
+                                colors::TEXT_SECONDARY()
+                            } else {
+                                colors::TEXT_PRIMARY()
+                            })
+                            .when(denied.is_some() || undone, |d| d.line_through())
                             .child(display_title),
                     )
                     .when_some(diff_counts, |d, (added, removed)| {
@@ -9497,7 +9538,11 @@ impl TeaCodeApp {
                     .when(denied.is_some(), |d| {
                         d.child(div().flex_shrink_0().text_size(px(11.0)).text_color(colors::ACCENT_RED()).child("denied"))
                     })
-                    .when_some(status_badge.filter(|_| diff_counts.is_none() && denied.is_none()), |d, label| d.child(pill(label, accent))),
+                    .when_some(
+                        status_badge.filter(|_| diff_counts.is_none() && denied.is_none() && memory_undo.is_none()),
+                        |d, label| d.child(pill(label, accent)),
+                    )
+                    .when_some(memory_undo.clone(), |d, m| d.child(self.memory_undo_control(session_id, &t.id, &m, cx))),
             )
             .when_some(denied.clone().filter(|_| denied_open), |d, review| {
                 d.child(self.render_denied_detail(session_id, &t.id, &review, cx))
@@ -9603,7 +9648,10 @@ impl TeaCodeApp {
                                             .child(pill(format!("-{rm}"), colors::ACCENT_RED())),
                                     )
                                 })
-                                .when(c_diff_counts.is_none(), |r| {
+                                .when_some(child.memory_undo.clone(), |r, m| {
+                                    r.child(self.memory_undo_control(session_id, &child.id, &m, cx))
+                                })
+                                .when(c_diff_counts.is_none() && child.memory_undo.is_none(), |r| {
                                     let meta = match child.status {
                                         ToolRunStatus::Interrupted => "Stopped".to_string(),
                                         ToolRunStatus::Backgrounded => "In background".to_string(),
@@ -12400,6 +12448,9 @@ impl TeaCodeApp {
                                 .text_color(colors::TEXT_MUTED())
                                 .when(m.display_name != m.id, |d| d.child(m.id.clone())),
                         )
+                        .when_some(m.behavior_tags(), |d, tags| {
+                            d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(tags))
+                        })
                         .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                         .when(in_draft(m, entry.reasoning), |d| d.child(draft_check()))
                         .into_any_element(),
@@ -12448,7 +12499,9 @@ impl TeaCodeApp {
                                     .child(if m.placeholder || m.role.as_deref() == Some("licensing") {
                                         format!("@{} · {}", m.agent_alias, m.description.clone().unwrap_or_default())
                                     } else {
-                                        format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)
+                                        // Stock mode / prose, when on, ride along quietly at the end.
+                                        let tags = m.behavior_tags().map(|t| format!(" · {t}")).unwrap_or_default();
+                                        format!("@{} · {} ctx · {}{tags}", m.agent_alias, format_tokens(m.context_window), m.id)
                                     }),
                             ),
                     )
@@ -13628,7 +13681,6 @@ impl TeaCodeApp {
             }
         }
         timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
-        timeline.extend(self.transcript_tips().into_iter().map(TimelineItem::Tip));
         // The main conversation's compactions and clears, or the subagent's clears.
         match (active_sub, detail) {
             (None, Some(d)) => timeline.extend(d.compactions.iter().cloned().map(TimelineItem::Compaction)),
@@ -13707,7 +13759,6 @@ impl TeaCodeApp {
                     let ui = self.ask_ui_signature(&ask);
                     rows.push(ConvRow::Ask { ask, ui });
                 }
-                TimelineItem::Tip(tip) => rows.push(ConvRow::Tip(tip)),
                 TimelineItem::Compaction(c) => {
                     let expanded = self.context_ui.expanded.contains(&c.id);
                     rows.push(ConvRow::Compaction(c, expanded));
@@ -13867,10 +13918,6 @@ impl TeaCodeApp {
             ConvRow::Dots => self.reply_step_row(key, seg, typing_dots("waiting-dots".into()).into_any_element(), false, cx),
             ConvRow::Ask { ask, .. } => {
                 let el = self.render_ask_card(&session_id, ask, cx);
-                self.enter_item(key, el)
-            }
-            ConvRow::Tip(tip) => {
-                let el = self.render_tip_note(tip, cx);
                 self.enter_item(key, el)
             }
             ConvRow::Compaction(c, expanded) => self.render_compaction_break(c, *expanded, cx),
@@ -15219,7 +15266,7 @@ fn tool_status_label(t: &ToolRunInfo) -> String {
             Some(0)
                 if matches!(
                     t.tool.as_str(),
-                    "read" | "edit" | "write" | "notify" | "user_send" | "skill"
+                    "read" | "edit" | "write" | "notify" | "user_send" | "skill" | "memory"
                 ) =>
             {
                 t.line_range
@@ -15951,6 +15998,7 @@ mod tests {
             started_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,
             review: None,
+            memory_undo: None,
         };
         let resolved = resolve_tool_image_path(&tool_explicit, Some("/repo")).unwrap();
         assert_eq!(resolved, PathBuf::from("/repo").join("assets/diagram.png"));

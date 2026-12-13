@@ -156,6 +156,10 @@ export type ModelTransport = z.infer<typeof ModelTransportSchema>;
 export const ModelRunsOnSchema = z.enum(["local", "remote-stream", "remote-session"]);
 export type ModelRunsOn = z.infer<typeof ModelRunsOnSchema>;
 
+/** A per-model behaviour setting (`models.setBehavior`). */
+export const ModelBehaviorKeySchema = z.enum(["stock", "prose"]);
+export type ModelBehaviorKey = z.infer<typeof ModelBehaviorKeySchema>;
+
 export const ModelInfoSchema = z.object({
   id: z.string(),
   provider: z.string(),
@@ -187,6 +191,16 @@ export const ModelInfoSchema = z.object({
    * to it. Kept by the daemon serving this list (for a linked device's model too).
    */
   nickname: z.string().optional(),
+  /**
+   * Stock mode is on (`models.setBehavior`): a vendor agent keeps its own
+   * system prompt and tools, and teacode appends only what it has no
+   * equivalent for. Absent: off.
+   */
+  stock: z.boolean().optional(),
+  /** Optional prose is on (`models.setBehavior`): teacode's prose guidance is appended to its prompt. Absent: off. */
+  prose: z.boolean().optional(),
+  /** The behaviour settings this model offers (stock mode only for vendor agents). Absent: none. */
+  behaviors: z.array(ModelBehaviorKeySchema).optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
 
@@ -595,6 +609,11 @@ export const ToolRunInfoSchema = z.object({
   finishedAt: z.string().optional(),
   /** How it was reviewed before it ran (see ToolReviewSchema); absent in Unrestricted. */
   review: ToolReviewSchema.optional(),
+  /**
+   * A `tc memory` save or delete the owner can undo from its row (`memory.undo`).
+   * `undone`: it was, and the row says so.
+   */
+  memoryUndo: z.object({ id: z.string(), undone: z.boolean().optional() }).optional(),
 });
 export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
 
@@ -1470,6 +1489,10 @@ export const DaemonSettingsInfoSchema = z.object({
       guestModels: z.array(z.string()).optional(),
     })
     .optional(),
+  /** Agents keep memory across sessions (`tc memory`). Default off; missing (an older daemon): off. */
+  memory: z.boolean().optional(),
+  /** Where memory is kept on the daemon's machine (`<TEACODE_HOME>/memory`), for "open folder". */
+  memoryDir: z.string().optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -1971,6 +1994,17 @@ export const RpcMethods = {
     model: z.string().min(1),
     nickname: z.string().max(400).nullable(),
   }),
+  /**
+   * Owner only. Turns a model's behaviour settings (ModelInfo `stock`, `prose`)
+   * on or off; a setting left out keeps its value. Kept like nicknames.
+   * Result: { stock: boolean, prose: boolean }; models.updated follows.
+   */
+  "models.setBehavior": z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    stock: z.boolean().optional(),
+    prose: z.boolean().optional(),
+  }),
   /** Vendor agents' slash commands and skills, by provider id. Result: Record<string, AgentCommand[]>. */
   "agentCommands.list": z.object({}),
   /**
@@ -2084,6 +2118,16 @@ export const RpcMethods = {
     toolId: z.string().max(80),
     always: z.boolean().optional(),
   }),
+  /**
+   * Owner only. Undoes the `tc memory` save or delete of a session's row (`ToolRunInfo.memoryUndo`):
+   * the memory files go back to what they were, the row says "undone" and the agent is told.
+   * Result: the updated ToolRunInfo.
+   */
+  "memory.undo": z.object({
+    sessionId: SessionRefSchema,
+    toolId: z.string().max(80),
+    subagentId: z.string().max(80).optional(),
+  }),
   /** Owner only. Sets or resets the preferred concrete model & reasoning level for the Licensing subagent. */
   "licensing.set": z.object({
     provider: z.string().optional(),
@@ -2193,6 +2237,7 @@ export const RpcMethods = {
     pushIdleMinutes: z.number().int().min(1).max(240).optional(),
     endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
     appIcon: AppIconSchema.optional(),
+    memory: z.boolean().optional(),
   }),
 
   // --- Discord (owner only): chat with teacode from Discord ---

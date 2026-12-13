@@ -16,7 +16,7 @@
 import type { FineTuneContext, FineTuneMessage, FineTuneTool } from "@teacode/protocol";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { AGY_DISCORD_SYSTEM_PROMPT, AGY_STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
-import { nativeAgentInstructions } from "../models/native/common.ts";
+import { vendorInstructionsFor } from "../models/native/common.ts";
 import { isNativeAgentTransport } from "../models/registry.ts";
 import type { CanonicalMessage, ToolDefinition } from "../models/types.ts";
 import type { SessionEngine } from "../engine/session-engine.ts";
@@ -133,13 +133,13 @@ export async function turnContext(
   // As the engine builds the main chat's request (session-engine runTurn): only it writes for the surface.
   const surface = meta?.surface;
   const prose = surface === "discord" ? meta?.prose : undefined;
-  const built = buildMessagesFromLog(answer.entries.slice(0, answer.index), "default", surface, prose);
+  const built = buildMessagesFromLog(answer.entries.slice(0, answer.index), "default", { surface, prose });
   let systemPrompt = built.systemPrompt;
   let tools = toolsAsFunctions(buildToolDefinitions());
 
   if (!model) notes.push(`${answer.model} is no longer in the model list: the prompt is the built-in loop's.`);
   if (transport && isNativeAgentTransport(transport)) {
-    systemPrompt = nativeAgentInstructions({ role: "default", surface, ...(prose !== undefined ? { prose } : {}) });
+    systemPrompt = vendorInstructionsFor({ role: "default", surface, ...(prose !== undefined ? { prose } : {}), ...(model ? { model } : {}) });
     tools = [];
     notes.push("A vendor agent keeps its own context and tools: the prompt is rebuilt from teacode's log of the turn.");
   } else if (transport === "agy-acp") {

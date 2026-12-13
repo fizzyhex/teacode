@@ -7,7 +7,7 @@ import { fallbackHandleLabel, modelForHandle, modelLabel, type ModelHandle } fro
 import { formatContextWindow, reasoningLabel, reasoningLevels } from "../lib/composer.ts";
 import type { ChatSection, ModelInfo } from "../lib/protocol.ts";
 import { providerBrandKey, providerLabel, providerLogoUrl } from "../lib/providers.ts";
-import { closeModelProfile, modelProfile, openModelProfile, setModelNickname, type ProfileAnchor } from "../state/composer.ts";
+import { closeModelProfile, modelProfile, openModelProfile, setModelBehavior, setModelNickname, type ProfileAnchor } from "../state/composer.ts";
 import { contextUsage } from "../state/context.ts";
 import { activeSession, daemonIdentity, hostName, isOwner, models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
@@ -171,6 +171,48 @@ function Fact({ label, children }: { label: string; children: ComponentChildren 
   );
 }
 
+const BEHAVIORS = [
+  {
+    key: "stock",
+    label: "Stock mode",
+    hint: "Its own prompt and tools",
+    title: "Keeps the agent's own system prompt and tools; teacode adds only what it lacks",
+  },
+  { key: "prose", label: "Prose", hint: "Tone and formatting guidance", title: "Appends the prose guidance to its system prompt" },
+] as const;
+
+/** Stock mode and prose, where the model offers them: the owner switches them; others see the ones that are on. */
+function BehaviorFacts({ model }: { model: ModelInfo }) {
+  const owner = isOwner.value;
+  return (
+    <>
+      {BEHAVIORS.map((b) => {
+        const on = model[b.key] === true;
+        if (!model.behaviors?.includes(b.key) || !(owner || on)) return null;
+        return (
+          <Fact key={b.key} label={b.label}>
+            <span class="mp-behavior">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={on}
+                aria-label={b.label}
+                title={b.title}
+                class={on ? "switch switch-on" : "switch"}
+                disabled={!owner}
+                onClick={() => void setModelBehavior(model, b.key, !on)}
+              >
+                <span class="switch-knob" />
+              </button>
+              <span class="mp-muted mp-behavior-hint">{b.hint}</span>
+            </span>
+          </Fact>
+        );
+      })}
+    </>
+  );
+}
+
 function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo | undefined }) {
   const provider = model?.provider ?? handle.provider;
   const localName = daemonIdentity.value?.deviceName || hostName.value || "This device";
@@ -241,6 +283,7 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
             </Fact>
           )}
           {model && <Fact label="Transport">{model.transport}</Fact>}
+          {model && <BehaviorFacts model={model} />}
         </div>
         <PerfSection
           turns={activeSession.value?.turns ?? []}

@@ -129,10 +129,23 @@ export function isReadWrapper(command: string): boolean {
 }
 
 /**
- * Takes the shell calls that are only `cd`s and `tc read`s out of `items`,
- * their reads standing in for them, in the call's place and time (desktop:
- * `arrange`). Every other row stays where it is: the images of a call that stays
- * are rows of their own already.
+ * A shell call that is one `tc` command (desktop: `is_single_teacode_command`):
+ * its first line starts with `tc ` or `teacode ` and chains nothing; a heredoc
+ * body below it is part of the command.
+ */
+export function isSingleTcCommand(command: string | null | undefined): boolean {
+  const first = (command ?? "").split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? "";
+  if (!first.startsWith("tc ") && !first.startsWith("teacode ")) return false;
+  return !["&&", "||", ";", "|"].some((op) => first.includes(op));
+}
+
+/**
+ * Takes out of `items` the shell calls whose rows say it all, each standing in
+ * for the call in its place and time (desktop: `arrange`): the reads of a call
+ * that is only `cd`s and `tc read`s, and the memory row of a lone
+ * `tc memory ...` (so a running one shows the memory row alone, as the desktop
+ * does, not the shell call beside it). Every other row stays where it is: the
+ * images of a call that stays are rows of their own already.
  */
 export function dropReadWrappers<T extends ReadRowItem>(items: readonly T[]): T[] {
   const children = new Map<string, T[]>();
@@ -152,8 +165,9 @@ export function dropReadWrappers<T extends ReadRowItem>(items: readonly T[]): T[
     const kids = children.get(tool.id);
     if (!kids || kids.length === 0) continue;
     if (tool.tool !== "bash" && tool.tool !== "shell") continue;
-    if (!kids.every((k) => (k.data as ReadRowInfo).tool === "read")) continue;
-    if (!isReadWrapper(tool.command ?? "")) continue;
+    const reads = kids.every((k) => (k.data as ReadRowInfo).tool === "read") && isReadWrapper(tool.command ?? "");
+    const memory = kids.length === 1 && (kids[0]!.data as ReadRowInfo).tool === "memory" && isSingleTcCommand(tool.command);
+    if (!reads && !memory) continue;
     promoted.set(
       tool.id,
       kids.map((k) => ({ ...k, sortKey: it.sortKey, data: { ...(k.data as ReadRowInfo), startedAt: tool.startedAt } }) as T),

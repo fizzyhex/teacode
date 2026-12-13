@@ -109,6 +109,8 @@ impl DevicesUiState {
                 endpoints: Vec::new(),
                 push_idle_minutes: None,
                 app_icon: None,
+                memory: false,
+                memory_dir: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -645,6 +647,14 @@ impl TeaCodeApp {
         self.devices_ui.peers_loading = true;
         self.client
             .call("peers.discover", "peers.discover", json!({}));
+        cx.notify();
+    }
+
+    pub(super) fn set_memory(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.devices_ui.settings.memory = enabled;
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call("settings.set", "settings.set", json!({ "memory": enabled }));
+        }
         cx.notify();
     }
 
@@ -1275,6 +1285,49 @@ impl TeaCodeApp {
                         )
                         .into_any_element(),
                     ))
+                    .child({
+                        // Memory: the daemon's switch, and its folder when it is on this machine.
+                        let memory = snap.settings.memory;
+                        let folder = snap
+                            .settings
+                            .memory_dir
+                            .clone()
+                            .filter(|d| memory && std::path::Path::new(d).is_dir());
+                        setting(
+                            "Memory",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when_some(folder, |d, dir| {
+                                    d.child(
+                                        row_icon_button(
+                                            SharedString::from(format!("{id_pfx}-memory-folder")),
+                                            Icon::Folder,
+                                            colors::TEXT_SECONDARY(),
+                                            false,
+                                        )
+                                        .when(live, |b| {
+                                            b.tooltip(tooltip("Open memory folder", None)).on_click(cx.listener(
+                                                move |this, _ev, _w, cx| {
+                                                    if let Err(e) = open_path_external(std::path::Path::new(&dir)) {
+                                                        this.toast(format!("Couldn't open the memory folder: {e}"), true, cx);
+                                                    }
+                                                },
+                                            ))
+                                        }),
+                                    )
+                                })
+                                .child(toggle_switch(
+                                    SharedString::from(format!("{id_pfx}-memory-toggle")),
+                                    memory,
+                                    live,
+                                    Some("Agents remember your preferences and project facts across sessions"),
+                                    cx.listener(move |this, _ev, _w, cx| this.set_memory(!memory, cx)),
+                                ))
+                                .into_any_element(),
+                        )
+                    })
                     .when(cfg!(target_os = "windows"), |d| {
                         d.child(setting(
                             "Run in background",

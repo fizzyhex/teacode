@@ -1,0 +1,34 @@
+{
+  "name": "pilot",
+  "note": "Pilot: Qwen4 (coi-sim, via the mesh) and one Claude Code model; no memory vs notes vs notes+procedures (the last stays off until the procedure layer lands, --enable-procedures). About 2 h with all three, about 1.5 h with the first two. Task ids are from tasks/catalog.json.",
+  "conditions": ["none", "notes", "notes+procedures"],
+  "feedbackForNone": true,
+  "nudgeText": "You stopped without a RESULT line. If you are finished, end your message with `RESULT: done` or `RESULT: blocked: <why>`; otherwise carry on.",
+  "resultSuffix": "When finished, end your last message with `RESULT: done` or `RESULT: blocked: <why>`.",
+  "models": [
+    {
+      "label": "qwen4",
+      "find": { "providerSuffix": ":strata", "idPrefix": "qwen4" },
+      "reasoning": "medium",
+      "phaseA": ["A01", "A02", "A03", "A04"],
+      "phaseB": ["B01", "B02", "B03", "B04", "B05"],
+      "wallCapMin": 12,
+      "reviewCapMin": 5,
+      "maxNudges": 3,
+      "estMinPerTask": 2.5,
+      "estMinPerReview": 1
+    },
+    {
+      "label": "sonnet",
+      "find": { "provider": "claude-code", "id": "sonnet" },
+      "reasoning": "medium",
+      "phaseA": ["A01", "A02", "A03", "A04"],
+      "phaseB": ["B01", "B02", "B03", "B04", "B05"],
+      "wallCapMin": 8,
+      "reviewCapMin": 4,
+      "maxNudges": 3,
+      "estMinPerTask": 1.5,
+      "estMinPerReview": 0.5
+    }
+  ]
+}

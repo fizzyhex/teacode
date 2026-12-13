@@ -11,7 +11,6 @@ import type {
   CompactionInfo,
   MediaAttachment,
   ToolReview,
-  TipInfo,
   ToolRunInfo,
   TurnInfo,
   UserMessage,
@@ -26,9 +25,11 @@ import {
   isCurrentTurnActive,
   models,
   retractUnreadMessage,
+  isOwner,
   sendUnreadNow,
   storedAuth,
   toolOutputs,
+  undoMemoryChange,
 } from "../state/store.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { CompactionBreak, CompactingBreak } from "./CompactionBreak.tsx";
@@ -43,7 +44,7 @@ import { groupReplies, sectionByline, type ReplyGroup } from "../lib/section-aut
 import { ReplyCard, type ReplyPart } from "./ReplyCard.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { TipNote } from "./TipNote.tsx";
-import { shownDeviceTip, transcriptTips } from "../state/tips.ts";
+import { shownDeviceTip } from "../state/tips.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, UserText, useUserMessageMenu } from "./MessageBody.tsx";
 import { useContextMenu } from "./ContextMenu.tsx";
@@ -408,6 +409,8 @@ function toolKindIcon(tool: string): IconName {
       return "pencil-simple";
     case "skill":
       return "book-open";
+    case "memory":
+      return "stack";
     default:
       return "check";
   }
@@ -477,8 +480,42 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
     { longPress: ".tool-summary" },
   );
 
+  // A memory save or delete: Undo on the row (owner), "undone" once it was.
+  const memoryUndo = tool.memoryUndo;
+  const undone = memoryUndo?.undone === true;
+  const [undoing, setUndoing] = useState(false);
+  const undo = async () => {
+    setUndoing(true);
+    try {
+      await undoMemoryChange(sessionId, tool.id, activeSubagentId.value ?? undefined);
+    } finally {
+      setUndoing(false);
+    }
+  };
+
   return (
-    <div ref={rowRef} id={`tool-${tool.id}`} class={`tool-row tool-row-${tool.status}${denied ? " tool-row-denied" : ""}`}>
+    <div
+      ref={rowRef}
+      id={`tool-${tool.id}`}
+      class={`tool-row tool-row-${tool.status}${denied ? " tool-row-denied" : ""}${memoryUndo ? " tool-row-undoable" : ""}${undone ? " tool-row-undone" : ""}`}
+    >
+      {memoryUndo && (
+        <span class="tool-row-action">
+          {undone ? (
+            <span class="tool-undone">Undone</span>
+          ) : isOwner.value ? (
+            <button
+              type="button"
+              class="tool-undo"
+              disabled={undoing}
+              onClick={() => void undo()}
+              title="Put this memory back as it was"
+            >
+              Undo
+            </button>
+          ) : null}
+        </span>
+      )}
       <button
         type="button"
         class="tool-summary"
@@ -570,7 +607,6 @@ type TimelineItem =
   | { kind: "section"; sortKey: string; order: number; data: ChatSection }
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
-  | { kind: "tip"; sortKey: string; order: number; data: TipInfo }
   | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
   | { kind: "turn"; sortKey: string; order: number; data: TurnInfo }
   | { kind: "turn-error"; sortKey: string; order: number; data: TurnInfo };
@@ -582,12 +618,9 @@ export function buildTimeline(
   asks: AskInfo[] = [],
   compactions: CompactionInfo[] = [],
   turns: readonly TurnInfo[] = [],
-  tips: readonly TipInfo[] = [],
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
   asks.forEach((a, idx) => items.push({ kind: "ask", sortKey: a.createdAt, order: 30_000 + idx, data: a }));
-  // An agent's tip sits where the agent left it (display only: tips.json, never the log).
-  tips.forEach((t, idx) => items.push({ kind: "tip", sortKey: t.createdAt, order: 31_000 + idx, data: t }));
   compactions.forEach((c, idx) =>
     items.push({ kind: "compaction", sortKey: c.timestamp, order: 40_000 + idx, data: c }),
   );
@@ -631,12 +664,11 @@ export function Transcript({
   const compactions = subId
     ? activeSession.value?.subagents.find((s) => s.id === subId)?.compactions
     : activeSession.value?.compactions;
-  const tips = transcriptTips.value;
   // A shell call that is only `cd`s and `tc read`s gives way to its reads, and
   // their images are drawn as images (lib/read-rows.ts).
   const items = useMemo(
-    () => dropReadWrappers(buildTimeline(messages, sections, tools, asks, compactions, turns, tips)),
-    [messages, sections, tools, asks, compactions, turns, tips],
+    () => dropReadWrappers(buildTimeline(messages, sections, tools, asks, compactions, turns)),
+    [messages, sections, tools, asks, compactions, turns],
   );
   const imageGroups = useMemo(() => imageRuns(items), [items]);
   const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
@@ -685,7 +717,6 @@ export function Transcript({
     !last ||
     last.kind === "tool" ||
     last.kind === "ask" ||
-    last.kind === "tip" ||
     last.kind === "compaction" ||
     last.kind === "turn" ||
     last.kind === "turn-error"
@@ -801,7 +832,6 @@ export function Transcript({
         // Every reply is drawn in its message (renderReply).
         if (item.kind === "section") return null;
         if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
-        if (item.kind === "tip") return <TipNote key={`tip-${item.data.id}`} tip={item.data} />;
         if (item.kind === "turn") {
           const turnKey = `${sessionId}:${item.data.id}`;
           return (

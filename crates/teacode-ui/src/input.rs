@@ -1900,6 +1900,9 @@ mod tests {
             device: None,
             runs_on: None,
             nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
         }];
         assert_eq!(
             active_mention_query_for_models("@sonnet low", 11, &models, None),

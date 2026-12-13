@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeAgentInstructions, stockDrops, vendorInstructions } from "../../context/model-behavior.ts";
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
@@ -13,29 +14,31 @@ export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-ser
  * Standing instructions for vendor agents. They keep their own tools and
  * system prompt; this only tells them what TeaCode adds on top, so it stays
  * short and static (it is part of the cached prefix where the agent allows).
+ * Stock mode and prose vary it per model: see vendorInstructions in
+ * context/model-behavior.ts, which the adapters use.
  */
-export const NATIVE_AGENT_INSTRUCTIONS = `You are running inside TeaCode, a desktop chat client that renders your replies as Markdown.
-Keep using your own tools for files, search and shell work. TeaCode adds a \`teacode\` MCP server whose \`bash\` tool has the \`tc\` CLI on PATH for things only TeaCode can do:
-- \`tc browser <subcommand>\`: open and drive a visible browser tab (\`tc browser --help\`)
-- \`tc tab <list|focus|close>\`: manage the user's workspace tabs
-- \`tc delegate [--model <id>] [prompt]\`: run a subagent in its own tab
-- \`tc user_send <message>\` / \`tc notify <message>\`: message the user, or wake yourself from a background job
-- \`tc ask '<json>'\`: ask the user multiple-choice questions in a card and wait for the answers (\`tc ask --help\`). Use it instead of any built-in question tool
-- \`tc tip "<title>" --action <label> -- <command>\`: leave the user a decision they own; the command runs only if they accept (\`tc tip --help\`)
-- \`tc skill <name|list>\`: load one of the user's skills
-Images the user attaches are included in their message as images; look at them there. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use your own file-reading tool.
-When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.`;
+export const NATIVE_AGENT_INSTRUCTIONS = nativeAgentInstructions();
+
+/** NATIVE_AGENT_INSTRUCTIONS with the memory line (its own static variant, so each stays cacheable). */
+export const NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY = nativeAgentInstructions(new Set(), { memory: true });
 
 /**
  * A vendor agent's standing instructions for `req`: the licensing prompt, or
- * TeaCode's, with how to write for the session's surface (Discord) when the
- * main chat's replies are read there. Static per surface, so cacheable.
+ * TeaCode's (vendorInstructions: stock mode, the memory line, the model's
+ * optional prose), with how to write for the session's surface (Discord) when
+ * the main chat's replies are read there. On Discord the writing guide stands
+ * in for the model's optional prose (both shape tone and formatting; the
+ * guide is how Discord replies must read), while stock mode and memory still
+ * apply. Static per surface and settings, so cacheable.
  */
-export function nativeAgentInstructions(req: Pick<StreamRequest, "role" | "surface" | "prose">): string {
+export function vendorInstructionsFor(req: Pick<StreamRequest, "role" | "surface" | "prose" | "memory"> & { model?: StreamRequest["model"] }): string {
   if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
-  return req.surface === "discord"
-    ? `${DISCORD_IDENTITY}\n\n${NATIVE_AGENT_INSTRUCTIONS}\n\n${surfacePromptFor(req)}`
-    : NATIVE_AGENT_INSTRUCTIONS;
+  const opts = { memory: req.memory };
+  if (req.surface !== "discord") {
+    return req.model ? vendorInstructions(req.model, req.role, opts) : nativeAgentInstructions(new Set(), opts);
+  }
+  const teacode = nativeAgentInstructions(req.model ? stockDrops(req.model) : new Set(), opts);
+  return `${DISCORD_IDENTITY}\n\n${teacode}\n\n${surfacePromptFor(req)}`;
 }
 
 /** The Discord surface prompt for `req`: its own writing guide (the prose lab's), else the embedded one. */

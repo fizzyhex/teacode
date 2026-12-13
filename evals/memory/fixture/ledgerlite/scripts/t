@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Test runner. Extra arguments go to unittest (e.g. -q, -k name).
+. "$(dirname "${BASH_SOURCE[0]}")/../bin/_python.sh"
+cd "$ROOT"
+export TZ=UTC
+export LEDGER_ENV=test
+exec "$PY" -m unittest discover -s tests -t . "$@"

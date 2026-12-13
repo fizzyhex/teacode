@@ -7,7 +7,7 @@ const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 const pending = new Map<number, (result: unknown) => void>();
 let cancelPrompt: (() => void) | null = null;
-const sessions = new Map<string, { model: string; effort: string; cwd?: string; forkedFrom?: string; rules?: string }>();
+const sessions = new Map<string, { model: string; effort: string; cwd?: string; forkedFrom?: string; rules?: string; systemPrompt?: unknown }>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
@@ -64,9 +64,16 @@ async function handle(msg: any): Promise<void> {
           protocolVersion: 1,
           agentCapabilities: {
             loadSession: false,
-            // MOCK_ACP_FORK=1: the agent can fork a session (`session/fork`).
-            ...(process.env.MOCK_ACP_FORK === "1" ? { sessionCapabilities: { fork: {} } } : {}),
             ...(process.env.MOCK_ACP_IMAGES === "1" ? { promptCapabilities: { image: true } } : {}),
+            // MOCK_ACP_FORK=1: the agent can fork a session (`session/fork`). MOCK_ACP_SYSTEM_PROMPT=1: session/new takes `systemPrompt`.
+            ...(process.env.MOCK_ACP_FORK === "1" || process.env.MOCK_ACP_SYSTEM_PROMPT === "1"
+              ? {
+                  sessionCapabilities: {
+                    ...(process.env.MOCK_ACP_FORK === "1" ? { fork: {} } : {}),
+                    ...(process.env.MOCK_ACP_SYSTEM_PROMPT === "1" ? { systemPrompt: {} } : {}),
+                  },
+                }
+              : {}),
           },
           agentInfo: { name: "mock", version: "9.9.9" },
           authMethods: [{ id: "mock-login", name: "Mock login" }],
@@ -79,7 +86,7 @@ async function handle(msg: any): Promise<void> {
         return;
       }
       const sessionId = `s${sessions.size + 1}`;
-      const s = { model: "mock-large", effort: "medium", cwd: params.cwd as string, rules: params._meta?.rules as string | undefined };
+      const s = { model: "mock-large", effort: "medium", cwd: params.cwd as string, rules: params._meta?.rules as string | undefined, systemPrompt: params.systemPrompt };
       sessions.set(sessionId, s);
       send({ id, result: { sessionId, configOptions: configOptions(s) } });
       return;
@@ -91,7 +98,7 @@ async function handle(msg: any): Promise<void> {
         return;
       }
       const sessionId = `s${sessions.size + 1}`;
-      const s = { ...from, cwd: params.cwd as string, forkedFrom: params.sessionId as string, rules: params._meta?.rules as string | undefined };
+      const s = { ...from, cwd: params.cwd as string, forkedFrom: params.sessionId as string, rules: params._meta?.rules as string | undefined, systemPrompt: params.systemPrompt ?? from.systemPrompt };
       sessions.set(sessionId, s);
       send({ id, result: { sessionId, configOptions: configOptions(s) } });
       return;
@@ -120,6 +127,13 @@ async function handle(msg: any): Promise<void> {
       if (JSON.stringify(params.prompt).includes("REPORT_INPUT")) {
         const report = await describeInput(params.prompt);
         update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(report) } });
+        send({ id, result: { stopReason: "end_turn" } });
+        return;
+      }
+      if (JSON.stringify(params.prompt).includes("REPORT_SYSTEM")) {
+        // What teacode appended to this session's system prompt, and the prompt text it sent.
+        const prompt = (params.prompt as Array<{ text?: string }>).map((b) => b.text ?? "").join("");
+        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ systemPrompt: s.systemPrompt ?? null, prompt }) } });
         send({ id, result: { stopReason: "end_turn" } });
         return;
       }

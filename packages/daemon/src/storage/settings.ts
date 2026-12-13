@@ -40,6 +40,8 @@ export interface DaemonSettings {
   endpoints: OpenAICompatEndpoint[];
   /** Model nicknames by `<provider>/<model id>` (see models.setNickname). */
   nicknames: Record<string, string>;
+  /** Per-model behaviour settings that are on, by `<provider>/<model id>` (see models.setBehavior). */
+  modelBehaviors: Record<string, ModelBehaviors>;
   /** Phone notifications wait until this machine has had no input for this many minutes. */
   pushIdleMinutes: number;
   /**
@@ -49,6 +51,8 @@ export interface DaemonSettings {
   sessionsRoot: string;
   /** The app icon on this device (Devices -> This device -> App icon). */
   appIcon: AppIcon;
+  /** Agent memory across sessions (Devices -> This device -> Memory; see memory/). Off by default. */
+  memory: boolean;
   /**
    * The Discord bot (`discord.configure`). The token stays in this file (0600): it is
    * never sent to clients and never put in an agent's environment.
@@ -145,6 +149,24 @@ export function cleanNickname(raw: string | null | undefined): string | null {
   return [...one].slice(0, MODEL_NICKNAME_MAX).join("").trim();
 }
 
+/** A model's behaviour settings as stored: only the ones that are on. */
+export interface ModelBehaviors {
+  stock?: true;
+  prose?: true;
+}
+
+function parseModelBehaviors(raw: unknown): Record<string, ModelBehaviors> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, ModelBehaviors> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.includes("/") || !value || typeof value !== "object") continue;
+    const v = value as Record<string, unknown>;
+    const entry: ModelBehaviors = { ...(v.stock === true ? { stock: true } : {}), ...(v.prose === true ? { prose: true } : {}) };
+    if (entry.stock || entry.prose) out[key] = entry;
+  }
+  return out;
+}
+
 function parseNicknames(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
@@ -166,8 +188,10 @@ export function readSettings(home: string): DaemonSettings {
     availableToDevices: raw.availableToDevices === true,
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
+    modelBehaviors: parseModelBehaviors(raw.modelBehaviors),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
+    memory: raw.memory === true,
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
     ...(discord ? { discord } : {}),
   };
@@ -250,7 +274,7 @@ export function mergeEndpointKeys(
 }
 
 /** What clients see: keys are never sent. */
-export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
+export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = {}): DaemonSettingsInfo {
   return {
     approvals: s.approvals.mode !== "unrestricted",
     approvalMode: s.approvals.mode,
@@ -275,5 +299,7 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
           },
         }
       : {}),
+    memory: s.memory,
+    ...(extra.memoryDir ? { memoryDir: extra.memoryDir } : {}),
   };
 }

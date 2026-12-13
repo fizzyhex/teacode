@@ -31,6 +31,7 @@
 //!   hide                      (teacode's own window, hidden as if closed to the tray)
 //!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
 //!   sheet devices|mcp|approvals (opens that sheet)
+//!   profile <provider>/<model> [x y]  (opens that model's profile card, anchored at x,y)
 //!   browser <url> [ephemeral] (opens and focuses a browser tab, as the tab menu does)
 //!   quit
 
@@ -248,6 +249,21 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                         app.update(cx, |app, cx| app.queue_new_browser_tab(url, None, None, ephemeral, true, cx));
                     }
                 });
+            }
+            "profile" => {
+                // `profile <provider>/<model> [x y]`: the model's profile card, anchored at x,y.
+                let target = args.first().and_then(|s| s.split_once('/')).map(|(p, m)| (p.to_string(), m.to_string()));
+                match target {
+                    Some((provider, model)) => {
+                        let anchor = point(px(if args.len() > 2 { num(1) } else { 40.0 }), px(if args.len() > 2 { num(2) } else { 60.0 }));
+                        let _ = window.update(cx, |root, _, cx| {
+                            if let Ok(app) = root.downcast::<crate::app::TeaCodeApp>() {
+                                app.update(cx, |app, cx| app.automation_open_profile(provider, model, anchor, cx));
+                            }
+                        });
+                    }
+                    None => eprintln!("[automation] line {}: profile needs <provider>/<model>", lineno + 1),
+                }
             }
             "sheet" => {
                 let sheet = match rest.trim() {

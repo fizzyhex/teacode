@@ -15,7 +15,6 @@ import {
   isTeacodeBashTool,
   NATIVE_AGENT_INSTRUCTIONS,
   NativeSessionBindings,
-  nativeAgentInstructions,
   oneLine,
   promptForTurn,
   reasoningFromVendor,
@@ -24,6 +23,7 @@ import {
   surfaceChangeNote,
   surfaceKey,
   teacodeMcpServer,
+  vendorInstructionsFor,
   isSessionKeyOf,
 } from "./common.ts";
 import { JsonlProcess, lastLines } from "./jsonl-process.ts";
@@ -395,6 +395,8 @@ class ClaudeCodeSession {
   permissionMode: "auto" | "default" | null;
   /** The env key of the teacode `--settings` file it started with. */
   readonly approvalKey: string;
+  /** What it appends to Claude Code's own system prompt (`--append-system-prompt`). */
+  readonly appendedPrompt: string;
   /** The teacode session whose approval mode this follows. */
   private readonly approvalSessionId: string;
   /** The session surface its system prompt was written for ("" for TeaCode alone; see surfaceKey). */
@@ -439,6 +441,7 @@ class ClaudeCodeSession {
     this.model = opts.model;
     this.permissionMode = opts.approval?.launch.permissionMode ?? null;
     this.approvalKey = opts.approval?.launch.key ?? "";
+    this.appendedPrompt = opts.systemPrompt ?? NATIVE_AGENT_INSTRUCTIONS;
     this.approvalSessionId = opts.approval?.sessionId ?? "";
     this.effort = opts.effort;
     this.cwd = opts.cwd;
@@ -1069,14 +1072,27 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     let fresh = false;
     /** How to write now, for a conversation whose system prompt says otherwise. */
     let surfaceNote: string | null = null;
+    // What it appends to Claude Code's own system prompt: stock mode, memory, prose, the Discord surface.
+    const appendedPrompt = vendorInstructionsFor(req);
 
     // A process started outside the sandbox (or in another one) never carries on in a sandboxed session, nor the reverse.
     const sandboxChanged = (s: ClaudeCodeSession) => (s.sandbox?.key ?? null) !== (sandbox?.key ?? null);
-    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null) || session.surface !== surface || sandboxChanged(session))) {
+    if (
+      session?.proc.isAlive &&
+      !session.busy &&
+      (!sameCwd(session.cwd, cwd) ||
+        session.approvalKey !== launch.key ||
+        (session.permissionMode !== null) !== (launch.permissionMode !== null) ||
+        session.surface !== surface ||
+        session.appendedPrompt !== appendedPrompt ||
+        sandboxChanged(session))
+    ) {
       // The session's folder changed: a Claude process can't move, so end it
       // and start one in the new folder. The same for the approval env (or
-      // leaving / entering the user's own default mode), and for a new session
-      // surface (its system prompt, which Claude reads at launch): it resumes.
+      // leaving / entering the user's own default mode), for a new session
+      // surface, and for what it appends to its system prompt (the model's
+      // stock mode or prose changed), which Claude reads at launch: it resumes,
+      // so the change applies from this turn.
       this.sessions.delete(key);
       session.retire();
       session = undefined;
@@ -1135,10 +1151,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       const forkOf = binding?.forkOf;
       let gotId = false;
       const settingsFile = Object.keys(launch.env).length > 0 ? writeClaudeSettingsFile(launch.env, sandbox?.fileDir) : undefined;
-      const instructions = nativeAgentInstructions(req);
       // The Discord writing guide makes the prompt long: a file keeps it off the
       // command line (Windows caps one at 32K characters, 8K through a .cmd shim).
-      const systemPromptFile = surface || sandbox ? writeSystemPromptFile(instructions, req.sessionId, sandbox?.fileDir) : undefined;
+      const systemPromptFile = surface || sandbox ? writeSystemPromptFile(appendedPrompt, req.sessionId, sandbox?.fileDir) : undefined;
       const mainChat = !req.subagentId && (!req.role || req.role === "default");
       const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
       session = new ClaudeCodeSession(this.spec, this.permissions, {
@@ -1151,7 +1166,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         },
         binaryPath: this.binaries.binaryFor(this.spec.id),
         cwd,
-        systemPrompt: instructions,
+        systemPrompt: appendedPrompt,
         systemPromptFile,
         surface,
         model: req.model.id,

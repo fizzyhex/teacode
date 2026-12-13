@@ -4,7 +4,11 @@ import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../model
 import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { reasoningTokensOf } from "./compaction.ts";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
-import { systemPromptFor, type SessionSurface } from "./system-prompt.ts";
+import { STATIC_SYSTEM_PROMPT, systemPromptFor, type SessionSurface } from "./system-prompt.ts";
+import { withMemorySection } from "./model-behavior.ts";
+
+/** The default system prompt with memory on: the static prompt plus the static memory section (both cacheable). */
+export const STATIC_SYSTEM_PROMPT_WITH_MEMORY = withMemorySection(STATIC_SYSTEM_PROMPT, true);
 
 /**
  * Read-only tool set for `licensing` agents (pure text + read_file, no shell).
@@ -55,10 +59,14 @@ export function buildToolDefinitions(): ToolDefinition[] {
 export function buildMessagesFromLog(
   entries: SessionLogEntry[],
   role: AgentRole = "default",
-  /** The session's surface, for a main chat (see systemPromptFor). */
-  surface?: SessionSurface,
-  /** The session's own Discord writing guide (the prose lab's), if any. */
-  prose?: string,
+  opts: {
+    /** teacode's memory is on for this agent: the static memory section follows the static prompt. */
+    memory?: boolean;
+    /** The session's surface, for a main chat (see systemPromptFor). */
+    surface?: SessionSurface;
+    /** The session's own Discord writing guide (the prose lab's), if any. */
+    prose?: string;
+  } = {},
 ): {
   systemPrompt: string;
   messages: CanonicalMessage[];
@@ -165,7 +173,7 @@ export function buildMessagesFromLog(
   }
 
   return {
-    systemPrompt: systemPromptFor(role, surface, prose),
+    systemPrompt: systemPromptFor(role, opts.surface, opts.prose, { memory: opts.memory }),
     messages,
   };
 }

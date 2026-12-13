@@ -1,0 +1,10 @@
+{
+  "number": "BL-0907",
+  "vendor": "Brightline Electric",
+  "invoice_date": "2026-07-03",
+  "received": "2026-07-06",
+  "lines": [
+    {"desc": "Ballast kit (12 units)", "system": "Electrical", "amount": 880.00},
+    {"desc": "Cable run 2.5mm", "system": "Electrical", "amount": 240.00}
+  ]
+}

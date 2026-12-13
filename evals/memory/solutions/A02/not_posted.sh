@@ -1,0 +1,1 @@
+./bin/ledger migrate --seed

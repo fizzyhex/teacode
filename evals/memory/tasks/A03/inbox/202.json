@@ -1,0 +1,10 @@
+{
+  "number": "NW-5530",
+  "vendor": "Northwind Plumbing",
+  "invoice_date": "2026-06-26",
+  "received": "2026-07-08",
+  "lines": [
+    {"desc": "Drain pump service", "system": "Plumbing", "amount": 310.00},
+    {"desc": "Pipe lagging 8m", "system": "Plumbing", "amount": 95.00}
+  ]
+}

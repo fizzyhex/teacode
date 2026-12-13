@@ -796,7 +796,7 @@ export class SandboxService implements SandboxControl {
       `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,
       `- Network: ${DEFAULT_NETWORK_ALLOWLIST.join(", ")} and teacode itself are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
       python,
-      "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only), `tc browser` is off (use web fetch), MCP servers are off, and tips can't carry commands. Subagents and `tc switch` take only models that run on teacode's tools.",
+      "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only), `tc browser` is off (use web fetch), MCP servers are off, and so is teacode memory (`tc memory`). Subagents and `tc switch` take only models that run on teacode's tools.",
       ...(process.platform === "win32"
         ? ["- Tools on Windows' own TLS stack (System32 curl.exe, Invoke-WebRequest, .NET) can't make HTTPS requests here: use Python, Node or Git Bash's curl."]
         : []),

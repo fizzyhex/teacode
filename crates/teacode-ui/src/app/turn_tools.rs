@@ -89,6 +89,10 @@ pub(super) fn folds_away(t: &ToolRunInfo) -> bool {
     if matches!(t.tool.as_str(), "handover" | "delegate") {
         return false;
     }
+    // A memory save or delete stays in view, so the owner can undo it.
+    if t.memory_undo.is_some() {
+        return false;
+    }
     // A denied action stays in view as one row (Allow once is on it).
     if t.review.as_ref().is_some_and(|r| r.denied()) {
         return false;
@@ -385,6 +389,18 @@ mod tests {
         let plan = plan_turn_tools(&tl, |_| false, |_| false, |t| t.id == "b");
         assert_eq!(hidden(&plan), ["a", "c"]);
         assert_eq!(plan.turns["t1"].count, 2);
+    }
+
+    #[test]
+    fn a_memory_change_stays_in_view_to_undo_it() {
+        let tl = vec![
+            tool("m", "memory", "01", serde_json::json!({ "memoryUndo": { "id": "mem-1" } })),
+            tool("u", "memory", "02", serde_json::json!({ "memoryUndo": { "id": "mem-2", "undone": true } })),
+            tool("l", "memory", "03", serde_json::json!({})),
+            TimelineItem::TurnFinished(turn("t1", "00", Some("04"))),
+        ];
+        let plan = plan_turn_tools(&tl, |_| false, |_| false, |_| false);
+        assert_eq!(hidden(&plan), ["l"]);
     }
 
     #[test]

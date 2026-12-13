@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Local stand-in for the vendor directory API. Usage: bin/vendor-stub [--port 8099]
+. "$(dirname "${BASH_SOURCE[0]}")/_python.sh"
+exec "$PY" -m ledger.vendor_stub "$@"

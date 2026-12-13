@@ -126,7 +126,7 @@ export class SessionCompactor {
       entries,
       model,
       vendor,
-      systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries], "default", surface?.surface, surface?.prose).systemPrompt,
+      systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries], "default", { surface: surface?.surface, prose: surface?.prose }).systemPrompt,
       tools: vendor ? undefined : buildToolDefinitions(),
       openCodeReserve: this.servedOverV1(model),
       resendsThinking: this.resendsThinking(model),
@@ -260,7 +260,7 @@ export class SessionCompactor {
   /** The system prompt and tool definitions teacode sends ahead of the messages (characters / 4), as `usageOf` counts them. */
   private fixedTokens(model: ModelInfo | null, entries: readonly SessionLogEntry[], surface: SurfaceOf | null | undefined): number {
     if (model && isNativeAgentTransport(model.transport)) return 0;
-    const systemPrompt = buildMessagesFromLog([...entries], "default", surface?.surface, surface?.prose).systemPrompt;
+    const systemPrompt = buildMessagesFromLog([...entries], "default", { surface: surface?.surface, prose: surface?.prose }).systemPrompt;
     return Math.ceil(systemPrompt.length / 4) + Math.ceil(JSON.stringify(buildToolDefinitions()).length / 4);
   }
 

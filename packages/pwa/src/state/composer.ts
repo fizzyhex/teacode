@@ -95,6 +95,27 @@ export async function setModelNickname(model: Pick<ModelInfo, "provider" | "id">
   }
 }
 
+/** Owner only: turns a model's stock mode or prose on or off on every client. models.updated follows. */
+export async function setModelBehavior(model: Pick<ModelInfo, "provider" | "id">, key: "stock" | "prose", on: boolean): Promise<void> {
+  const apply = (value: boolean) => {
+    models.value = models.value.map((m) => {
+      if (m.provider !== model.provider || m.id !== model.id) return m;
+      const { [key]: _old, ...rest } = m;
+      return value ? { ...rest, [key]: true } : rest;
+    });
+  };
+  // Shown at once; put back if the daemon refuses.
+  const before = models.value.find((m) => m.provider === model.provider && m.id === model.id)?.[key] === true;
+  apply(on);
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("models.setBehavior", { provider: model.provider, model: model.id, [key]: on });
+  } catch (err) {
+    apply(before);
+    showToast(err instanceof Error ? err.message : "Could not save the setting.");
+  }
+}
+
 export interface ProfileAnchor {
   left: number;
   top: number;

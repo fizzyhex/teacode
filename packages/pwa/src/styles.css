@@ -1733,6 +1733,59 @@ button:disabled {
   flex-shrink: 0;
 }
 
+/* A memory save or delete: Undo sits at the end of the row's line (desktop: the same). */
+.tool-row-undoable {
+  position: relative;
+}
+
+.tool-row-undoable .tool-summary {
+  padding-right: 72px;
+}
+
+.tool-row-action {
+  position: absolute;
+  top: 0;
+  right: 10px;
+  height: var(--h-md);
+  display: flex;
+  align-items: center;
+  z-index: 1;
+}
+
+.tool-undo {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .tool-undo:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+.tool-undo:disabled {
+  opacity: 0.6;
+}
+
+.tool-undone {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.tool-row-undone .tool-title {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
 .tool-state {
   flex-shrink: 0;
   font-size: 11px;
@@ -2138,7 +2191,7 @@ button:disabled {
   }
 }
 
-/* Tips (`tc tip`, teacode's own): a decision left for the owner, inline in the
+/* Tips (teacode's own): a decision left for the owner, inline in the
    transcript and lighter than a message. No frame, no fill: a small leaf
    sparkle, quiet text, the command in subdued mono (desktop: app/tips.rs). */
 .tip-note {
@@ -2214,12 +2267,6 @@ button:disabled {
 }
 
 .tip-quiet {
-  color: var(--text-muted);
-}
-
-.tip-source {
-  margin-left: auto;
-  font-size: 11.5px;
   color: var(--text-muted);
 }
 
@@ -7241,6 +7288,22 @@ button.tc-chip:active {
   color: var(--text-secondary);
 }
 
+/* A switch of this device's own, one per line under its heading row. */
+.mesh-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.mesh-setting-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 /* Pills & buttons */
 .mesh-pill {
   display: inline-flex;
@@ -8594,6 +8657,30 @@ button.tc-chip:active {
 
 .mp-muted {
   color: var(--text-muted);
+}
+
+/* Stock mode / prose: a switch and a one-line hint, centred on the row. */
+.mp-fact:has(.mp-behavior) {
+  align-items: center;
+}
+
+.mp-behavior {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mp-behavior-hint {
+  min-width: 0;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-behavior .switch:disabled {
+  opacity: 0.75;
 }
 
 .mp-levels {

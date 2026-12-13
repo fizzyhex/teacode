@@ -114,6 +114,7 @@ export const METHOD_RULES = {
 
   "models.list": view("none"),
   "models.setNickname": owner,
+  "models.setBehavior": owner,
   // Command names and descriptions, as `/` offers them in a vendor agent's sessions.
   "agentCommands.list": view("none"),
   "promptSuggestions.watch": chat("sessionId"),
@@ -160,6 +161,7 @@ export const METHOD_RULES = {
 
   "settings.get": owner,
   "settings.set": owner,
+  "memory.undo": owner,
 
   // The bot acts on this machine for whoever Discord lets talk to it: the owner's alone.
   "discord.configure": owner,

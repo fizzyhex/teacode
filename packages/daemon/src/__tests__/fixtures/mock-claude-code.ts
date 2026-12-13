@@ -85,6 +85,8 @@ function onUser(text: string): void {
     appendSystemPrompt,
     appendSystemPromptFile,
     prompt: text,
+    // What teacode appended to Claude's own system prompt (inline or from its file).
+    appended: appendSystemPrompt,
   };
   send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
   send({

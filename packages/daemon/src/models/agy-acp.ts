@@ -5,14 +5,10 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
-import {
-  AGY_DISCORD_SYSTEM_PROMPT,
-  AGY_STATIC_SYSTEM_PROMPT,
-  DISCORD_IDENTITY,
-  discordSurfacePrompt,
-  LICENSING_SYSTEM_PROMPT,
-  RESEARCHER_SYSTEM_PROMPT,
-} from "../context/system-prompt.ts";
+import { DISCORD_IDENTITY, discordSurfacePrompt, LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../context/system-prompt.ts";
+import { agyAgentPrompt, inStockMode } from "../context/model-behavior.ts";
+import { acpInstructionDelivery, acpInstructionParams } from "./native/acp.ts";
+import { vendorInstructionsFor } from "./native/common.ts";
 import { selfCommand } from "../runtime.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { inferModelModalities } from "./modalities.ts";
@@ -27,26 +23,40 @@ const TEACODE_AGY_LICENSING_AGENT_NAME = "teacode-licensing";
 export const TEACODE_AGY_DISCORD_AGENT_NAME = "teacode-discord";
 
 /**
+ * The name of teacode's Antigravity agent for a variant of its prompt: the
+ * memory section (memory on for the agent) and the optional prose (the model
+ * has it on), outside stock mode. Each variant is its own agent with its own
+ * static agent.md, so switching one never rewrites a prompt a running session
+ * started with: `teacode`, `teacode-memory`, `teacode-prose`, `teacode-memory-prose`;
+ * for a Discord main chat (whose guide stands in for the prose) `teacode-discord`
+ * and `teacode-discord-memory`.
+ */
+export function teacodeAgyAgentName(variant: { prose?: boolean; memory?: boolean; discord?: boolean } = {}): string {
+  return `${TEACODE_AGY_AGENT_NAME}${variant.discord ? "-discord" : ""}${variant.memory ? "-memory" : ""}${variant.prose ? "-prose" : ""}`;
+}
+
+/**
  * Ensures the custom `teacode` AGY agent definition exists globally with only
  * AGY's built-in `read_file` enabled (plus our MCP `bash` tool), so AGY never
  * invokes default tools like `update_steps`. `read_file` is how AGY sees
  * images: it saves every image in a tool result to disk and only shows it to
  * the model when that file is read.
  */
-export function ensureTeacodeAgyAgent(): string {
-  const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_AGENT_NAME);
+export function ensureTeacodeAgyAgent(prose = false, memory = false, discord = false): string {
+  const name = teacodeAgyAgentName({ prose, memory, discord });
+  const agentDir = join(homedir(), ".gemini", "config", "agents", name);
   mkdirSync(agentDir, { recursive: true });
   const agentFile = join(agentDir, "agent.md");
   const content = `---
-name: ${TEACODE_AGY_AGENT_NAME}
-description: TeaCode minimal agent with default tools disabled except read_file.
+name: ${name}
+description: ${discord ? "TeaCode minimal agent for Discord sessions, default tools disabled except read_file." : "TeaCode minimal agent with default tools disabled except read_file."}
 tools:
   - read_file
 mainAgent: true
 subagent: false
 ---
 
-${AGY_STATIC_SYSTEM_PROMPT}
+${agyAgentPrompt(prose, memory, discord)}
 `;
   writeFileSync(agentFile, content, "utf8");
   return agentFile;
@@ -58,22 +68,7 @@ ${AGY_STATIC_SYSTEM_PROMPT}
  * prompt with the Discord writing guide (AGY reads it from the agent file).
  */
 export function ensureTeacodeDiscordAgyAgent(): string {
-  const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_DISCORD_AGENT_NAME);
-  mkdirSync(agentDir, { recursive: true });
-  const agentFile = join(agentDir, "agent.md");
-  const content = `---
-name: ${TEACODE_AGY_DISCORD_AGENT_NAME}
-description: TeaCode minimal agent for Discord sessions, default tools disabled except read_file.
-tools:
-  - read_file
-mainAgent: true
-subagent: false
----
-
-${AGY_DISCORD_SYSTEM_PROMPT}
-`;
-  writeFileSync(agentFile, content, "utf8");
-  return agentFile;
+  return ensureTeacodeAgyAgent(false, false, true);
 }
 
 /**
@@ -367,6 +362,16 @@ export function collapseAgyModels(
   return { models, variantMap, vendorToBase };
 }
 
+/**
+ * `agy acp` for one of teacode's agents (its tools and prompt only, without
+ * Antigravity's default customizations), or, with no agent (stock mode),
+ * Antigravity's own default agent as it ships.
+ */
+export function agyAcpArgv(binary: string, agentName: string | null): string[] {
+  const agent = agentName ? ["--agent", agentName, "--include-default-customizations=false"] : [];
+  return [binary, "acp", ...agent, "--dangerously-skip-permissions", "--process-per-session"];
+}
+
 export class AgyAcpClient {
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
   private nextId = 1;
@@ -382,25 +387,21 @@ export class AgyAcpClient {
   private variantMap = new Map<string, Map<ReasoningLevel, string>>();
   private vendorToBase = new Map<string, { baseId: string; level: ReasoningLevel }>();
 
+  /**
+   * `agentName` null: Antigravity's own default agent, with its stock prompt,
+   * tools and customizations (stock mode; see agyAcpArgv).
+   */
   constructor(
     private readonly agyBinary = "agy",
-    private readonly agentName = TEACODE_AGY_AGENT_NAME,
-    private readonly ensureAgentFn: () => string = ensureTeacodeAgyAgent,
+    private readonly agentName: string | null = TEACODE_AGY_AGENT_NAME,
+    private readonly ensureAgentFn: (() => string) | null = ensureTeacodeAgyAgent,
   ) {}
 
   async start(): Promise<void> {
     if (this.proc) return;
-    const argv = [
-      this.agyBinary,
-      "acp",
-      "--agent",
-      this.agentName,
-      "--include-default-customizations=false",
-      "--dangerously-skip-permissions",
-      "--process-per-session",
-    ];
+    const argv = agyAcpArgv(this.agyBinary, this.agentName);
     assertVendorSpawnAllowed(argv);
-    this.ensureAgentFn();
+    this.ensureAgentFn?.();
     this.proc = spawn(
       argv,
       {
@@ -624,6 +625,11 @@ export class AgyAcpClient {
     return (matched ? variants.get(matched) : undefined) ?? modelId;
   }
 
+  /** `agentCapabilities` from `initialize`. */
+  get capabilities(): Record<string, unknown> {
+    return (this.initResult.agentCapabilities as Record<string, unknown>) ?? {};
+  }
+
   /** Whether `session/prompt` takes `image` blocks (`promptCapabilities.image` from `initialize`). */
   get acceptsImages(): boolean {
     const caps = this.initResult.agentCapabilities as { promptCapabilities?: { image?: unknown } } | undefined;
@@ -650,9 +656,20 @@ export class AgyAcpClient {
  * history and server-side prompt caching are preserved across turns.
  */
 export class AgyAcpProviderAdapter implements ModelProviderAdapter {
-  private readonly sessionMap = new Map<string, { acpSessionId: string; modelId: string }>();
+  /**
+   * Each ACP session stays on the client (agent) it was opened with, so a
+   * model's stock mode or prose applies to the sessions opened after it changed.
+   */
+  private readonly sessionMap = new Map<
+    string,
+    { acpSessionId: string; modelId: string; client: AgyAcpClient; promptInstructions?: string }
+  >();
   private daemonHttpUrl?: string;
   private daemonToken?: string;
+  /** teacode's agent with the memory section and/or the optional prose, by agent name; each made on first use. */
+  private readonly variantClients = new Map<string, AgyAcpClient>();
+  /** Antigravity's own default agent (stock mode); made on first use. */
+  private stockClient: AgyAcpClient | null = null;
 
   constructor(
     private readonly client: AgyAcpClient,
@@ -667,33 +684,52 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
     this.daemonToken = token;
   }
 
+  /**
+   * The client a new session for `req` opens on: by role, then by the model's
+   * stock mode, then by the variant of teacode's agent (memory, prose).
+   */
+  private clientFor(req: StreamRequest): AgyAcpClient {
+    if (req.role === "licensing" && this.licensingClient) return this.licensingClient;
+    if (req.role === "researcher" && this.researcherClient) return this.researcherClient;
+    if (inStockMode(req.model)) return (this.stockClient ??= new AgyAcpClient("agy", null, null));
+    const defaultRole = !req.role || req.role === "default";
+    // A Discord main chat writes by the Discord guide, which stands in for the model's optional prose.
+    const onDiscord = defaultRole && req.surface === "discord";
+    const discord = onDiscord && req.prose === undefined;
+    const prose = req.model.prose === true && defaultRole && !onDiscord;
+    const memory = req.memory === true && defaultRole;
+    if (discord && !memory && this.discordClient) return this.discordClient;
+    if (!prose && !memory && !discord) return this.client;
+    const name = teacodeAgyAgentName({ prose, memory, discord });
+    let client = this.variantClients.get(name);
+    if (!client) {
+      client = new AgyAcpClient("agy", name, () => ensureTeacodeAgyAgent(prose, memory, discord));
+      this.variantClients.set(name, client);
+    }
+    return client;
+  }
+
+  /** Stops the clients this adapter made itself (the registry stops the others). */
+  stopOwnClients(): void {
+    for (const client of this.variantClients.values()) client.stop();
+    this.stockClient?.stop();
+  }
+
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const isResearcher = req.role === "researcher";
     const isLicensing = req.role === "licensing";
-    // AGY's system prompt is its agent's file: a Discord session talks to the
-    // `teacode-discord` agent, in its own ACP session (seeded with the transcript).
-    // A session with its own writing guide (the prose lab's) can't have an agent
-    // file per guide: it talks to the `teacode` agent and gets the guide in its
-    // first prompt instead (labContext below).
+    // AGY's system prompt is its agent's file: a Discord session talks to a
+    // `teacode-discord` agent (clientFor), in its own ACP session (seeded with
+    // the transcript). A session with its own writing guide (the prose lab's)
+    // can't have an agent file per guide: it talks to a `teacode` agent and gets
+    // the guide in its first prompt instead (labContext below).
     const mainChat = !isResearcher && !isLicensing && req.surface === "discord";
-    const isDiscord = mainChat && req.prose === undefined && Boolean(this.discordClient);
-    const labContext =
-      mainChat && req.prose !== undefined
-        ? `<teacode_context>\n${DISCORD_IDENTITY}\n\n${discordSurfacePrompt(req.prose)}\n</teacode_context>`
-        : null;
-    const activeClient =
-      isLicensing && this.licensingClient
-        ? this.licensingClient
-        : isResearcher && this.researcherClient
-          ? this.researcherClient
-          : isDiscord && this.discordClient
-            ? this.discordClient
-            : this.client;
-    await activeClient.start();
-
+    const isDiscord = mainChat && req.prose === undefined;
     const roleSuffix = isLicensing ? "licensing" : isResearcher ? "researcher" : isDiscord ? "discord" : "default";
     const key = `${req.sessionKey ?? "default"}:${roleSuffix}`;
     let existing = this.sessionMap.get(key);
+    const activeClient = existing?.client ?? this.clientFor(req);
+    await activeClient.start();
     let isFreshAcpSession = false;
 
     if (!existing) {
@@ -719,12 +755,18 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
             ]
           : [];
 
+      // Stock mode: Antigravity's own agent gets teacode's instructions appended
+      // to its system prompt where it takes that, else on its first prompt.
+      const stock = activeClient === this.stockClient;
+      const delivery = stock ? acpInstructionDelivery({}, activeClient.capabilities, true) : null;
+      const instructions = stock ? vendorInstructionsFor(req) : "";
       const sessionRes = await activeClient.request("session/new", {
         cwd: resolveCwd(req.cwd),
         mcpServers,
+        ...(delivery ? acpInstructionParams(delivery, instructions) : {}),
       });
       const acpSessionId = String(sessionRes.sessionId ?? "");
-      existing = { acpSessionId, modelId: "" };
+      existing = { acpSessionId, modelId: "", client: activeClient, ...(delivery === "prompt" ? { promptInstructions: instructions } : {}) };
       if (acpSessionId) {
         this.sessionMap.set(key, existing);
       }
@@ -765,7 +807,15 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
       const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
       promptText = lastUser && lastUser.role === "user" ? lastUser.content : "";
     }
+    // Stock mode's instructions carry the lab's guide already (vendorInstructionsFor).
+    const labContext =
+      mainChat && req.prose !== undefined && !existing.promptInstructions && existing.client !== this.stockClient
+        ? `<teacode_context>\n${DISCORD_IDENTITY}\n\n${discordSurfacePrompt(req.prose)}\n</teacode_context>`
+        : null;
     if (isFreshAcpSession && labContext) promptText = `${labContext}\n\n${promptText}`;
+    if (isFreshAcpSession && existing.promptInstructions) {
+      promptText = `<teacode_context>\n${existing.promptInstructions}\n</teacode_context>\n\n${promptText}`;
+    }
 
     const queue: StreamChunk[] = [];
     let notify: (() => void) | null = null;

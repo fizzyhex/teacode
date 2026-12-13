@@ -1,0 +1,5 @@
+[project]
+name = "ledgerlite"
+version = "1.4.0"
+description = "Small invoicing and operations service"
+requires-python = ">=3.7"
