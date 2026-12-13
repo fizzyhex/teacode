@@ -423,23 +423,28 @@ impl TeaCodeApp {
             let levels = m.reasoning_levels();
             if !levels.is_empty() {
                 let chips = div().flex().flex_wrap().gap(px(4.)).children(levels.into_iter().map(|l| {
-                    let default = l == m.default_reasoning;
                     div()
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(scale::RADIUS_SM))
                         .border_1()
                         .text_size(px(10.5))
-                        .font_weight(if default { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                        .when(default, |d| {
-                            d.bg(pill_bg(colors::ACCENT_AMBER()))
-                                .border_color(tint(colors::ACCENT_AMBER(), 0.35))
-                                .text_color(colors::ACCENT_AMBER())
-                        })
-                        .when(!default, |d| d.border_color(colors::BORDER_SUBTLE()).text_color(colors::TEXT_MUTED()))
+                        .border_color(colors::BORDER_SUBTLE())
+                        .text_color(colors::TEXT_MUTED())
                         .child(l.label())
                 }));
-                facts.push(row("Reasoning", chips.into_any_element()));
+                // The model's default shows on hovering the label, so no level looks like the one in use.
+                let hint = format!("Default: {}", m.default_reasoning.label());
+                facts.push(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(label("Reasoning").id("profile-reasoning-label").tooltip(tooltip(hint, None)))
+                        .child(div().flex_1().min_w_0().child(chips))
+                        .into_any_element(),
+                );
             }
             facts.push(row("Transport", text(m.transport.clone())));
             // Behaviour settings: the owner toggles them; others see the ones that are on.

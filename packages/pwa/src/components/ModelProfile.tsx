@@ -162,10 +162,12 @@ function NicknameEditor({ model }: { model: ModelInfo }) {
   );
 }
 
-function Fact({ label, children }: { label: string; children: ComponentChildren }) {
+function Fact({ label, hint, children }: { label: string; hint?: string; children: ComponentChildren }) {
   return (
     <div class="mp-fact">
-      <span class="mp-fact-label">{label}</span>
+      <span class={hint ? "mp-fact-label mp-fact-hint" : "mp-fact-label"} title={hint}>
+        {label}
+      </span>
       <span class="mp-fact-value">{children}</span>
     </div>
   );
@@ -268,14 +270,10 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
             </Fact>
           )}
           {levels.length > 0 && model && (
-            <Fact label="Reasoning">
+            <Fact label="Reasoning" hint={`Default: ${reasoningLabel(model.defaultReasoning)}`}>
               <span class="mp-levels">
                 {levels.map((lvl) => (
-                  <span
-                    key={lvl}
-                    class={lvl === model.defaultReasoning ? `effort-pill effort-pill-${lvl}` : "effort-pill mp-level"}
-                    title={lvl === model.defaultReasoning ? "Default" : undefined}
-                  >
+                  <span key={lvl} class="effort-pill mp-level">
                     {reasoningLabel(lvl)}
                   </span>
                 ))}
