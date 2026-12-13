@@ -27,7 +27,7 @@ import { PermissionBroker } from "./native/permissions.ts";
 import { OpenAICompatDiscovery } from "./openai-compat.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
-import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest, ThinkingReplay } from "./types.ts";
+import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest, ThinkingReplay, VendorEvent } from "./types.ts";
 
 export interface ModelRegistryOptions {
   enableAgyProbe?: boolean;
@@ -721,6 +721,46 @@ export class ModelRegistry {
     const adapter = this.steerAdapter(model);
     if (!adapter?.inject) return false;
     return adapter.inject(req);
+  }
+
+  private readonly vendorListeners = new Set<(event: VendorEvent) => void>();
+  private readonly vendorHooked = new WeakSet<ModelProviderAdapter>();
+
+  /** Adapters of vendor agents that report what they do outside teacode's turns. */
+  private vendorAdapters(): ModelProviderAdapter[] {
+    const all = new Set<ModelProviderAdapter>(this.customAdapters.values());
+    const claude = this.providers?.adapterFor("claude-code");
+    if (claude) all.add(claude);
+    return [...all];
+  }
+
+  /** What vendor agents do outside teacode's turns (see VendorEvent). */
+  onVendorEvent(listener: (event: VendorEvent) => void): () => void {
+    this.vendorListeners.add(listener);
+    for (const adapter of this.vendorAdapters()) {
+      if (!adapter.onVendorEvent || this.vendorHooked.has(adapter)) continue;
+      this.vendorHooked.add(adapter);
+      adapter.onVendorEvent((event) => {
+        for (const l of this.vendorListeners) l(event);
+      });
+    }
+    return () => this.vendorListeners.delete(listener);
+  }
+
+  /** Passes `text` to a vendor agent's running subagent: null when sent, else why not. */
+  async messageVendorAgent(sessionKey: string, agentId: string, text: string): Promise<string | null> {
+    for (const adapter of this.vendorAdapters()) {
+      const res = await adapter.messageAgent?.(sessionKey, agentId, text);
+      if (res !== undefined) return res;
+    }
+    return "That subagent's agent isn't running any more, so messages can't reach it.";
+  }
+
+  /** Stops a vendor agent's background work (one task, or all of `sessionKey`'s). */
+  async stopVendorTasks(sessionKey: string, toolUseId?: string): Promise<boolean> {
+    let any = false;
+    for (const adapter of this.vendorAdapters()) if (await adapter.stopTasks?.(sessionKey, toolUseId).catch(() => false)) any = true;
+    return any;
   }
 
   /**

@@ -348,6 +348,9 @@ export interface SubagentMeta {
   displayName?: string;
   effort?: ReasoningLevel;
   role?: AgentRole;
+  /** A vendor agent's own subagent, mirrored (see SubagentDetail.vendor). */
+  vendor?: "claude-code";
+  agentType?: string;
   prompt: string;
   status: SubagentStatus;
   responseWriteTipCompactionId?: string;
@@ -805,6 +808,8 @@ export class SessionStore {
         displayName: subMeta.displayName,
         effort: subMeta.effort,
         role: subMeta.role,
+        ...(subMeta.vendor ? { vendor: subMeta.vendor } : {}),
+        ...(subMeta.agentType ? { agentType: subMeta.agentType } : {}),
         prompt: subMeta.prompt,
         status: subMeta.status,
         createdAt: subMeta.createdAt,

@@ -33,7 +33,7 @@ import type {
   UserMessage,
 } from "@teacode/protocol";
 import { instanceLabel, isPeerSessionRef, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
-import { SessionStore, markTipSent, newSessionId, tipSentInWindow, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
+import { SessionStore, markTipSent, newSessionId, tipSentInWindow, type SessionLogEntry, type SessionMeta, type SubagentMeta, type UnreadPayload } from "../storage/session-store.ts";
 import { absoluteSessionsRoot, createLazyFolder, defaultSessionsRoot, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
@@ -62,7 +62,7 @@ import {
 } from "../models/modalities.ts";
 import { isLicensingModelRef, resolveLicensingTarget } from "../models/licensing.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
-import type { ResearchBackendKind, SignedThinking, ToolResultMedia } from "../models/types.ts";
+import type { ExternalToolChunk, ResearchBackendKind, SignedThinking, ToolResultMedia, VendorEvent } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
@@ -138,7 +138,7 @@ import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { maxTurnSteps, stepLimitMarker } from "./turn-steps.ts";
 import { TurnPerfMeter } from "./turn-perf.ts";
 import { OpenSections } from "./open-sections.ts";
-import { StepWriter } from "./step-writer.ts";
+import { StepWriter, type ExternalToolRun } from "./step-writer.ts";
 import { labelStepReplies } from "../storage/step-replies.ts";
 import { displayNameForModelId } from "../models/openai-compat.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
@@ -252,7 +252,32 @@ interface AgentLoopOptions {
   researchBackend?: ResearchBackendKind;
   /** Cleaned user prompt to pre-clear via the Licensing subagent before the main turn starts. */
   licensingPrompt?: string;
+  /** Show the turn a vendor agent started by itself (see VendorEvent "self_turn"): nothing is sent to it. */
+  vendorAttach?: boolean;
 }
+
+/** A vendor agent's own subagent (Claude Code's Agent tool), mirrored as a teacode subagent. */
+interface VendorAgentState {
+  /** The vendor's id for it (the Agent call's id). */
+  agentId: string;
+  sessionId: string;
+  /** The teacode agent whose vendor process runs it, and that process's turn key. */
+  ownerSubagentId?: string;
+  sessionKey: string;
+  taskId: string;
+  subagentId: string;
+  writer: StepWriter;
+  openSections: OpenSections;
+  model: ModelInfo;
+  /** The model it runs on, as the vendor names it (from its messages). */
+  modelName?: string;
+  turnId: string;
+  startedAt: string;
+  finished: boolean;
+}
+
+/** Sending into a Claude subagent that already ended. */
+const VENDOR_SUBAGENT_FINISHED = "This Claude subagent has finished, so messages can't reach it any more. Write to the main chat instead.";
 
 const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
 const MESSAGE_GONE = "That message no longer exists.";
@@ -366,7 +391,7 @@ export class SessionEngine {
   /** Bumped when something may be waiting for a key, so a turn ending in a race still picks it up. */
   private readonly keyGenerations = new Map<string, number>();
   /** Vendor tool runs of each running turn, for the interrupt note. */
-  private readonly turnTools = new Map<string, Map<string, { info: ToolRunInfo; finished: boolean }>>();
+  private readonly turnTools = new Map<string, Map<string, ExternalToolRun>>();
   /** The step streaming now, by turn key: a tool teacode runs for the agent ends the text before it. */
   private readonly stepWriters = new Map<string, StepWriter>();
   /**
@@ -410,6 +435,14 @@ export class SessionEngine {
   >();
   /** Each subagent's latest reply, by turn key, for `tc delegate --to`. */
   private readonly lastSubagentReplies = new Map<string, string>();
+  /** Turns vendor agents started by themselves that wait to be shown, by turn key. */
+  private readonly vendorTurns = new Map<string, { model: ModelInfo; count: number }>();
+  /** Vendor tool cards of earlier turns whose background work still runs, by tool id. */
+  private readonly vendorCarried = new Map<string, { sessionId: string; subagentId?: string; sessionKey: string; run: ExternalToolRun }>();
+  /** Vendor agents' own subagents, by the vendor's id for them. */
+  private readonly vendorAgents = new Map<string, VendorAgentState>();
+  /** Vendor events are handled one at a time, in the order they came. */
+  private vendorEventChain: Promise<void> = Promise.resolve();
   /** `tc switch --background`: models to answer the latest message too, in order, by session. */
   private readonly pendingSecondAnswers = new Map<string, { target: Mention; from: string; text: string }[]>();
 
@@ -471,6 +504,10 @@ export class SessionEngine {
     this.registry.providers?.onPromptSuggestion(({ sessionId, suggestion }) =>
       this.promptSuggestions.offer(sessionId, suggestion),
     );
+    // Vendor agents between teacode's turns: turns they start themselves, background work, their own subagents.
+    this.registry.onVendorEvent((event) => {
+      this.vendorEventChain = this.vendorEventChain.then(() => this.onVendorEvent(event)).catch(() => {});
+    });
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -1724,7 +1761,7 @@ export class SessionEngine {
       this.shells.getRunningCount(id),
       this.activeSubagents.get(id)?.size ?? 0,
       this.activeTurns.has(id),
-      (shellId) => this.shells.isRunning(shellId),
+      (shellId) => this.shells.isRunning(shellId) || this.vendorCarried.has(shellId),
     );
     if (!detail) return null;
     const findModel = (provider: string, modelId: string) => this.registry.findModel(provider, modelId);
@@ -1741,6 +1778,12 @@ export class SessionEngine {
       const subTurn = this.activeTurnInfo.get(`${id}:${sub.id}`);
       if (subTurn && !sub.turns.some((t) => t.id === subTurn.id)) {
         sub.turns.push({ ...subTurn });
+      }
+      if (sub.vendor && sub.status === "running") {
+        // A Claude subagent no Claude process runs any more (the daemon restarted): it ended there.
+        const live = [...this.vendorAgents.values()].find((a) => a.sessionId === id && a.subagentId === sub.id);
+        if (!live || live.finished) sub.status = "stopped";
+        else if (!sub.turns.some((t) => t.id === live.turnId)) sub.turns.push({ id: live.turnId, startedAt: live.startedAt });
       }
     }
     return detail;
@@ -1769,7 +1812,7 @@ export class SessionEngine {
     this.watcher.watchSession(id);
     const { interruptedTools, wasInFlight } = await this.store.recoverInterruptedSession(id, {
       activeTurn: this.activeTurns.has(id),
-      isShellRunning: (shellId) => this.shells.isRunning(shellId),
+      isShellRunning: (shellId) => this.shells.isRunning(shellId) || this.vendorCarried.has(shellId),
     });
     if (interruptedTools.length > 0) {
       const note = interruptedToolsNote(
@@ -2118,11 +2161,14 @@ export class SessionEngine {
     const { sessionId, subagentId } = opts;
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-    if (subagentId && !(await this.store.loadSubagentMeta(sessionId, subagentId))) {
+    const subMeta = subagentId ? await this.store.loadSubagentMeta(sessionId, subagentId) : null;
+    if (subagentId && !subMeta) {
       throw new Error("That subagent isn't part of this session.");
     }
     await this.schedules.ensureLoaded(sessionId);
     const author = opts.author ?? ownerAuthor();
+    // A vendor agent's own subagent: the message goes to it through its agent (no turn of teacode's).
+    if (subMeta?.vendor) return this.submitToVendorSubagent(opts, subMeta, author, sendPayload(opts));
     await this.enforceModelPolicy(opts, author);
     const payload = sendPayload(opts);
 
@@ -2278,7 +2324,17 @@ export class SessionEngine {
     this.interrupting.delete(key);
     this.pendingReadNotes.delete(key);
     this.schedules.setPaused(sessionId, subagentId, true);
-    return this.stopSession(sessionId, subagentId);
+    // A vendor agent's background work (its background commands and subagents) stops with it.
+    const vendorWork = this.hasVendorWork(key);
+    if (vendorWork) void this.registry.stopVendorTasks(key);
+    return this.stopSession(sessionId, subagentId) || vendorWork;
+  }
+
+  /** Whether the vendor agent of turn key `key` still has background work running. */
+  private hasVendorWork(key: string): boolean {
+    for (const a of this.vendorAgents.values()) if (!a.finished && a.sessionKey === key) return true;
+    for (const c of this.vendorCarried.values()) if (c.sessionKey === key) return true;
+    return false;
   }
 
   /** Someone sent a message, sent one now or resumed: whatever a stop held back may go again. */
@@ -2612,6 +2668,12 @@ export class SessionEngine {
       subagentId,
       async () => {
         if (await this.startTurn(sessionId, subagentId, undefined, undefined, decided)) return true;
+        // A turn the vendor agent started by itself while this one ran.
+        if (this.vendorTurns.has(key)) {
+          decided();
+          await this.runVendorTurn(sessionId, subagentId);
+          return true;
+        }
         const item = this.schedules.takeNextTurnEnd(sessionId, subagentId);
         if (!item) return false;
         await this.startTurn(
@@ -3823,7 +3885,8 @@ export class SessionEngine {
         // Unread messages join the turn here, before the log is read for this
         // step. Ones sent without follow-up only at its start, never mid-turn;
         // steer-only ones steer only mid-turn (at its start they are notes).
-        const unreadRunOpts = !this.stoppedKeys.has(turnKey)
+        // A turn the vendor agent started itself reads nothing: what waits starts the next turn.
+        const unreadRunOpts = !this.stoppedKeys.has(turnKey) && !opts.vendorAttach
           ? await this.readUnread(sessionId, opts.subagentId, { scope: iter === 0 ? "all" : "followUp", inTurn: iter > 0 })
           : null;
         if (effectiveRole !== "licensing" && unreadRunOpts?.licensingPrompt) {
@@ -3933,6 +3996,7 @@ export class SessionEngine {
           ...(prose !== undefined ? { prose } : {}),
           signal: abortController.signal,
           ...(memoryOn ? { memory: true } : {}),
+          ...(opts.vendorAttach ? { attach: true } : {}),
         });
         // An interrupt (send now) lets a vendor agent wind down, so it is idle
         // before the next turn starts; a stop ends the stream at once.
@@ -3992,7 +4056,7 @@ export class SessionEngine {
               arguments: chunk.arguments,
             });
           } else if (chunk.type === "external_tool_update") {
-            await writer.externalTool(chunk);
+            await writer.externalTool(this.withVendorAgentPath(chunk));
           } else if (chunk.type === "compaction") {
             // The vendor agent compacted its own context mid-turn: mark it in the transcript.
             if (!opts.subagentId) await this.compactor.recordVendor(sessionId, resolved.model, chunk).catch(() => {});
@@ -4349,11 +4413,21 @@ export class SessionEngine {
       this.activeTurnInfo.delete(turnKey);
       // "Just this turn" network answers end with the session's last running turn.
       this.sandbox.onTurnEnded(sessionId);
+      // Background work of a vendor agent (a background command, a background
+      // subagent's card) runs on after the turn: its card is finished when the
+      // work ends (see onVendorEvent "tool").
+      for (const ext of this.turnTools.get(turnKey)?.values() ?? []) {
+        if (ext.finished) continue;
+        const agent = this.vendorAgents.get(ext.info.id);
+        if (ext.info.status === "backgrounded" || (agent && !agent.finished)) {
+          this.vendorCarried.set(ext.info.id, { sessionId, subagentId: opts.subagentId, sessionKey: turnKey, run: ext });
+        }
+      }
       // A vendor tool still open when its turn was stopped or interrupted never
       // got an ending from the agent: it was interrupted, not left running.
       if (abortController.signal.aborted) {
         for (const ext of this.turnTools.get(turnKey)?.values() ?? []) {
-          if (ext.finished) continue;
+          if (ext.finished || this.vendorCarried.has(ext.info.id)) continue;
           ext.finished = true;
           ext.info = { ...ext.info, status: "interrupted", exitCode: undefined, finishedAt: new Date().toISOString() };
           await this.store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, opts.subagentId).catch(() => {});
@@ -4909,6 +4983,12 @@ export class SessionEngine {
     // The agent stopping its own shell (`tc stop`, a cancelled MCP call) needs no note about it.
     const stopped = this.shells.killShell(sessionId, toolId, { quiet: opts.byAgent });
     if (stopped) void this.emitSessionUpdated(sessionId);
+    // A vendor agent's background command: its agent stops the task, and the card ends when it has.
+    const carried = this.vendorCarried.get(toolId);
+    if (!stopped && carried?.sessionId === sessionId) {
+      void this.registry.stopVendorTasks(carried.sessionKey, toolId);
+      return { stopped: true };
+    }
     return { stopped };
   }
 
@@ -4938,6 +5018,313 @@ export class SessionEngine {
     return { stopped: anyStopped };
   }
 
+  // --- Vendor agents between turns ---------------------------------------------
+
+  private async onVendorEvent(event: VendorEvent): Promise<void> {
+    const key = scheduleKey(event.sessionId, event.subagentId);
+    switch (event.type) {
+      case "self_turn": {
+        const waiting = this.vendorTurns.get(key);
+        this.vendorTurns.set(key, { model: event.model, count: (waiting?.count ?? 0) + 1 });
+        this.bump(key);
+        // As teacode's own background commands do: the agent wakes, here by itself.
+        if (!this.isBusy(key) && !this.shuttingDown) {
+          void this.holdTurn(event.sessionId, event.subagentId, () => this.runVendorTurn(event.sessionId, event.subagentId)).catch(() => {});
+        }
+        return;
+      }
+      case "self_turn_taken":
+        this.takeVendorTurn(key);
+        return;
+      case "tool":
+        await this.updateCarriedTool(event.sessionId, event.subagentId, event.chunk);
+        return;
+      case "agent_started":
+        await this.startVendorAgent(event);
+        return;
+      case "agent_output": {
+        const agent = this.vendorAgents.get(event.agentId);
+        if (!agent || agent.finished) return;
+        if (event.model && event.model !== agent.modelName) await this.noteVendorAgentModel(agent, event.model);
+        const chunk = event.chunk;
+        if (chunk.type === "text_delta") await agent.writer.textDelta(chunk.delta);
+        else if (chunk.type === "text_break") await agent.writer.closeText();
+        else if (chunk.type === "external_tool_update") await agent.writer.externalTool(this.withVendorAgentPath(chunk));
+        return;
+      }
+      case "agent_finished": {
+        const agent = this.vendorAgents.get(event.agentId);
+        if (agent) await this.finishVendorAgent(agent, event.status, { error: event.error });
+        return;
+      }
+    }
+  }
+
+  /** One waiting self-started turn is spoken for (shown now, or taken by a message). */
+  private takeVendorTurn(key: string): ModelInfo | null {
+    const waiting = this.vendorTurns.get(key);
+    if (!waiting) return null;
+    if (waiting.count <= 1) this.vendorTurns.delete(key);
+    else waiting.count--;
+    return waiting.model;
+  }
+
+  /** Show a turn the vendor agent started by itself (the key must be held), as a woken turn. */
+  private async runVendorTurn(sessionId: string, subagentId: string | undefined): Promise<boolean> {
+    const model = this.takeVendorTurn(scheduleKey(sessionId, subagentId));
+    if (!model) return false;
+    await this.runTurn(sessionId, subagentId, { overrideModel: model, vendorAttach: true });
+    return true;
+  }
+
+  /** A vendor card whose subagent is mirrored opens that subagent's tab (`path`, as a delegate card's). */
+  private withVendorAgentPath(chunk: ExternalToolChunk): ExternalToolChunk {
+    if (chunk.path) return chunk;
+    const agent = this.vendorAgents.get(chunk.id);
+    return agent ? { ...chunk, path: agent.subagentId } : chunk;
+  }
+
+  /** A card of an earlier turn whose background work ended (or changed). */
+  private async updateCarriedTool(sessionId: string, subagentId: string | undefined, chunk: ExternalToolChunk): Promise<void> {
+    const carried = this.vendorCarried.get(chunk.id);
+    if (!carried || carried.sessionId !== sessionId) return;
+    const writer = new StepWriter({
+      store: this.store,
+      emit: (e) => this.emit(e),
+      openSections: new OpenSections(),
+      sessionId,
+      subagentId,
+      author: { agent: "", provider: "", model: "", label: "" },
+    });
+    writer.tools.set(chunk.id, carried.run);
+    await writer.externalTool(this.withVendorAgentPath(chunk));
+    if (carried.run.finished) this.vendorCarried.delete(chunk.id);
+    void this.emitSessionUpdated(sessionId);
+  }
+
+  /** The tool card of a vendor subagent's call, if the turn (or an earlier one) has it. */
+  private vendorCardOf(sessionId: string, ownerSubagentId: string | undefined, toolId: string): ExternalToolRun | undefined {
+    return this.turnTools.get(scheduleKey(sessionId, ownerSubagentId))?.get(toolId) ?? this.vendorCarried.get(toolId)?.run;
+  }
+
+  /**
+   * A vendor agent started a subagent of its own: it becomes a teacode
+   * subagent (its own tab, like `tc delegate`'s), and the agent's card for it opens that tab.
+   */
+  private async startVendorAgent(event: Extract<VendorEvent, { type: "agent_started" }>): Promise<void> {
+    if (this.vendorAgents.has(event.agentId)) return;
+    const { sessionId } = event;
+    if (!(await this.store.loadMeta(sessionId))) return;
+    const parent = event.parentTaskId
+      ? [...this.vendorAgents.values()].find((a) => a.sessionId === sessionId && a.taskId === event.parentTaskId)
+      : undefined;
+    const parentSubagentId = parent?.subagentId ?? event.subagentId;
+    const subagentId = randomUUID().slice(0, 6);
+    await this.store.createSubagentDir(sessionId, subagentId);
+    const firstLine = event.title.split(/\r?\n/)[0]?.trim() || "Subagent";
+    const title = firstLine.length > 44 ? `${firstLine.slice(0, 42)}…` : firstLine;
+    const modelFull = `${event.model.provider}/${event.model.id}`;
+    const now = new Date().toISOString();
+    await this.store.saveSubagentMeta({
+      id: subagentId,
+      sessionId,
+      parentSubagentId,
+      title,
+      model: modelFull,
+      displayName: event.model.displayName,
+      vendor: "claude-code",
+      ...(event.agentType ? { agentType: event.agentType } : {}),
+      prompt: event.prompt,
+      status: "running",
+      createdAt: now,
+    });
+    let subs = this.activeSubagents.get(sessionId);
+    if (!subs) {
+      subs = new Set();
+      this.activeSubagents.set(sessionId, subs);
+    }
+    subs.add(subagentId);
+    const openSections = new OpenSections();
+    const agent: VendorAgentState = {
+      agentId: event.agentId,
+      sessionId,
+      ownerSubagentId: event.subagentId,
+      sessionKey: event.sessionKey,
+      taskId: event.taskId,
+      subagentId,
+      openSections,
+      writer: new StepWriter({
+        store: this.store,
+        emit: (e) => this.emit(e),
+        openSections,
+        sessionId,
+        subagentId,
+        author: sectionAuthorOf({ model: event.model, reasoning: event.model.defaultReasoning }),
+      }),
+      model: event.model,
+      turnId: randomUUID().slice(0, 8),
+      startedAt: now,
+      finished: false,
+    };
+    this.vendorAgents.set(event.agentId, agent);
+    this.emit({
+      type: "subagent.spawned",
+      sessionId,
+      subagentId,
+      parentSubagentId,
+      title,
+      model: modelFull,
+      displayName: event.model.displayName,
+      prompt: event.prompt,
+      createdAt: now,
+      vendor: "claude-code",
+      ...(event.agentType ? { agentType: event.agentType } : {}),
+    });
+    if (event.prompt) {
+      const promptEntry = await this.store.appendLog(sessionId, { type: "user", text: event.prompt, mentions: [], sender: "parent" }, subagentId);
+      this.emit({
+        type: "user.message",
+        sessionId,
+        subagentId,
+        message: { id: promptEntry.id, text: event.prompt, mentions: [], timestamp: promptEntry.timestamp, sender: "parent" },
+      });
+    }
+    this.emit({
+      type: "turn.started",
+      sessionId,
+      turnId: agent.turnId,
+      agent: event.model.agentAlias,
+      model: modelFull,
+      startedAt: now,
+      subagentId,
+    });
+    // The agent's card for it (already written, or still to come: see withVendorAgentPath) opens its tab.
+    const card = this.vendorCardOf(sessionId, event.subagentId, event.agentId);
+    if (card && card.info.path !== subagentId) {
+      card.info = { ...card.info, path: subagentId };
+      await this.store.appendLog(sessionId, { type: "tool_state", tool: card.info }, event.subagentId);
+      this.emit({ type: "tool.started", sessionId, tool: card.info, subagentId: event.subagentId });
+    }
+    void this.emitSessionUpdated(sessionId);
+  }
+
+  /** The vendor named the model its subagent runs on. */
+  private async noteVendorAgentModel(agent: VendorAgentState, modelName: string): Promise<void> {
+    agent.modelName = modelName;
+    const meta = await this.store.loadSubagentMeta(agent.sessionId, agent.subagentId);
+    if (!meta) return;
+    meta.model = `${agent.model.provider}/${modelName}`;
+    meta.displayName = modelName;
+    await this.store.saveSubagentMeta(meta);
+    void this.emitSessionUpdated(agent.sessionId);
+  }
+
+  /** A vendor subagent ended (or was stopped): its turn, status and tab, once. */
+  private async finishVendorAgent(
+    agent: VendorAgentState,
+    status: "completed" | "failed" | "stopped",
+    opts: { error?: string; closedByUser?: boolean } = {},
+  ): Promise<void> {
+    if (agent.finished) return;
+    agent.finished = true;
+    const { sessionId, subagentId } = agent;
+    await agent.writer.closeText().catch(() => {});
+    for (const { target, text } of agent.openSections.take()) {
+      const section = await this.store.writeSection(sessionId, text, { author: sectionAuthorOf({ model: agent.model, reasoning: agent.model.defaultReasoning }), subagentId, preallocated: target }).catch(() => null);
+      if (section) this.emit({ type: "section.updated", sessionId, section });
+    }
+    const last = agent.writer.last;
+    const modelFull = `${agent.model.provider}/${agent.modelName ?? agent.model.id}`;
+    if (agent.writer.written.length > 0) {
+      const ids = agent.writer.sectionIds;
+      await this.store.appendLog(
+        sessionId,
+        {
+          type: "assistant",
+          agent: agent.model.agentAlias,
+          model: modelFull,
+          text: agent.writer.text,
+          sectionId: last?.section.id,
+          ...(ids.length > 1 ? { sectionIds: ids } : {}),
+        },
+        subagentId,
+      ).catch(() => {});
+    }
+    const finishedAt = new Date().toISOString();
+    const durationMs = Math.max(0, Date.parse(finishedAt) - Date.parse(agent.startedAt));
+    const error = status === "failed" ? (opts.error ?? "The subagent failed.") : undefined;
+    await this.store
+      .appendLog(sessionId, { type: "turn", turnId: agent.turnId, startedAt: agent.startedAt, finishedAt, durationMs, model: modelFull, ...(error ? { error } : {}) }, subagentId)
+      .catch(() => {});
+    const meta = await this.store.loadSubagentMeta(sessionId, subagentId);
+    if (meta) {
+      meta.status = status;
+      meta.finishedAt = finishedAt;
+      await this.store.saveSubagentMeta(meta);
+    }
+    this.activeSubagents.get(sessionId)?.delete(subagentId);
+    this.emit({
+      type: "turn.finished",
+      sessionId,
+      turnId: agent.turnId,
+      model: modelFull,
+      startedAt: agent.startedAt,
+      finishedAt,
+      durationMs,
+      stopped: status === "stopped",
+      ...(error ? { error } : {}),
+      subagentId,
+    });
+    this.emit({
+      type: "subagent.finished",
+      sessionId,
+      subagentId,
+      summary: last?.text ?? "",
+      ...(status === "stopped" ? { stopped: true } : {}),
+      ...(opts.closedByUser ? { closedByUser: true } : {}),
+      ...(error ? { error } : {}),
+    });
+    void this.emitSessionUpdated(sessionId);
+  }
+
+  /**
+   * A message typed in a vendor subagent's tab goes to that subagent while it
+   * runs (through its agent: see ModelProviderAdapter.messageAgent); once it
+   * has finished it is refused.
+   */
+  private async submitToVendorSubagent(
+    opts: ChatSendOptions,
+    meta: SubagentMeta,
+    author: Author,
+    payload: ChatSendPayload,
+  ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const { sessionId } = opts;
+    const subagentId = meta.id;
+    if (opts.steerOnly || opts.friendGate) throw new SteerRefusedError("subagent");
+    if (opts.schedule || opts.noFollowUp) {
+      throw new Error("A message to a Claude subagent goes to it right away: it can't be scheduled or held back.");
+    }
+    if (payload.attachments?.length) throw new Error("Pictures and files can't be passed on to a Claude subagent: send them in the main chat.");
+    const agent = [...this.vendorAgents.values()].find((a) => a.sessionId === sessionId && a.subagentId === subagentId);
+    if (!agent || agent.finished || meta.status !== "running") throw new Error(VENDOR_SUBAGENT_FINISHED);
+    const refused = await this.registry.messageVendorAgent(agent.sessionKey, agent.agentId, payload.text);
+    if (refused) throw new Error(refused);
+    // Its text so far is a reply of its own, before the message.
+    await agent.writer.closeText().catch(() => {});
+    const entry = await this.store.appendLog(
+      sessionId,
+      { type: "user", text: payload.text, mentions: payload.mentions ?? [], sender: "user", author },
+      subagentId,
+    );
+    this.emit({
+      type: "user.message",
+      sessionId,
+      subagentId,
+      message: { id: entry.id, text: payload.text, mentions: payload.mentions ?? [], timestamp: entry.timestamp, sender: "user", author },
+    });
+    return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
+  }
+
   /** One subagent of closeSubagent: `wasRunning` if its turn ran, `stopped` if anything of it did. */
   private async stopOneSubagent(
     sessionId: string,
@@ -4947,6 +5334,14 @@ export class SessionEngine {
     const turnAborted = this.stopSession(sessionId, subagentId);
     const shellsKilled = this.shells.killSessionShells(sessionId, subagentId) > 0;
     const meta = await this.store.loadSubagentMeta(sessionId, subagentId);
+    if (meta?.vendor) {
+      // A vendor agent's own subagent: its agent stops the task (and hears it ended, from its own notice).
+      const agent = [...this.vendorAgents.values()].find((a) => a.sessionId === sessionId && a.subagentId === subagentId);
+      if (!agent || agent.finished) return { wasRunning: false, stopped: false };
+      void this.registry.stopVendorTasks(agent.sessionKey, agent.agentId);
+      await this.finishVendorAgent(agent, "stopped", { closedByUser: true });
+      return { wasRunning: false, stopped: true };
+    }
     // A finished subagent keeps its status; only its leftover shells go.
     const wasRunning = turnAborted || meta?.status === "running";
     if (wasRunning) {

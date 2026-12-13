@@ -399,6 +399,11 @@ export class ChunkQueue {
     return this.done;
   }
 
+  /** The chunks waiting to be drained, taken out (a turn handed to another queue). */
+  take(): StreamChunk[] {
+    return this.items.splice(0);
+  }
+
   async *drain(): AsyncIterable<StreamChunk> {
     while (true) {
       while (this.items.length > 0) yield this.items.shift()!;

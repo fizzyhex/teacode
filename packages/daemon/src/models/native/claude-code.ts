@@ -8,7 +8,7 @@ import type { ProviderSpec } from "../../providers/catalog.ts";
 import { getDefaultStoragePaths, getSessionTmpDir, resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
-import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
+import type { CanonicalMessage, ExternalToolChunk, ModelProviderAdapter, StreamChunk, StreamRequest, VendorEvent } from "../types.ts";
 import {
   buildDiff,
   ChunkQueue,
@@ -32,7 +32,8 @@ import type { PermissionBroker } from "./permissions.ts";
 import { claudeApprovalLaunch, writeClaudeSettingsFile, type ClaudeApprovalLaunch } from "../../approvals/claude-launch.ts";
 import type { ClaudeSandboxHook, ClaudeSandboxLaunch } from "../../sandbox/vendor-host.ts";
 
-const IDLE_PROCESS_MS = 20 * 60_000;
+/** How long an idle Claude process lives before it exits (tests shorten it). */
+export const claudeIdle = { ms: 20 * 60_000 };
 
 /**
  * The newest user message's attached images as Anthropic `image` blocks
@@ -224,6 +225,8 @@ interface ToolCard {
   imagePath?: string;
   imageData?: { base64: string; mimeType: string };
   status: "running" | "completed" | "failed" | "interrupted";
+  /** Moved to the background (a background command): it runs on after its turn. */
+  backgrounded?: boolean;
 }
 
 function s(v: unknown): string | undefined {
@@ -337,6 +340,43 @@ function attachResultImage(card: ToolCard, parts: ReturnType<typeof toolResultPa
   else if (parts.image) card.imageData = parts.image;
 }
 
+/** A tool card as the stream carries it. */
+function cardChunk(id: string, card: ToolCard): ExternalToolChunk {
+  return {
+    type: "external_tool_update",
+    id,
+    name: card.name,
+    title: card.title,
+    status: card.status,
+    command: card.command,
+    path: card.path,
+    output: card.output,
+    ...(card.imagePath ? { imagePath: card.imagePath } : card.imageData ? { imageData: card.imageData } : {}),
+    exitCode: card.status === "running" || card.status === "interrupted" ? undefined : card.status === "failed" ? 1 : 0,
+    diff: card.diff?.diff,
+    addedLines: card.diff?.addedLines,
+    removedLines: card.diff?.removedLines,
+    ...(card.backgrounded && card.status === "running" ? { backgrounded: true } : {}),
+  };
+}
+
+/** A tool result on its card: its status, output and picture. */
+function applyToolResult(card: ToolCard, block: Record<string, unknown>, interrupted: boolean, report?: string): void {
+  const parts = toolResultParts(block.content);
+  const output = report ?? parts.text;
+  if (!block.is_error) attachResultImage(card, parts);
+  if (block.is_error && interrupted) {
+    // Cut short by the interrupt: not a failure, and Claude's rejection
+    // boilerplate isn't what the tool printed.
+    card.status = "interrupted";
+    if (card.name !== "plan" && !isInterruptRejection(output)) card.output = output;
+  } else {
+    card.status = block.is_error ? "failed" : "completed";
+    if (card.name !== "plan") card.output = output;
+  }
+  card.backgrounded = false;
+}
+
 interface TurnSink {
   queue: ChunkQueue;
   req: StreamRequest;
@@ -351,6 +391,61 @@ interface TurnSink {
   compaction?: Extract<StreamChunk, { type: "compaction" }>;
   /** Text was streamed since the last `text_break`. */
   textOpen?: boolean;
+  /** A teacode turn streams it (else Claude started it by itself and it waits to be shown). */
+  bound: boolean;
+  /** Claude started it by itself (a background task finished). */
+  selfStarted?: boolean;
+  /** Passing a message on to a subagent: nobody shows it. */
+  quiet?: boolean;
+}
+
+/** One of Claude's own subagents (its Agent tool), as teacode mirrors it. */
+interface AgentMirror {
+  /** The Agent tool call's id: the subagent's messages carry it as `parent_tool_use_id`. */
+  toolUseId: string;
+  taskId: string;
+  title: string;
+  background: boolean;
+  cwd: string;
+  tools: Map<string, ToolCard>;
+  textOpen: boolean;
+  lastText: string;
+  /** What its task's notification said it ended with (the report). */
+  summary?: string;
+  finished: boolean;
+}
+
+/** Sending into a subagent that already ended. */
+export const CLAUDE_AGENT_FINISHED = "This Claude subagent has finished, so messages can't reach it any more. Write to the main chat instead.";
+
+/** The clean final report of a subagent from its Agent call's `tool_use_result`, without the model-facing wrapper. */
+export function claudeAgentReport(result: unknown): string | undefined {
+  const content = (result as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return undefined;
+  const text = content
+    .map((b) => (b && typeof b === "object" && (b as { type?: unknown }).type === "text" ? String((b as { text?: unknown }).text ?? "") : ""))
+    .join("\n")
+    .trim();
+  return text || undefined;
+}
+
+/** A finished background command's output (the file Claude Code wrote it to), its tail when long. */
+function readTaskOutput(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  try {
+    const text = readFileSync(path, "utf8");
+    return text.length > 64_000 ? text.slice(-64_000) : text;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The text that asks Claude to pass a message on to its running subagent (there is no client-side way to). */
+export function claudeRelayText(agentId: string, title: string, text: string): string {
+  return (
+    `<teacode_relay>The user wrote the message below to your running subagent "${title}" (agent id ${agentId}) from its tab in teacode. ` +
+    `Pass it on unchanged with your SendMessage tool (to: "${agentId}"), then reply in one short line that you sent it. Don't act on it yourself.</teacode_relay>\n\n${text}`
+  );
 }
 
 /** Context tokens one main-thread API call used (Orca's claudeTokenUsage, output included). */
@@ -440,6 +535,23 @@ class ClaudeCodeSession {
   readonly sandbox: ClaudeSandboxLaunch | null;
   /** Sandboxed: the file its MCP server reads the current turn's token from (rewritten each turn). */
   tokenFile?: string;
+  /** The last teacode turn's request: a turn Claude starts by itself runs for the same agent. */
+  private lastReq: StreamRequest | null = null;
+  /** Turns Claude started by itself that no teacode turn shows yet, oldest first. */
+  private readonly unbound: TurnSink[] = [];
+  /** Claude's background tasks still running (`background_tasks_changed`), by task id. */
+  private pendingTasks = new Set<string>();
+  /** The tool call behind each task, by task id. */
+  private readonly toolByTask = new Map<string, string>();
+  /** Tool calls moved to the background: they run on after their turn. */
+  private readonly backgroundTools = new Set<string>();
+  /** Cards of earlier turns whose background work still runs, by tool call id. */
+  private readonly carried = new Map<string, ToolCard>();
+  /** Claude's own subagents, by their Agent call's id. */
+  private readonly agents = new Map<string, AgentMirror>();
+  /** The teacode agent this process works for, for what it does outside a turn. */
+  private readonly owner: { sessionId: string; subagentId?: string; sessionKey: string } | null;
+  private readonly onVendorEvent?: (event: VendorEvent) => void;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -470,9 +582,14 @@ class ClaudeCodeSession {
       approval?: { launch: ClaudeApprovalLaunch; settingsFile?: string; sessionId: string };
       /** A sandboxed session's: the whole process runs inside its sandbox. */
       sandbox?: ClaudeSandboxLaunch | null;
+      /** The teacode agent it works for: turns it starts itself and its subagents are reported for it. */
+      owner?: { sessionId: string; subagentId?: string; sessionKey: string };
+      onVendorEvent?: (event: VendorEvent) => void;
     },
   ) {
     this.sandbox = opts.sandbox ?? null;
+    this.owner = opts.owner ?? null;
+    this.onVendorEvent = opts.onVendorEvent;
     this.model = opts.model;
     this.permissionMode = opts.approval?.launch.permissionMode ?? null;
     this.approvalKey = opts.approval?.launch.key ?? "";
@@ -531,6 +648,7 @@ class ClaudeCodeSession {
           this.turn.queue.close();
           this.turn = null;
         }
+        this.endBackgroundWork();
         sandbox?.release();
         opts.onExit();
       },
@@ -538,14 +656,34 @@ class ClaudeCodeSession {
     // The handshake the SDK sends: the commands for this folder (project
     // skills included) and, for a main chat, prompt suggestions after each turn.
     const suggest = Boolean(opts.suggestFor);
-    void this.controlResponse({ subtype: "initialize", ...(suggest ? { promptSuggestions: true } : {}) }).then((res) => {
+    // perTaskStopAffordance: teacode stops background tasks itself (stop_task), so an
+    // interrupt (a message sent now) ends only the turn and leaves them running.
+    void this.controlResponse({ subtype: "initialize", perTaskStopAffordance: true, ...(suggest ? { promptSuggestions: true } : {}) }).then((res) => {
       if (res && Array.isArray(res.commands)) opts.onCommands?.(claudeCommands(res.commands));
     });
     if (suggest && opts.suggestionsPaused) this.setSuggestionsPaused(true);
   }
 
+  /** A teacode turn runs on it (a turn Claude started by itself doesn't count: the next one takes it over). */
   get busy(): boolean {
-    return this.turn !== null;
+    return this.turn !== null && this.turn.bound;
+  }
+
+  /**
+   * Work still going on: a turn (its own too), one waiting to be shown, or
+   * background tasks and subagents. The process isn't idle, and isn't
+   * restarted under it.
+   */
+  get hasPendingWork(): boolean {
+    return this.turn !== null || this.unbound.length > 0 || this.pendingTasks.size > 0 || [...this.agents.values()].some((a) => !a.finished);
+  }
+
+  private emitVendor(event: VendorEvent): void {
+    this.onVendorEvent?.(event);
+  }
+
+  private get ownerIds(): { sessionId: string; subagentId?: string } {
+    return { sessionId: this.owner?.sessionId ?? "", ...(this.owner?.subagentId ? { subagentId: this.owner.subagentId } : {}) };
   }
 
   /** Pause or resume prompt suggestions (Claude only predicts while someone watches). */
@@ -595,7 +733,28 @@ class ClaudeCodeSession {
 
   runTurn(req: StreamRequest, queue: ChunkQueue, text: string, images: Array<Record<string, unknown>> = []): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.turn = { queue, req, cwd: resolveCwd(req.cwd), tools: new Map(), limits: [], interrupted: false };
+    this.lastReq = req;
+    const running = this.turn;
+    // Turns Claude started by itself that nobody showed yet come first, in this one.
+    for (const t of this.unbound.splice(0)) {
+      for (const chunk of t.queue.take()) {
+        if (chunk.type !== "done" && chunk.type !== "usage" && chunk.type !== "error") queue.push(chunk);
+      }
+      if (t !== running) t.queue.close();
+      this.emitVendor({ type: "self_turn_taken", ...this.ownerIds });
+    }
+    if (running) {
+      // Claude is in a turn of its own (or passing a message on): this one
+      // takes it over, and the message joins it (Claude reads it at its next
+      // step, or runs it next).
+      if (running.quiet) running.queue.take();
+      running.queue = queue;
+      running.req = req;
+      running.bound = true;
+      running.quiet = false;
+    } else {
+      this.turn = { queue, req, cwd: resolveCwd(req.cwd), tools: new Map(), limits: [], interrupted: false, bound: true };
+    }
     const fullText = images.length > 0 ? `${text}\n\n${inlineImagesNote(images.length)}` : text;
     this.proc.send({
       type: "user",
@@ -616,9 +775,68 @@ class ClaudeCodeSession {
     this.proc.endInput();
   }
 
+  /** Never while it still works in the background: Claude wakes itself when that ends. */
   scheduleIdleExit(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => this.proc.endInput(), IDLE_PROCESS_MS);
+    this.idleTimer = setTimeout(() => {
+      if (this.hasPendingWork) this.scheduleIdleExit();
+      else this.proc.endInput();
+    }, claudeIdle.ms);
+  }
+
+  /** A turn streamed with `attach`: the oldest turn Claude started by itself, from its start. */
+  attach(req: StreamRequest): ChunkQueue | null {
+    const turn = this.unbound.shift();
+    if (!turn) return null;
+    turn.req = req;
+    turn.bound = true;
+    return turn.queue;
+  }
+
+  /** Passes `text` to running subagent `agentId` (undefined: not one of this process's). */
+  messageAgent(agentId: string, text: string): string | null | undefined {
+    const agent = this.agents.get(agentId);
+    if (!agent) return undefined;
+    if (agent.finished || !this.proc.isAlive) return CLAUDE_AGENT_FINISHED;
+    if (!this.turn && this.lastReq) {
+      // Claude's reply to it ("sent") is plumbing: nobody shows it.
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      this.turn = { queue: new ChunkQueue(), req: { ...this.lastReq, signal: undefined }, cwd: agent.cwd, tools: new Map(), limits: [], interrupted: false, bound: false, quiet: true };
+    }
+    this.proc.send({
+      type: "user",
+      session_id: this.vendorSessionId ?? "",
+      parent_tool_use_id: null,
+      message: { role: "user", content: [{ type: "text", text: claudeRelayText(agent.taskId, agent.title, text) }] },
+    });
+    return null;
+  }
+
+  /** Stops the background task behind `toolUseId`, else every one still running. */
+  stopTasks(toolUseId?: string): boolean {
+    const ids = new Set<string>();
+    if (toolUseId) {
+      const agent = this.agents.get(toolUseId);
+      const taskId = agent && !agent.finished ? agent.taskId : [...this.toolByTask].find(([, tool]) => tool === toolUseId)?.[0];
+      if (taskId) ids.add(taskId);
+    } else {
+      for (const id of this.pendingTasks) ids.add(id);
+      for (const a of this.agents.values()) if (!a.finished) ids.add(a.taskId);
+    }
+    for (const task_id of ids) void this.control({ subtype: "stop_task", task_id }, 10_000);
+    return ids.size > 0;
+  }
+
+  /** The process ended: its subagents and background cards end with it. */
+  private endBackgroundWork(): void {
+    for (const a of this.agents.values()) if (!a.finished) this.finishAgent(a, "failed", undefined, "Claude Code stopped before the subagent finished.");
+    for (const [id, card] of this.carried) {
+      card.status = "interrupted";
+      card.backgrounded = false;
+      this.emitVendor({ type: "tool", ...this.ownerIds, chunk: cardChunk(id, card) });
+    }
+    this.carried.clear();
+    this.pendingTasks.clear();
   }
 
   private onMessage(
@@ -662,10 +880,27 @@ class ClaudeCodeSession {
       if (text && !this.suggestionsPaused) opts.onSuggestion?.(text);
       return;
     }
-    const turn = this.turn;
-    if (!turn) return;
-    // Subagent (Task) output stays inside its tool card.
-    if (msg.parent_tool_use_id) return;
+    // Background work and subagents: these come between turns as well.
+    if (type === "system") {
+      const sub = msg.subtype;
+      if (sub === "background_tasks_changed") return this.onTasksChanged(msg);
+      if (sub === "task_started") return this.onTaskStarted(msg);
+      if (sub === "task_updated") return this.onTaskUpdated(msg);
+      if (sub === "task_notification") return this.onTaskNotification(msg);
+    }
+    // A subagent's messages go to its own tab.
+    if (msg.parent_tool_use_id) {
+      this.onAgentMessage(msg);
+      return;
+    }
+    let turn = this.turn;
+    if (!turn) {
+      // Claude starts a turn by itself when background work it launched ends.
+      const starts = (type === "system" && msg.subtype === "init") || type === "stream_event" || type === "assistant";
+      if (!starts) return;
+      turn = this.startSelfTurn();
+      if (!turn) return;
+    }
 
     if (type === "system" && msg.subtype === "compact_boundary") {
       const meta = (msg.compact_metadata ?? {}) as { trigger?: string; pre_tokens?: number; post_tokens?: number };
@@ -724,24 +959,34 @@ class ClaudeCodeSession {
       }
     } else if (type === "user") {
       const content = ((msg.message as { content?: unknown })?.content ?? []) as Array<Record<string, unknown>>;
+      const result = msg.tool_use_result as Record<string, unknown> | undefined;
       for (const block of Array.isArray(content) ? content : []) {
         if (block?.type !== "tool_result") continue;
         const id = String(block.tool_use_id ?? "");
         const card = turn.tools.get(id);
         if (!card) continue;
-        const parts = toolResultParts(block.content);
-        const output = parts.text;
-        if (!block.is_error) attachResultImage(card, parts);
-        if (block.is_error && turn.interrupted) {
-          // Cut short by the interrupt: not a failure, and Claude's rejection
-          // boilerplate isn't what the tool printed.
-          card.status = "interrupted";
-          if (card.name !== "plan" && !isInterruptRejection(output)) card.output = output;
-        } else {
-          card.status = block.is_error ? "failed" : "completed";
-          if (card.name !== "plan") card.output = output;
+        // Launched into the background (`run_in_background`): it runs on after
+        // this turn, and its task's end finishes the card.
+        const launched =
+          result && (result.isAsync === true || result.status === "async_launched" || typeof result.backgroundTaskId === "string");
+        if (launched && !block.is_error) {
+          this.backgroundTools.add(id);
+          if (card.name === "delegate") card.output = "Working in the background.";
+          else {
+            card.output = toolResultParts(block.content).text;
+            card.backgrounded = true;
+          }
+          this.emitCard(turn, id, card);
+          continue;
         }
+        // A subagent's answer: the clean report Claude Code gives next to the model's copy.
+        const report = card.name === "delegate" ? claudeAgentReport(result) : undefined;
+        applyToolResult(card, block, turn.interrupted, report);
         this.emitCard(turn, id, card);
+        const agent = card.name === "delegate" ? this.agents.get(id) : undefined;
+        if (agent && !agent.background) {
+          this.finishAgent(agent, card.status === "completed" ? "completed" : card.status === "interrupted" ? "stopped" : "failed", report ?? agent.summary);
+        }
       }
     } else if (type === "rate_limit_event") {
       const limits = claudeUsageLimits((msg.rate_limit_info ?? {}) as Record<string, unknown>);
@@ -752,21 +997,7 @@ class ClaudeCodeSession {
   }
 
   private emitCard(turn: TurnSink, id: string, card: ToolCard): void {
-    turn.queue.push({
-      type: "external_tool_update",
-      id,
-      name: card.name,
-      title: card.title,
-      status: card.status,
-      command: card.command,
-      path: card.path,
-      output: card.output,
-      ...(card.imagePath ? { imagePath: card.imagePath } : card.imageData ? { imageData: card.imageData } : {}),
-      exitCode: card.status === "running" || card.status === "interrupted" ? undefined : card.status === "failed" ? 1 : 0,
-      diff: card.diff?.diff,
-      addedLines: card.diff?.addedLines,
-      removedLines: card.diff?.removedLines,
-    });
+    turn.queue.push(cardChunk(id, card));
   }
 
   private flushCompaction(turn: TurnSink): void {
@@ -778,10 +1009,14 @@ class ClaudeCodeSession {
   private finishTurn(turn: TurnSink, result: Record<string, unknown>): void {
     this.flushCompaction(turn);
     for (const [id, card] of turn.tools) {
-      if (card.status === "running") {
-        card.status = turn.interrupted ? "interrupted" : "completed";
-        this.emitCard(turn, id, card);
+      if (card.status !== "running") continue;
+      // Background work runs on after the turn: its task's end finishes the card.
+      if (this.isBackground(id)) {
+        this.carried.set(id, card);
+        continue;
       }
+      card.status = turn.interrupted ? "interrupted" : "completed";
+      this.emitCard(turn, id, card);
     }
     const usage = (result.usage ?? {}) as Record<string, number>;
     const inputTokens = usage.input_tokens ?? 0;
@@ -812,6 +1047,227 @@ class ClaudeCodeSession {
     turn.queue.close();
     this.turn = null;
     this.scheduleIdleExit();
+  }
+
+  private isBackground(toolUseId: string): boolean {
+    if (this.backgroundTools.has(toolUseId)) return true;
+    const agent = this.agents.get(toolUseId);
+    return Boolean(agent?.background && !agent.finished);
+  }
+
+  /** A turn Claude started by itself: it waits, buffered, for a teacode turn to show it. */
+  private startSelfTurn(): TurnSink | null {
+    const req = this.lastReq;
+    if (!req || !this.owner) return null;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    const turn: TurnSink = {
+      queue: new ChunkQueue(),
+      req: { ...req, signal: undefined },
+      cwd: resolveCwd(req.cwd),
+      tools: new Map(),
+      limits: [],
+      interrupted: false,
+      bound: false,
+      selfStarted: true,
+    };
+    this.turn = turn;
+    this.unbound.push(turn);
+    this.emitVendor({ type: "self_turn", ...this.ownerIds, model: req.model });
+    return turn;
+  }
+
+  private onTasksChanged(msg: Record<string, unknown>): void {
+    const tasks = Array.isArray(msg.tasks) ? (msg.tasks as Array<{ task_id?: unknown }>) : [];
+    this.pendingTasks = new Set(tasks.map((t) => String(t?.task_id ?? "")).filter(Boolean));
+    if (this.pendingTasks.size === 0 && !this.turn) this.scheduleIdleExit();
+  }
+
+  private onTaskStarted(msg: Record<string, unknown>): void {
+    const taskId = s(msg.task_id);
+    const toolUseId = s(msg.tool_use_id);
+    if (!taskId || !toolUseId) return;
+    this.toolByTask.set(taskId, toolUseId);
+    if (msg.task_type === "local_agent") {
+      const known = this.agents.get(toolUseId);
+      if (known) {
+        known.taskId = taskId;
+        return;
+      }
+      this.openAgent(toolUseId, {
+        taskId,
+        title: s(msg.description),
+        agentType: s(msg.subagent_type),
+        prompt: s(msg.prompt),
+        background: msg.is_backgrounded === true,
+        parentTaskId: s(msg.parent_task_id),
+      });
+    } else if (msg.is_backgrounded === true && msg.owned_by_subagent !== true) {
+      this.backgroundTools.add(toolUseId);
+    }
+  }
+
+  /** A foreground task moved to the background: its card runs on past the turn. */
+  private onTaskUpdated(msg: Record<string, unknown>): void {
+    const patch = (msg.patch ?? {}) as { is_backgrounded?: unknown };
+    const toolUseId = this.toolByTask.get(s(msg.task_id) ?? "");
+    if (patch.is_backgrounded !== true || !toolUseId) return;
+    const agent = this.agents.get(toolUseId);
+    if (agent) {
+      agent.background = true;
+      return;
+    }
+    this.backgroundTools.add(toolUseId);
+    const card = this.turn?.tools.get(toolUseId);
+    if (card && card.status === "running" && this.turn) {
+      card.backgrounded = true;
+      this.emitCard(this.turn, toolUseId, card);
+    }
+  }
+
+  /** A task ended: a background card finishes (whichever turn it was in), a background subagent too. */
+  private onTaskNotification(msg: Record<string, unknown>): void {
+    if (msg.owned_by_subagent === true) return;
+    const toolUseId = s(msg.tool_use_id) ?? this.toolByTask.get(s(msg.task_id) ?? "");
+    if (!toolUseId) return;
+    const status: "completed" | "failed" | "stopped" =
+      msg.status === "completed" ? "completed" : msg.status === "failed" ? "failed" : "stopped";
+    const summary = s(msg.summary);
+    const background = this.isBackground(toolUseId);
+    const agent = this.agents.get(toolUseId);
+    if (agent) {
+      agent.summary = summary;
+      // A foreground subagent ends with its tool result, which carries the clean report.
+      if (agent.background) this.finishAgent(agent, status, summary);
+    }
+    if (!background) return;
+    const inTurn = this.turn?.tools.get(toolUseId);
+    const card = inTurn ?? this.carried.get(toolUseId);
+    this.carried.delete(toolUseId);
+    this.backgroundTools.delete(toolUseId);
+    if (!card || card.status !== "running") return;
+    card.status = status === "completed" ? "completed" : status === "failed" ? "failed" : "interrupted";
+    card.backgrounded = false;
+    card.output = agent ? (summary ?? card.output) : (readTaskOutput(s(msg.output_file)) ?? card.output);
+    if (inTurn && this.turn) this.emitCard(this.turn, toolUseId, card);
+    else this.emitVendor({ type: "tool", ...this.ownerIds, chunk: cardChunk(toolUseId, card) });
+  }
+
+  private openAgent(
+    toolUseId: string,
+    info: { taskId: string; title?: string; agentType?: string; prompt?: string; background: boolean; parentTaskId?: string },
+  ): AgentMirror {
+    const title = info.title ?? "Subagent";
+    const agent: AgentMirror = {
+      toolUseId,
+      taskId: info.taskId,
+      title,
+      background: info.background,
+      cwd: resolveCwd(this.turn?.req.cwd ?? this.lastReq?.cwd),
+      tools: new Map(),
+      textOpen: false,
+      lastText: "",
+      finished: false,
+    };
+    this.agents.set(toolUseId, agent);
+    const model = this.turn?.req.model ?? this.lastReq?.model;
+    if (this.owner && model) {
+      this.emitVendor({
+        type: "agent_started",
+        ...this.ownerIds,
+        sessionKey: this.owner.sessionKey,
+        model,
+        agentId: toolUseId,
+        taskId: info.taskId,
+        ...(info.parentTaskId ? { parentTaskId: info.parentTaskId } : {}),
+        title,
+        ...(info.agentType ? { agentType: info.agentType } : {}),
+        prompt: info.prompt ?? "",
+        background: info.background,
+      });
+    }
+    return agent;
+  }
+
+  private agentOut(agent: AgentMirror, chunk: StreamChunk, model?: string): void {
+    this.emitVendor({ type: "agent_output", ...this.ownerIds, agentId: agent.toolUseId, chunk, ...(model ? { model } : {}) });
+  }
+
+  /**
+   * A subagent's message: its text (whole messages: Claude streams only the
+   * main thread) and its tools, for its own tab.
+   */
+  private onAgentMessage(msg: Record<string, unknown>): void {
+    const toolUseId = String(msg.parent_tool_use_id);
+    const agent =
+      this.agents.get(toolUseId) ??
+      this.openAgent(toolUseId, {
+        taskId: s(msg.agent_id) ?? toolUseId,
+        title: s(msg.task_description),
+        agentType: s(msg.subagent_type),
+        background: false,
+      });
+    if (agent.finished) return;
+    const message = (msg.message ?? {}) as { model?: unknown; content?: unknown };
+    const model = s(message.model);
+    const content = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : [];
+    if (msg.type === "assistant") {
+      for (const block of content) {
+        if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
+          if (agent.textOpen) this.agentOut(agent, { type: "text_break" }, model);
+          this.agentOut(agent, { type: "text_delta", delta: block.text }, model);
+          agent.textOpen = true;
+          agent.lastText = block.text;
+        } else if (block?.type === "tool_use") {
+          const id = String(block.id ?? "");
+          const name = String(block.name ?? "tool");
+          if (!id || isTeacodeBashTool(name)) continue;
+          const card = claudeToolCard(name, (block.input ?? {}) as Record<string, unknown>, agent.cwd);
+          agent.tools.set(id, card);
+          agent.textOpen = false;
+          this.agentOut(agent, cardChunk(id, card), model);
+        }
+      }
+    } else if (msg.type === "user") {
+      // Its prompt comes back as a text message: only tool results are new.
+      const result = msg.tool_use_result as Record<string, unknown> | undefined;
+      for (const block of content) {
+        if (block?.type !== "tool_result") continue;
+        const id = String(block.tool_use_id ?? "");
+        const card = agent.tools.get(id);
+        if (!card) continue;
+        applyToolResult(card, block, false, card.name === "delegate" ? claudeAgentReport(result) : undefined);
+        this.agentOut(agent, cardChunk(id, card), model);
+      }
+    }
+  }
+
+  /**
+   * A subagent ended: its report is its last reply (when Claude didn't send
+   * that as a message: a foreground subagent's never is), and its tab is done.
+   */
+  private finishAgent(agent: AgentMirror, status: "completed" | "failed" | "stopped", report?: string, error?: string): void {
+    if (agent.finished) return;
+    agent.finished = true;
+    const text = report?.trim();
+    if (text && text !== agent.lastText.trim()) {
+      if (agent.textOpen) this.agentOut(agent, { type: "text_break" });
+      this.agentOut(agent, { type: "text_delta", delta: text });
+      agent.textOpen = true;
+    }
+    if (agent.textOpen) this.agentOut(agent, { type: "text_break" });
+    agent.textOpen = false;
+    for (const [id, card] of agent.tools) {
+      if (card.status !== "running") continue;
+      card.status = status === "completed" ? "completed" : "interrupted";
+      this.agentOut(agent, cardChunk(id, card));
+    }
+    this.emitVendor({
+      type: "agent_finished",
+      ...this.ownerIds,
+      agentId: agent.toolUseId,
+      status,
+      ...(status === "failed" ? { error: error ?? text ?? "The subagent failed." } : {}),
+    });
   }
 
   private async onControlRequest(requestId: string, request: Record<string, unknown>): Promise<void> {
@@ -967,6 +1423,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   private readonly watched = new Set<string>();
   /** Runs a sandboxed session's Claude inside its sandbox (sandbox/vendor-host.ts). */
   private sandboxHook: ClaudeSandboxHook | null = null;
+  private readonly vendorListeners = new Set<(event: VendorEvent) => void>();
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -976,6 +1433,41 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     /** Where the commands Claude lists go (shared with the provider manager). */
     readonly commands: AgentCommandCatalog = new AgentCommandCatalog(),
   ) {}
+
+  /** What Claude does outside teacode's turns: turns it starts itself, background work, its subagents. */
+  onVendorEvent(listener: (event: VendorEvent) => void): () => void {
+    this.vendorListeners.add(listener);
+    return () => this.vendorListeners.delete(listener);
+  }
+
+  private emitVendor(event: VendorEvent): void {
+    for (const l of this.vendorListeners) {
+      try {
+        l(event);
+      } catch {
+        // A listener must not break the stream.
+      }
+    }
+  }
+
+  /** The live processes of the engine turn key `sessionKey` (any role). */
+  private sessionsOf(sessionKey: string): ClaudeCodeSession[] {
+    return [...this.sessions].filter(([key]) => key.slice(0, key.lastIndexOf(":")) === sessionKey).map(([, s]) => s);
+  }
+
+  async messageAgent(sessionKey: string, agentId: string, text: string): Promise<string | null | undefined> {
+    for (const session of this.sessionsOf(sessionKey)) {
+      const res = session.messageAgent(agentId, text);
+      if (res !== undefined) return res;
+    }
+    return undefined;
+  }
+
+  async stopTasks(sessionKey: string, toolUseId?: string): Promise<boolean> {
+    let any = false;
+    for (const session of this.sessionsOf(sessionKey)) if (session.stopTasks(toolUseId)) any = true;
+    return any;
+  }
 
   /** Prompt suggestions for teacode main chats. */
   onSuggestion(listener: (s: ClaudePromptSuggestion) => void): () => void {
@@ -1037,6 +1529,10 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    if (req.attach) {
+      yield* this.attachTurn(req);
+      return;
+    }
     const queue = new ChunkQueue();
     try {
       const images = latestUserImages(req.messages).length > 0 ? await claudeImageBlocks(req.messages) : [];
@@ -1046,6 +1542,27 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
     }
+    for await (const chunk of queue.drain()) {
+      if (chunk.type === "usage" && chunk.usageLimits?.length) this.lastLimits = chunk.usageLimits;
+      yield chunk;
+    }
+  }
+
+  /** Shows a turn Claude started by itself (see VendorEvent "self_turn"), from its start. */
+  private async *attachTurn(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const session = this.sessions.get(`${req.sessionKey ?? "default"}:${req.role ?? "default"}`);
+    const queue = session?.attach(req);
+    if (!session || !queue) {
+      // Already shown (a message sent meanwhile took it over).
+      yield { type: "done", stopReason: "end_turn" };
+      return;
+    }
+    const onAbort = () => session.interrupt();
+    req.signal?.addEventListener("abort", onAbort, { once: true });
+    queue.onClose(() => {
+      req.signal?.removeEventListener("abort", onAbort);
+      this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
+    });
     for await (const chunk of queue.drain()) {
       if (chunk.type === "usage" && chunk.usageLimits?.length) this.lastLimits = chunk.usageLimits;
       yield chunk;
@@ -1132,6 +1649,10 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     if (
       session?.proc.isAlive &&
       !session.busy &&
+      // Background tasks or subagents still running: they'd be cut off (or
+      // run on in a second process on the same conversation), so the change
+      // waits until they end; the live process carries on meanwhile.
+      !session.hasPendingWork &&
       (!sameCwd(session.cwd, cwd) ||
         session.approvalKey !== launch.key ||
         (session.permissionMode !== null) !== (launch.permissionMode !== null) ||
@@ -1208,7 +1729,15 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       const systemPromptFile = surface || sandbox ? writeSystemPromptFile(appendedPrompt, req.sessionId, sandbox?.fileDir) : undefined;
       const mainChat = !req.subagentId && (!req.role || req.role === "default");
       const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
+      // Turns it starts itself and its subagents belong to the teacode agent it works for (never a licensing check's).
+      const agentProcess = req.sessionId && (!req.role || req.role === "default");
       session = new ClaudeCodeSession(this.spec, this.permissions, {
+        ...(agentProcess
+          ? {
+              owner: { sessionId: req.sessionId!, subagentId: req.subagentId, sessionKey: req.sessionKey ?? req.sessionId! },
+              onVendorEvent: (event: VendorEvent) => this.emitVendor(event),
+            }
+          : {}),
         suggestFor,
         suggestionsPaused: suggestFor ? !this.watched.has(suggestFor) : undefined,
         onCommands: (commands) => this.commands.set(this.spec.id, commands),
@@ -1276,6 +1805,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     for (const [key, session] of [...this.sessions]) {
       if (!isSessionKeyOf(key, sessionKey)) continue;
       this.sessions.delete(key);
+      // Its background work goes with the conversation.
+      session.stopTasks();
       session.retire();
     }
     this.bindings.deleteSession(sessionKey);

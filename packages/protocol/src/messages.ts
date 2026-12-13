@@ -946,6 +946,10 @@ export const SubagentDetailSchema = z.object({
   displayName: z.string().optional(),
   effort: ReasoningLevelSchema.optional(),
   role: AgentRoleSchema.optional(),
+  /** A vendor agent's own subagent, mirrored here (Claude Code's Agent tool): messages to it go through that agent. */
+  vendor: z.literal("claude-code").optional(),
+  /** The vendor's name for the kind of subagent (Claude Code's `subagent_type`, e.g. "general-purpose"). */
+  agentType: z.string().optional(),
   prompt: z.string(),
   status: SubagentStatusSchema,
   createdAt: z.string(),
@@ -1315,6 +1319,8 @@ export const WireStreamChunkSchema = z.discriminatedUnion("type", [
     detail: z.string().optional(),
     /** How it was reviewed (the agent's own reviewer, e.g. Codex auto-review). */
     review: ToolReviewSchema.optional(),
+    /** Moved to the background: it keeps running after its turn ends (a vendor agent's background command). */
+    backgrounded: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("usage"),
@@ -2729,6 +2735,9 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     effort: ReasoningLevelSchema.optional(),
     prompt: z.string(),
     createdAt: z.string().optional(),
+    /** A vendor agent's own subagent (see SubagentDetail.vendor). */
+    vendor: z.literal("claude-code").optional(),
+    agentType: z.string().optional(),
   }),
   z.object({
     type: z.literal("subagent.finished"),

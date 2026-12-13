@@ -900,6 +900,13 @@ pub struct SubagentDetail {
     pub display_name: Option<String>,
     #[serde(default)]
     pub effort: Option<ReasoningLevel>,
+    /// A vendor agent's own subagent, mirrored (Claude Code's Agent tool): its
+    /// tab takes messages while it runs; they go through its agent.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// The vendor's name for its kind ("general-purpose").
+    #[serde(default)]
+    pub agent_type: Option<String>,
     pub prompt: String,
     pub status: String,
     pub created_at: String,
@@ -1848,6 +1855,10 @@ pub enum DaemonEvent {
         prompt: String,
         #[serde(default)]
         created_at: Option<String>,
+        #[serde(default)]
+        vendor: Option<String>,
+        #[serde(default)]
+        agent_type: Option<String>,
     },
 
     #[serde(rename = "subagent.finished", rename_all = "camelCase")]
@@ -2169,6 +2180,29 @@ mod tests {
         assert_eq!(v["ephemeral"], json!(false));
         let back: BrowserTabInfo = serde_json::from_value(v).unwrap();
         assert_eq!(back.width, None);
+    }
+
+    #[test]
+    fn claude_subagents_say_so() {
+        // `subagent.spawned` and the session detail carry it, so the tab's composer knows.
+        let ev: DaemonEvent = serde_json::from_value(json!({
+            "type": "subagent.spawned", "sessionId": "s1", "subagentId": "a1", "model": "claude-code/default",
+            "prompt": "p", "vendor": "claude-code", "agentType": "general-purpose",
+        }))
+        .unwrap();
+        assert!(matches!(ev, DaemonEvent::SubagentSpawned { vendor: Some(v), agent_type: Some(t), .. } if v == "claude-code" && t == "general-purpose"));
+        let sub: SubagentDetail = serde_json::from_value(json!({
+            "id": "a1", "sessionId": "s1", "title": "Run echo", "model": "m", "prompt": "p",
+            "status": "running", "createdAt": "2026-12-13T00:00:00Z", "vendor": "claude-code",
+        }))
+        .unwrap();
+        assert_eq!(sub.vendor.as_deref(), Some("claude-code"));
+        let plain: SubagentDetail = serde_json::from_value(json!({
+            "id": "t1", "sessionId": "s1", "title": "T", "model": "m", "prompt": "p",
+            "status": "running", "createdAt": "2026-12-13T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(plain.vendor.is_none());
     }
 
     #[test]

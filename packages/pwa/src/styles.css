@@ -1867,6 +1867,22 @@ button:disabled {
   word-break: break-all;
 }
 
+/* A delegation's card: opens the subagent's tab. */
+.tool-open-subagent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 /* Thinking row */
 
 /* `tc switch`: who handed the reply to whom. */

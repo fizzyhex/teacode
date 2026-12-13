@@ -359,6 +359,8 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
         model: event.model,
         displayName: event.displayName,
         effort: event.effort,
+        ...(event.vendor ? { vendor: event.vendor } : {}),
+        ...(event.agentType ? { agentType: event.agentType } : {}),
         prompt: event.prompt,
         status: "running",
         createdAt: event.createdAt ?? new Date().toISOString(),

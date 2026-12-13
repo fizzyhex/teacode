@@ -210,6 +210,13 @@ export class StepWriter {
       this.deps.emit({ type: "tool.output", sessionId, toolId: chunk.id, chunk: delta, subagentId });
     }
 
+    // Moved to the background: it runs on after the turn (and shows with the running tasks).
+    if (chunk.backgrounded && chunk.status === "running" && !ext.finished && ext.info.status !== "backgrounded") {
+      ext.info = { ...ext.info, status: "backgrounded" };
+      await store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, subagentId);
+      this.deps.emit({ type: "tool.backgrounded", sessionId, toolId: chunk.id, logPath: ext.info.logPath ?? "", subagentId });
+    }
+
     if (chunk.status !== "running" && !ext.finished) {
       ext.finished = true;
       ext.info = {

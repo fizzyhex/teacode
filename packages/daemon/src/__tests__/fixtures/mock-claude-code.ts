@@ -7,6 +7,12 @@
 // recorded from Claude Code 2.1.346: text, a Read of a picture, text, an MCP
 // tool returning a picture (and where Claude saved it), one returning only a
 // picture, then the answer.
+// Background work, as recorded from Claude Code 2.1.346 (probe captures):
+// BG_BASH runs a background command; when it ends (after the turn) the CLI
+// starts a turn by itself. TWO_BG ends two of them back to back. BG_AGENT runs
+// a background subagent (WAIT_MSG: it waits for a message passed on to it with
+// SendMessage); FG_AGENT a foreground one, whose report comes only in the tool
+// result. A `stop_task` control request stops a running task.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,6 +83,117 @@ function toolResult(id: string, content: unknown, extra: Record<string, unknown>
   send({ type: "user", message: { role: "user", content: [{ tool_use_id: id, type: "tool_result", content }] }, parent_tool_use_id: null, ...extra });
 }
 
+// --- Background work ---------------------------------------------------------
+
+/** Tasks still running: task id -> its tool call id. */
+const pending = new Map<string, string>();
+const stoppedTasks = new Set<string>();
+let stdinClosed = false;
+/** Messages the main thread passed on to a subagent with SendMessage. */
+const relayed: string[] = [];
+let relayWaiter: (() => void) | null = null;
+let selfTurns = 0;
+
+function tasksChanged(): void {
+  send({ type: "system", subtype: "background_tasks_changed", tasks: [...pending.keys()].map((task_id) => ({ task_id })) });
+}
+
+function finishTask(taskId: string, toolUseId: string, status: string, summary: string, outputFile = ""): void {
+  pending.delete(taskId);
+  send({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status, end_time: Date.now() } });
+  send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: toolUseId, status, output_file: outputFile, summary });
+  tasksChanged();
+}
+
+/** The turn the CLI starts by itself after a task ends: no input, its own init and result. */
+function selfTurn(text: string): void {
+  send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+  message(`msg_self_${++selfTurns}`, [{ type: "text", text }]);
+  send({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 }, origin: { kind: "task-notification" } });
+  if (stdinClosed && pending.size === 0) process.exit(0);
+}
+
+function sub(toolUseId: string, agentId: string, description: string, msg: Record<string, unknown>): void {
+  send({ ...msg, parent_tool_use_id: toolUseId, agent_id: agentId, subagent_type: "general-purpose", task_description: description });
+}
+
+function subAssistant(toolUseId: string, agentId: string, description: string, blocks: Array<Record<string, unknown>>): void {
+  sub(toolUseId, agentId, description, { type: "assistant", message: { model: "claude-haiku-mock", id: `msg_sub_${randomUUID()}`, role: "assistant", content: blocks } });
+}
+
+function bgBash(delayMs: number, label: string, id: string, task: string, outName: string): void {
+  const out = join(tmpdir(), `mock-claude-${process.pid}-${outName}.output`);
+  message(`msg_${id}_1`, [{ type: "tool_use", id, name: "Bash", input: { command: `sleep 1 && echo ${label}`, description: `Sleep then echo ${label}`, run_in_background: true } }]);
+  pending.set(task, id);
+  tasksChanged();
+  send({ type: "system", subtype: "task_started", task_id: task, tool_use_id: id, description: `Sleep then echo ${label}`, is_backgrounded: true, task_type: "local_bash" });
+  toolResult(id, `Command running in background with ID: ${task}. Output is being written to: ${out}`, {
+    tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: task, backgroundOutputPath: out },
+  });
+  void delayMs;
+  writeFileSync(out, `${label}\n`);
+}
+
+function bgAgent(waitForMessage: boolean): void {
+  const ptu = "toolu_agent_bg";
+  const taskId = "a_bg_1";
+  const description = "Run echo hi";
+  message("msg_a1", [
+    { type: "tool_use", id: ptu, name: "Agent", input: { description, prompt: "Use Bash to run echo hi", subagent_type: "general-purpose", run_in_background: true } },
+  ]);
+  pending.set(taskId, ptu);
+  tasksChanged();
+  send({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: ptu, description, subagent_type: "general-purpose", is_backgrounded: true, task_type: "local_agent", prompt: "Use Bash to run echo hi", accepts_messages: true });
+  toolResult(ptu, [{ type: "text", text: `Async agent launched successfully.\nagentId: ${taskId} (internal ID)` }], {
+    tool_use_result: { isAsync: true, status: "async_launched", agentId: taskId, description, outputFile: "x" },
+  });
+  message("msg_a2", [{ type: "text", text: "LAUNCHED" }]);
+  result();
+  setTimeout(async () => {
+    subAssistant(ptu, taskId, description, [{ type: "tool_use", id: "toolu_sub_bash", name: "Bash", input: { command: "echo hi", description: "Print hi" } }]);
+    sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ tool_use_id: "toolu_sub_bash", type: "tool_result", content: "hi", is_error: false }] } });
+    if (waitForMessage) {
+      await new Promise<void>((resolve) => {
+        relayWaiter = resolve;
+        setTimeout(resolve, 8_000);
+      });
+    }
+    if (stoppedTasks.has(taskId)) return;
+    const report = `The command printed hi.${relayed.length > 0 ? ` Messages: ${relayed.join(" | ")}` : ""}`;
+    subAssistant(ptu, taskId, description, [{ type: "text", text: report }]);
+    finishTask(taskId, ptu, "completed", report, "x");
+    selfTurn("DONE hi");
+  }, 150);
+}
+
+function fgAgent(): void {
+  const ptu = "toolu_agent_fg";
+  const taskId = "a_fg_1";
+  const description = "Look at the picture";
+  const picture = join(process.cwd(), "red.png");
+  writeFileSync(picture, new Uint8Array(Buffer.from(PNG, "base64")));
+  message("msg_f1", [
+    { type: "text", text: "starting" },
+    { type: "tool_use", id: ptu, name: "Agent", input: { description, prompt: "Read red.png and say its colour", subagent_type: "general-purpose" } },
+  ]);
+  send({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: ptu, description, subagent_type: "general-purpose", is_backgrounded: false, task_type: "local_agent", prompt: "Read red.png and say its colour", accepts_messages: true });
+  // Its prompt comes back as the subagent's first message.
+  sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ type: "text", text: "Read red.png and say its colour" }] } });
+  subAssistant(ptu, taskId, description, [{ type: "text", text: "Reading it now." }]);
+  subAssistant(ptu, taskId, description, [{ type: "tool_use", id: "toolu_sub_read", name: "Read", input: { file_path: picture } }]);
+  sub(ptu, taskId, description, {
+    type: "user",
+    message: { role: "user", content: [{ tool_use_id: "toolu_sub_read", type: "tool_result", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }] }] },
+  });
+  send({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "completed" } });
+  send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: ptu, status: "completed", output_file: "x", summary: "It is a red square." });
+  toolResult(ptu, [{ type: "text", text: "  [Subagent hand-back] The report follows:\n  It is a red square.\nagentId: a_fg_1 (use SendMessage)" }], {
+    tool_use_result: { status: "completed", agentId: taskId, content: [{ type: "text", text: "It is a red square." }], resolvedModel: "claude-haiku-mock", totalToolUseCount: 1 },
+  });
+  message("msg_f2", [{ type: "text", text: "agent finished" }]);
+  result();
+}
+
 function multiStep(): void {
   const picture = join(process.cwd(), "red.png");
   writeFileSync(picture, new Uint8Array(Buffer.from(PNG, "base64")));
@@ -105,8 +222,53 @@ function multiStep(): void {
 
 function onUser(text: string): void {
   send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
+  if (text.includes("<teacode_relay>")) {
+    // Passed on to the subagent with SendMessage.
+    relayed.push(text.slice(text.indexOf("</teacode_relay>") + "</teacode_relay>".length).trim());
+    message("msg_relay_1", [{ type: "tool_use", id: `toolu_send_${relayed.length}`, name: "SendMessage", input: { to: "a_bg_1", message: relayed.at(-1) } }]);
+    toolResult(`toolu_send_${relayed.length}`, [{ type: "text", text: '{"success":true}' }]);
+    message("msg_relay_2", [{ type: "text", text: "Sent it on." }]);
+    result();
+    relayWaiter?.();
+    relayWaiter = null;
+    return;
+  }
   if (text.includes("MULTI_STEP")) {
     multiStep();
+    return;
+  }
+  if (text.includes("BG_AGENT")) {
+    bgAgent(text.includes("WAIT_MSG"));
+    return;
+  }
+  if (text.includes("FG_AGENT")) {
+    fgAgent();
+    return;
+  }
+  if (text.includes("TWO_BG")) {
+    bgBash(0, "one", "toolu_bg_1", "b_1", "one");
+    bgBash(0, "two", "toolu_bg_2", "b_2", "two");
+    message("msg_two_end", [{ type: "text", text: "WAITING" }]);
+    result();
+    setTimeout(() => {
+      // Both end at once: two turns of its own, back to back.
+      finishTask("b_1", "toolu_bg_1", "completed", "one", join(tmpdir(), `mock-claude-${process.pid}-one.output`));
+      selfTurn("FIRST done");
+      finishTask("b_2", "toolu_bg_2", "completed", "two", join(tmpdir(), `mock-claude-${process.pid}-two.output`));
+      selfTurn("SECOND done");
+    }, 200);
+    return;
+  }
+  if (text.includes("BG_BASH")) {
+    const delay = Number(/BG_BASH:(\d+)/.exec(text)?.[1] ?? 300);
+    bgBash(delay, "bg-finished", "toolu_bg_bash", "b_bash_1", "bash");
+    message("msg_b2", [{ type: "text", text: "WAITING" }]);
+    result();
+    setTimeout(() => {
+      if (stoppedTasks.has("b_bash_1")) return;
+      finishTask("b_bash_1", "toolu_bg_bash", "completed", "Sleep then echo", join(tmpdir(), `mock-claude-${process.pid}-bash.output`));
+      selfTurn("GOT bg-finished");
+    }, delay);
     return;
   }
   if (text.startsWith("/review")) {
@@ -192,6 +354,16 @@ function controlResponse(request: Record<string, unknown> | undefined): Record<s
   return {};
 }
 
+/** `stop_task`: the task ends as stopped (after the control response). */
+function stopTask(taskId: string): void {
+  const toolUseId = pending.get(taskId);
+  if (!toolUseId) return;
+  stoppedTasks.add(taskId);
+  finishTask(taskId, toolUseId, "stopped", "Stopped");
+  relayWaiter?.();
+  relayWaiter = null;
+}
+
 rl();
 
 function rl(): void {
@@ -212,6 +384,7 @@ function rl(): void {
       onUser(text);
     } else if (msg.type === "control_request") {
       send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: controlResponse(msg.request) } });
+      if (msg.request?.subtype === "stop_task") stopTask(String(msg.request.task_id ?? ""));
       if (msg.request?.subtype === "interrupt" && waitingTool) {
         const id = waitingTool;
         waitingTool = null;
@@ -223,5 +396,9 @@ function rl(): void {
       }
     }
   });
-  lines.on("close", () => process.exit(0));
+  // Like Claude Code: closing stdin doesn't end it while background tasks run.
+  lines.on("close", () => {
+    stdinClosed = true;
+    if (pending.size === 0) process.exit(0);
+  });
 }

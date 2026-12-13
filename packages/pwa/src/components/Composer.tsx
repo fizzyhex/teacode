@@ -151,6 +151,7 @@ import { pillDevice } from "../lib/pills.ts";
 import { pillMenu } from "../lib/context-menus.ts";
 import { openContextMenu } from "./ContextMenu.tsx";
 import { osIconName } from "./Icon.tsx";
+import { vendorSubagentComposer } from "../lib/vendor-subagents.ts";
 
 type PendingAttachment = DraftAttachment;
 
@@ -1314,6 +1315,17 @@ export function Composer() {
   const hasRemoteModels = allModels.some((m) => Boolean(m.device));
   const localDeviceName = daemonIdentity.value?.deviceName || hostName.value || "This device";
 
+  // A Claude subagent's tab: messages go to it while it runs; once it has finished they can't.
+  const vendorSub = vendorSubagentComposer(activeSession.value?.subagents ?? [], activeSubagentId.value);
+  if (vendorSub === "finished") {
+    return (
+      <div class="composer-readonly">
+        <strong>Subagent finished</strong>
+        <span>This Claude subagent has finished, so messages can't reach it any more. Write to the main chat instead.</span>
+      </div>
+    );
+  }
+
   return (
     <div class="composer-wrap" ref={wrapRef}>
       {slashCard && (
@@ -1520,7 +1532,7 @@ export function Composer() {
             onCompositionStart={() => setComposing(true)}
             onCompositionEnd={() => setComposing(false)}
             onScroll={syncMirror}
-            placeholder={ghostOn ? suggestion! : busy ? "Steer the agent…" : "Message…"}
+            placeholder={ghostOn ? suggestion! : vendorSub === "open" ? "Message the subagent…" : busy ? "Steer the agent…" : "Message…"}
             aria-label="Message"
             enterkeyhint={isCoarsePointer() ? "enter" : "send"}
           />

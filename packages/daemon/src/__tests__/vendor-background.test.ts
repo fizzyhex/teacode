@@ -1,0 +1,277 @@
+// Claude Code's background work and its own subagents, against the mock CLI
+// playing shapes recorded from Claude Code 2.1.346:
+// - a background task ending after the turn: Claude starts a turn by itself,
+//   which teacode shows as a woken turn; the task's card runs on until then;
+// - Agent-tool subagents become teacode subagents (own tab, replies, tool
+//   cards, pictures, report), foreground and background;
+// - messages typed in such a tab reach the running subagent (passed on by its
+//   agent); after it finished they are refused; closing its tab stops it.
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { DaemonEvent, ModelInfo } from "@teacode/protocol";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { ModelRegistry } from "../models/registry.ts";
+import { ClaudeCodeAdapter, claudeIdle } from "../models/native/claude-code.ts";
+import { NativeSessionBindings } from "../models/native/common.ts";
+import { PermissionBroker } from "../models/native/permissions.ts";
+import type { StreamChunk, StreamRequest, VendorEvent } from "../models/types.ts";
+import { getProviderSpec } from "../providers/catalog.ts";
+import { SessionStore } from "../storage/session-store.ts";
+import { sleep } from "./support/rpc-client.ts";
+
+const MODEL: ModelInfo = {
+  id: "default",
+  provider: "claude-code",
+  transport: "claude-code",
+  displayName: "Claude Code Test",
+  agentAlias: "Cc",
+  contextWindow: 200_000,
+  supportsReasoning: false,
+  defaultReasoning: "none",
+  supportsPromptCache: false,
+};
+
+const fixtures = mkdtempSync(join(tmpdir(), "teacode-vendor-bg-"));
+const prevConfig = process.env.CLAUDE_CONFIG_DIR;
+process.env.CLAUDE_CONFIG_DIR = join(fixtures, "claude-config");
+afterAll(async () => {
+  if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = prevConfig;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rmSync(fixtures, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (attempt >= 30) throw err;
+      await Bun.sleep(100);
+    }
+  }
+});
+
+let mockClaude: string | undefined;
+/** The mock Claude Code CLI. Its argv carries newlines, which a .cmd can't pass: an .exe on Windows. */
+function mockClaudeBinary(): string {
+  if (mockClaude) return mockClaude;
+  const fixture = resolve(import.meta.dir, "fixtures/mock-claude-code.ts");
+  if (process.platform !== "win32") {
+    const path = join(fixtures, "mock-claude");
+    writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, { mode: 0o755 });
+    return (mockClaude = path);
+  }
+  const exe = join(fixtures, "mock-claude.exe");
+  const built = Bun.spawnSync([process.execPath, "build", "--compile", fixture, "--outfile", exe]);
+  if (built.exitCode !== 0) throw new Error(built.stderr.toString());
+  return (mockClaude = exe);
+}
+
+async function until(check: () => boolean | Promise<boolean>, what: string, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await sleep(10);
+  }
+}
+
+let root: string;
+let store: SessionStore;
+let adapter: ClaudeCodeAdapter;
+const engines: SessionEngine[] = [];
+
+function newAdapter(): ClaudeCodeAdapter {
+  const bindings = new NativeSessionBindings(join(fixtures, `bindings-${Math.random().toString(36).slice(2)}.json`));
+  return new ClaudeCodeAdapter(getProviderSpec("claude-code")!, { binaryFor: () => mockClaudeBinary() }, new PermissionBroker(), bindings);
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "teacode-vendor-bg-run-"));
+  store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+  adapter = newAdapter();
+});
+
+afterEach(async () => {
+  for (const e of engines.splice(0)) await e.shutdown();
+  adapter.shutdown();
+  claudeIdle.ms = 20 * 60_000;
+  await sleep(30);
+  await rm(root, { recursive: true, force: true }).catch(() => {});
+});
+
+async function startSession() {
+  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[MODEL.provider, adapter]]) });
+  registry.registerModels([MODEL]);
+  const engine = new SessionEngine({ store, registry });
+  engines.push(engine);
+  const events: DaemonEvent[] = [];
+  engine.onEvent((e) => events.push(e));
+  const folder = join(root, "work");
+  mkdirSync(folder, { recursive: true });
+  const sessionId = (await engine.createSession({ cwd: folder })).id;
+  const finished = (sub?: string) => events.filter((e) => e.type === "turn.finished" && e.sessionId === sessionId && e.subagentId === sub).length;
+  return { engine, events, sessionId, finished };
+}
+
+const mainTexts = async (engine: SessionEngine, sessionId: string) =>
+  (await engine.getSession(sessionId))!.sections.map((s) => s.content.trim());
+
+describe("Claude's background work after its turn", () => {
+  test("a background command's end: its card finishes, and the turn Claude starts by itself is a woken turn", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc BG_BASH:400" });
+    await until(() => finished() >= 1, "the first turn");
+    // The turn ended, the command runs on: its card is backgrounded (and counts as running work).
+    let detail = (await engine.getSession(sessionId))!;
+    expect(detail.tools.find((t) => t.id === "toolu_bg_bash")?.status).toBe("backgrounded");
+    expect(events.some((e) => e.type === "tool.backgrounded" && e.toolId === "toolu_bg_bash")).toBe(true);
+    expect(await mainTexts(engine, sessionId)).toEqual(["WAITING"]);
+
+    await until(() => finished() >= 2, "the woken turn");
+    detail = (await engine.getSession(sessionId))!;
+    const card = detail.tools.find((t) => t.id === "toolu_bg_bash")!;
+    expect(card.status).toBe("completed");
+    expect(card.exitCode).toBe(0);
+    expect(await mainTexts(engine, sessionId)).toEqual(["WAITING", "GOT bg-finished"]);
+    // The card's end is written before the woken turn's reply.
+    const log = await store.readLog(sessionId);
+    const cardDone = log.findIndex((e) => e.type === "tool_state" && e.tool.id === "toolu_bg_bash" && e.tool.status === "completed");
+    const wokenReply = log.findIndex((e) => e.type === "assistant" && e.text === "GOT bg-finished");
+    expect(cardDone).toBeGreaterThan(-1);
+    expect(wokenReply).toBeGreaterThan(cardDone);
+    // Its output: what the command wrote (Claude's output file).
+    expect(card.logPath).toBeTruthy();
+    // No user message was sent for it.
+    expect(log.filter((e) => e.type === "user").length).toBe(1);
+  }, 60_000);
+
+  test("two tasks ending back to back: two woken turns, in order", async () => {
+    const { engine, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc TWO_BG" });
+    await until(() => finished() >= 3, "both woken turns");
+    expect(await mainTexts(engine, sessionId)).toEqual(["WAITING", "FIRST done", "SECOND done"]);
+    const tools = (await engine.getSession(sessionId))!.tools;
+    expect(tools.filter((t) => t.id.startsWith("toolu_bg_")).map((t) => t.status)).toEqual(["completed", "completed"]);
+  }, 60_000);
+
+  test("an idle process isn't ended while background work runs", async () => {
+    claudeIdle.ms = 50;
+    const { engine, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc BG_BASH:700" });
+    await until(() => finished() >= 2, "the woken turn after the idle time passed");
+    expect(await mainTexts(engine, sessionId)).toEqual(["WAITING", "GOT bg-finished"]);
+  }, 60_000);
+
+  test("stopping the chat stops the background command", async () => {
+    const { engine, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc BG_BASH:5000" });
+    await until(() => finished() >= 1, "the first turn");
+    expect(engine.stopChat(sessionId)).toBe(true);
+    await until(async () => (await engine.getSession(sessionId))!.tools.find((t) => t.id === "toolu_bg_bash")?.status === "interrupted", "the card to end");
+    await sleep(200);
+    expect(finished()).toBe(1);
+  }, 60_000);
+
+  test("adapter: a message sent before the woken turn is shown takes that turn over (its output first)", async () => {
+    const folder = join(root, "work");
+    mkdirSync(folder, { recursive: true });
+    const seen: VendorEvent[] = [];
+    adapter.onVendorEvent((e) => seen.push(e));
+    const req = (text: string): StreamRequest => ({
+      sessionKey: "race",
+      sessionId: "race",
+      model: MODEL,
+      systemPrompt: "",
+      messages: [{ role: "user", content: text }],
+      tools: [],
+      reasoning: "none",
+      cwd: folder,
+    });
+    for await (const _ of adapter.stream(req("BG_BASH:100"))) void _;
+    await until(() => seen.some((e) => e.type === "self_turn"), "Claude's own turn");
+    await sleep(100);
+    const chunks: StreamChunk[] = [];
+    for await (const c of adapter.stream(req("hello"))) chunks.push(c);
+    const text = chunks.filter((c) => c.type === "text_delta").map((c) => (c as { delta: string }).delta);
+    expect(text[0]).toBe("GOT bg-finished");
+    expect(seen.some((e) => e.type === "self_turn_taken")).toBe(true);
+    // Nothing is left to attach.
+    const attached: StreamChunk[] = [];
+    for await (const c of adapter.stream({ ...req(""), attach: true })) attached.push(c);
+    expect(attached).toEqual([{ type: "done", stopReason: "end_turn" }]);
+  }, 60_000);
+});
+
+describe("Claude's own subagents as teacode subagents", () => {
+  test("a foreground subagent: tab, prompt, replies, picture card, report, and the parent card opens it", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc FG_AGENT" });
+    await until(() => finished() >= 1, "the turn");
+    await until(() => events.some((e) => e.type === "subagent.finished"), "the subagent to finish");
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.subagents.length).toBe(1);
+    const sub = detail.subagents[0]!;
+    expect(sub).toMatchObject({ vendor: "claude-code", agentType: "general-purpose", title: "Look at the picture", status: "completed", prompt: "Read red.png and say its colour" });
+    expect(sub.model).toBe("claude-code/claude-haiku-mock");
+    expect(sub.messages.map((m) => [m.sender, m.text])).toEqual([["parent", "Read red.png and say its colour"]]);
+    expect(sub.sections.map((s) => s.content.trim())).toEqual(["Reading it now.", "It is a red square."]);
+    const read = sub.tools.find((t) => t.id === "toolu_sub_read")!;
+    expect(read.status).toBe("completed");
+    expect(read.mediaKind).toBe("image");
+    expect(existsSync(read.mediaPath!)).toBe(true);
+    expect(sub.turns.length).toBe(1);
+    // The parent's card: opens the tab, with the clean report.
+    const card = detail.tools.find((t) => t.id === "toolu_agent_fg")!;
+    expect(card).toMatchObject({ tool: "delegate", path: sub.id, status: "completed" });
+    const output = events.filter((e) => e.type === "tool.output" && e.toolId === "toolu_agent_fg").map((e) => (e as { chunk: string }).chunk).join("");
+    expect(output).toBe("It is a red square.");
+    expect(events.some((e) => e.type === "subagent.spawned" && e.subagentId === sub.id && e.vendor === "claude-code")).toBe(true);
+    // The main chat's own replies.
+    expect(await mainTexts(engine, sessionId)).toEqual(["starting", "agent finished"]);
+    // Finished: messages to it are refused.
+    await expect(engine.submitChat({ sessionId, subagentId: sub.id, text: "hello?" })).rejects.toThrow(/finished/);
+  }, 60_000);
+
+  test("a background subagent: runs on after the turn, takes a message, reports, then Claude's own turn", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc BG_AGENT WAIT_MSG" });
+    await until(() => finished() >= 1, "the first turn");
+    await until(async () => (await engine.getSession(sessionId))!.subagents[0]?.tools.length === 1, "the subagent's tool");
+    let detail = (await engine.getSession(sessionId))!;
+    const sub = detail.subagents[0]!;
+    expect(sub.status).toBe("running");
+    // The parent's card stays running (and opens the tab).
+    expect(detail.tools.find((t) => t.id === "toolu_agent_bg")).toMatchObject({ status: "running", path: sub.id });
+
+    // A message from its tab reaches it.
+    const sent = await engine.submitChat({ sessionId, subagentId: sub.id, text: "the secret word is PINEAPPLE" });
+    expect(sent.result.accepted).toBe(true);
+    await until(() => events.some((e) => e.type === "subagent.finished" && e.subagentId === sub.id), "the subagent to finish");
+    await until(() => finished() >= 2, "Claude's own turn after it");
+    detail = (await engine.getSession(sessionId))!;
+    const done = detail.subagents[0]!;
+    expect(done.status).toBe("completed");
+    expect(done.messages.map((m) => [m.sender, m.text])).toEqual([
+      ["parent", "Use Bash to run echo hi"],
+      ["user", "the secret word is PINEAPPLE"],
+    ]);
+    expect(done.sections.at(-1)!.content).toContain("PINEAPPLE");
+    expect(detail.tools.find((t) => t.id === "toolu_agent_bg")!.status).toBe("completed");
+    // The pass-on turn is plumbing (not shown); Claude's own turn after the subagent is.
+    expect(await mainTexts(engine, sessionId)).toEqual(["LAUNCHED", "DONE hi"]);
+    await expect(engine.submitChat({ sessionId, subagentId: sub.id, text: "again" })).rejects.toThrow(/finished/);
+  }, 60_000);
+
+  test("closing a running Claude subagent's tab stops its task", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc BG_AGENT WAIT_MSG" });
+    await until(() => finished() >= 1, "the first turn");
+    await until(async () => (await engine.getSession(sessionId))!.subagents.length === 1, "the subagent");
+    const sub = (await engine.getSession(sessionId))!.subagents[0]!;
+    expect((await engine.closeSubagent(sessionId, sub.id)).stopped).toBe(true);
+    await until(async () => (await engine.getSession(sessionId))!.tools.find((t) => t.id === "toolu_agent_bg")?.status === "interrupted", "the card to end");
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.subagents[0]!.status).toBe("stopped");
+    expect(events.filter((e) => e.type === "subagent.finished" && e.subagentId === sub.id).length).toBe(1);
+  }, 60_000);
+});

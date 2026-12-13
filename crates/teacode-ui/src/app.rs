@@ -2612,6 +2612,14 @@ impl TeaCodeApp {
         }
     }
 
+    /// The open tab is a vendor agent's own subagent: `Some(running)`.
+    fn active_vendor_subagent(&self) -> Option<bool> {
+        let sub_id = self.active_subagent_id()?;
+        let sub = self.active_detail()?.subagents.iter().find(|s| s.id == sub_id)?;
+        sub.vendor.as_ref()?;
+        Some(sub.status == "running")
+    }
+
     fn live_key(session_id: &str, subagent_id: Option<&str>) -> String {
         match subagent_id {
             Some(sub) if !sub.is_empty() => format!("{session_id}:{sub}"),
@@ -2933,6 +2941,8 @@ impl TeaCodeApp {
                 effort,
                 prompt,
                 created_at,
+                vendor,
+                agent_type,
             } => {
                 self.closed_subagent_tabs.remove(&(session_id.clone(), subagent_id.clone()));
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {
@@ -2945,6 +2955,8 @@ impl TeaCodeApp {
                             model,
                             display_name,
                             effort,
+                            vendor,
+                            agent_type,
                             prompt,
                             status: "running".to_string(),
                             created_at: created_at.unwrap_or_else(running_tasks::now_rfc3339),
@@ -14306,10 +14318,12 @@ impl Render for TeaCodeApp {
         }));
         self.lightbox_track
             .sync(self.lightbox.as_ref().map(|lb| (lb.opened_at, lb.clone())));
-        let composer_placeholder = if self.is_active_streaming() {
-            "Send a follow-up…"
-        } else {
-            "Message…"
+        let composer_placeholder = match self.active_vendor_subagent() {
+            // A Claude subagent's tab: messages reach it while it runs, not after.
+            Some(true) => "Message the subagent…",
+            Some(false) => "This Claude subagent has finished: write to the main chat instead",
+            None if self.is_active_streaming() => "Send a follow-up…",
+            None => "Message…",
         };
         self.chat_input.update(cx, |i, _| i.set_placeholder(composer_placeholder));
         self.sync_ghost_text(cx);

@@ -8,6 +8,7 @@ import { extractMediaRelativePath } from "../src/lib/media.ts";
 import type { SessionDetail } from "../src/lib/protocol.ts";
 import { normalizeRecoveryUrl, parseHashRoute } from "../src/lib/routing.ts";
 import { applyDaemonEvent, type SessionViewPatch } from "../src/state/reducer.ts";
+import { vendorSubagentComposer } from "../src/lib/vendor-subagents.ts";
 
 describe("buildPwa", () => {
   test("builds CSP-safe dist assets with hashed JS/CSS, manifest, sw.js, icons, and no zod", async () => {
@@ -330,6 +331,30 @@ describe("session state reducer", () => {
       summary: "Done",
     });
     expect(state.session?.subagents[0].status).toBe("completed");
+  });
+
+  test("a Claude subagent: its tab knows it is one, and its composer is open only while it runs", () => {
+    let state = makePatch();
+    state = applyDaemonEvent(state, {
+      type: "subagent.spawned",
+      sessionId: "sess1",
+      subagentId: "cc1",
+      title: "Run echo hi",
+      model: "claude-code/default",
+      prompt: "Use Bash to run echo hi",
+      vendor: "claude-code",
+      agentType: "general-purpose",
+    });
+    const sub = state.session!.subagents.find((s) => s.id === "cc1")!;
+    expect(sub).toMatchObject({ vendor: "claude-code", agentType: "general-purpose", status: "running" });
+    expect(vendorSubagentComposer(state.session!.subagents, "cc1")).toBe("open");
+    expect(vendorSubagentComposer(state.session!.subagents, null)).toBe("none");
+    state = applyDaemonEvent(state, { type: "subagent.finished", sessionId: "sess1", subagentId: "cc1", summary: "hi" });
+    expect(vendorSubagentComposer(state.session!.subagents, "cc1")).toBe("finished");
+    // A teacode subagent keeps its composer whatever its status.
+    state = applyDaemonEvent(state, { type: "subagent.spawned", sessionId: "sess1", subagentId: "tc1", model: "m", prompt: "p" });
+    state = applyDaemonEvent(state, { type: "subagent.finished", sessionId: "sess1", subagentId: "tc1", summary: "" });
+    expect(vendorSubagentComposer(state.session!.subagents, "tc1")).toBe("none");
   });
 
   test("a vendor turn's text, tools and text keep their order; live reasoning follows it", () => {

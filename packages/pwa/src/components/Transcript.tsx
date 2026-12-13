@@ -453,6 +453,9 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
   // Streamed while this client watched; otherwise what the daemon kept (after a reload).
   const streamedOutput = toolOutputs.value[tool.id] ?? tool.output;
   const mediaPath = tool.mediaPath || tool.imagePath;
+  // A delegation's card (a teacode or Claude subagent): opens that subagent's tab.
+  const delegatedTo =
+    tool.tool === "delegate" && tool.path ? activeSession.value?.subagents.find((s) => s.id === tool.path) : undefined;
   const hasDetails = Boolean(
     denied || tool.command || tool.detail || tool.diff || streamedOutput || mediaPath || tool.path,
   );
@@ -556,7 +559,14 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
         <div class="tool-details">
           {denied && review && <DeniedReview sessionId={sessionId} toolId={tool.id} review={review} />}
           {tool.command && <CommandText command={tool.command} />}
-          {tool.path && !tool.command && <div class="tool-path">{tool.path}</div>}
+          {delegatedTo ? (
+            <button type="button" class="tool-open-subagent" onClick={() => (activeSubagentId.value = delegatedTo.id)}>
+              <Icon name="arrow-square-out" class="icon-xs" />
+              Open {delegatedTo.title || "the subagent"}
+            </button>
+          ) : (
+            tool.path && !tool.command && <div class="tool-path">{tool.path}</div>
+          )}
           {tool.detail && <div class="tool-detail-text">{tool.detail}</div>}
           {tool.diff && <pre class="tool-pre tool-pre-diff">{tool.diff}</pre>}
           {streamedOutput && <OutputText command={tool.command} output={streamedOutput} />}

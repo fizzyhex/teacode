@@ -125,6 +125,8 @@ export type StreamChunk =
       detail?: string;
       /** How the agent's own reviewer judged it (Codex auto-review). */
       review?: ToolReview;
+      /** Moved to the background: it keeps running after its turn ends (a vendor agent's background command). */
+      backgrounded?: boolean;
     }
   | {
       type: "usage";
@@ -177,7 +179,57 @@ export interface StreamRequest {
   signal?: AbortSignal;
   /** teacode's memory is on for this agent (see memory/memory-prompt.ts): vendor agents get its line in their instructions. */
   memory?: boolean;
+  /**
+   * Show the turn the agent started by itself (Claude Code after a background
+   * task finished; see VendorEvent "self_turn"): nothing is sent to it, the
+   * stream is that turn's output from its start.
+   */
+  attach?: boolean;
 }
+
+export type ExternalToolChunk = Extract<StreamChunk, { type: "external_tool_update" }>;
+
+/**
+ * What a vendor agent does outside the stream of a teacode turn: a turn it
+ * starts by itself, its background work finishing, and its own subagents.
+ * `sessionId`/`subagentId` name the teacode agent whose process it is;
+ * subagent events are keyed by the vendor's id for that subagent (Claude
+ * Code: the Agent tool call's id).
+ */
+export type VendorEvent =
+  /** The agent started a turn by itself; a turn streamed with `attach` shows it. */
+  | { type: "self_turn"; sessionId: string; subagentId?: string; model: ModelInfo }
+  /** A turn it started by itself went into a teacode turn after all (a message sent meanwhile took it). */
+  | { type: "self_turn_taken"; sessionId: string; subagentId?: string }
+  /** A tool card of an earlier turn changed (background work ended). */
+  | { type: "tool"; sessionId: string; subagentId?: string; chunk: ExternalToolChunk }
+  | {
+      type: "agent_started";
+      sessionId: string;
+      subagentId?: string;
+      /** The engine's turn key it runs under (sessionId, or sessionId:subagentId). */
+      sessionKey: string;
+      /** The model of the agent that started it (its own may differ: agent_output says). */
+      model: ModelInfo;
+      agentId: string;
+      taskId: string;
+      /** The vendor id of the subagent that started this one, if one did. */
+      parentTaskId?: string;
+      title: string;
+      agentType?: string;
+      prompt: string;
+      background: boolean;
+    }
+  /** A subagent's text (`text_delta`, `text_break`) or tool card; `model`: the model it runs on. */
+  | { type: "agent_output"; sessionId: string; subagentId?: string; agentId: string; chunk: StreamChunk; model?: string }
+  | {
+      type: "agent_finished";
+      sessionId: string;
+      subagentId?: string;
+      agentId: string;
+      status: "completed" | "failed" | "stopped";
+      error?: string;
+    };
 
 /** A user message to deliver into a turn that is already running. */
 export interface SteerRequest {
@@ -217,4 +269,16 @@ export interface ModelProviderAdapter {
    * Without this the fork's first turn replays the transcript.
    */
   fork?(srcSessionKey: string, dstSessionKey: string): void;
+  /** What the agent does outside teacode's turns (see VendorEvent). */
+  onVendorEvent?(listener: (event: VendorEvent) => void): () => void;
+  /**
+   * Pass `text` to the agent's running subagent `agentId` (see VendorEvent).
+   * Null: sent; a string: why it can't be; undefined: not this adapter's.
+   */
+  messageAgent?(sessionKey: string, agentId: string, text: string): Promise<string | null | undefined>;
+  /**
+   * Stop background work of `sessionKey`'s agent: the task behind a tool call
+   * or subagent (`toolUseId`), else every one still running. True if anything was asked to stop.
+   */
+  stopTasks?(sessionKey: string, toolUseId?: string): Promise<boolean>;
 }
