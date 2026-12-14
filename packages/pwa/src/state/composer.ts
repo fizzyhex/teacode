@@ -116,6 +116,31 @@ export async function setModelBehavior(model: Pick<ModelInfo, "provider" | "id">
   }
 }
 
+/** Owner only: makes a model the default for messages that name none, or stops it being the default. models.updated follows. */
+export async function setModelDefault(model: Pick<ModelInfo, "provider" | "id">, on: boolean): Promise<void> {
+  type Key = Pick<ModelInfo, "provider" | "id">;
+  const same = (m: Key, k: Key | undefined) => k !== undefined && m.provider === k.provider && m.id === k.id;
+  // One default at most: marking one unmarks the rest.
+  const apply = (target: Key | undefined) => {
+    models.value = models.value.map((m) => {
+      if (same(m, target)) return m.isDefault ? m : { ...m, isDefault: true };
+      if (!m.isDefault) return m;
+      const { isDefault: _old, ...rest } = m;
+      return rest;
+    });
+  };
+  // Shown at once; put back if the daemon refuses.
+  const before = models.value.find((m) => m.isDefault);
+  apply(on ? model : same(model, before) ? undefined : before);
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("models.setDefault", { provider: model.provider, model: model.id, isDefault: on });
+  } catch (err) {
+    apply(before);
+    showToast(err instanceof Error ? err.message : "Could not save the setting.");
+  }
+}
+
 export interface ProfileAnchor {
   left: number;
   top: number;

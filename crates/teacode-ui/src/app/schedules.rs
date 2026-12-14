@@ -718,7 +718,7 @@ impl TeaCodeApp {
                 return Some(m.agent.clone());
             }
         }
-        self.models.iter().find(|m| !m.placeholder).map(|m| m.agent_alias.clone())
+        crate::protocol::default_model(&self.models).map(|m| m.agent_alias.clone())
     }
 
     fn usage_reset_hint_for(&self, agent: Option<&str>) -> Option<String> {

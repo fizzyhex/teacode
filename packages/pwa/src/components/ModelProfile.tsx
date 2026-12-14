@@ -7,7 +7,7 @@ import { fallbackHandleLabel, modelForHandle, modelLabel, type ModelHandle } fro
 import { formatContextWindow, reasoningLabel, reasoningLevels } from "../lib/composer.ts";
 import type { ChatSection, ModelInfo } from "../lib/protocol.ts";
 import { providerBrandKey, providerLabel, providerLogoUrl } from "../lib/providers.ts";
-import { closeModelProfile, modelProfile, openModelProfile, setModelBehavior, setModelNickname, type ProfileAnchor } from "../state/composer.ts";
+import { closeModelProfile, modelProfile, openModelProfile, setModelBehavior, setModelDefault, setModelNickname, type ProfileAnchor } from "../state/composer.ts";
 import { contextUsage } from "../state/context.ts";
 import { activeSession, daemonIdentity, hostName, isOwner, models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
@@ -215,6 +215,32 @@ function BehaviorFacts({ model }: { model: ModelInfo }) {
   );
 }
 
+/** The owner's default model (where a message naming none goes): the owner switches it; others see it only when on. */
+function DefaultFact({ model }: { model: ModelInfo }) {
+  const owner = isOwner.value;
+  const on = model.isDefault === true;
+  if (model.placeholder || !(owner || on)) return null;
+  return (
+    <Fact label="Default model">
+      <span class="mp-behavior">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Default model"
+          title="Messages that name no model, in a session without one, go to this model"
+          class={on ? "switch switch-on" : "switch"}
+          disabled={!owner}
+          onClick={() => void setModelDefault(model, !on)}
+        >
+          <span class="switch-knob" />
+        </button>
+        <span class="mp-muted mp-behavior-hint">When no model is named</span>
+      </span>
+    </Fact>
+  );
+}
+
 function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo | undefined }) {
   const provider = model?.provider ?? handle.provider;
   const localName = daemonIdentity.value?.deviceName || hostName.value || "This device";
@@ -281,6 +307,7 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
             </Fact>
           )}
           {model && <Fact label="Transport">{model.transport}</Fact>}
+          {model && <DefaultFact model={model} />}
           {model && <BehaviorFacts model={model} />}
         </div>
         <PerfSection

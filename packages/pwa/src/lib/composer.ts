@@ -293,6 +293,12 @@ export function usableModels(models: ModelInfo[]): ModelInfo[] {
   return models.filter((m) => !m.placeholder);
 }
 
+/** Who a message that names no model goes to: the owner's default model, else the first usable one (as the daemon picks). */
+export function defaultModel(models: ModelInfo[]): ModelInfo | undefined {
+  const usable = usableModels(models);
+  return usable.find((m) => m.isDefault) ?? usable[0];
+}
+
 /** Unique agent aliases in model order. */
 export function uniqueAliases(models: ModelInfo[]): string[] {
   const out: string[] = [];

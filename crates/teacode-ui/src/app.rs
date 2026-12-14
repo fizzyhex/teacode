@@ -3581,7 +3581,7 @@ impl TeaCodeApp {
                 return Some(found);
             }
         }
-        self.models.iter().find(|m| !m.placeholder)
+        crate::protocol::default_model(&self.models)
     }
 
     fn capable_model_label_for(&self, kind: MediaKind) -> Option<String> {
@@ -8272,7 +8272,7 @@ impl TeaCodeApp {
             }
             return Some(trimmed.to_string());
         }
-        self.models.iter().find(|m| !m.placeholder).map(crate::mentions::model_label)
+        crate::protocol::default_model(&self.models).map(crate::mentions::model_label)
     }
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
@@ -8912,7 +8912,7 @@ impl TeaCodeApp {
         });
         match mention {
             Some(m) => (m.agent.clone(), self.model_label(&m)),
-            None => match self.models.iter().find(|m| !m.placeholder) {
+            None => match crate::protocol::default_model(&self.models) {
                 Some(m) => (m.agent_alias.clone(), crate::mentions::model_label(m)),
                 None => ("agent".into(), "Agent".into()),
             },

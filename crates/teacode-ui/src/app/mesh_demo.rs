@@ -271,6 +271,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             stock: false,
             prose: false,
             behaviors: Vec::new(),
+            is_default: false,
         },
         ModelInfo {
             id: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M".into(),
@@ -299,6 +300,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             stock: false,
             prose: false,
             behaviors: Vec::new(),
+            is_default: false,
         },
         ModelInfo {
             id: "codex-1".into(),
@@ -327,6 +329,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             stock: false,
             prose: false,
             behaviors: Vec::new(),
+            is_default: false,
         },
     ]
     .into_iter()
@@ -361,6 +364,7 @@ fn demo_agent_models(device: &DeviceRef, provider: &str, alias: &str, ids: &[&st
             stock: false,
             prose: false,
             behaviors: Vec::new(),
+            is_default: false,
         })
         .collect()
 }

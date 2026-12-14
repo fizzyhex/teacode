@@ -202,6 +202,13 @@ export const ModelInfoSchema = z.object({
   prose: z.boolean().optional(),
   /** The behaviour settings this model offers (stock mode only for vendor agents). Absent: none. */
   behaviors: z.array(ModelBehaviorKeySchema).optional(),
+  /**
+   * The owner's default model (`models.setDefault`): a message that names no
+   * model, in a session that has none yet, goes to it. Set by the daemon
+   * serving this list (a linked device's own default doesn't carry over).
+   * Absent: not the default.
+   */
+  isDefault: z.boolean().optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
 
@@ -2013,6 +2020,18 @@ export const RpcMethods = {
     model: z.string().min(1),
     stock: z.boolean().optional(),
     prose: z.boolean().optional(),
+  }),
+  /**
+   * Owner only. Makes a model the default (`isDefault: true`), or stops it
+   * being the default (`false`; a no-op when another model is the default).
+   * Kept like nicknames. Without a default, a message that names no model goes
+   * to the first model found.
+   * Result: { defaultModel: string | null } (`<provider>/<model id>`); models.updated follows.
+   */
+  "models.setDefault": z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    isDefault: z.boolean(),
   }),
   /** Vendor agents' slash commands and skills, by provider id. Result: Record<string, AgentCommand[]>. */
   "agentCommands.list": z.object({}),

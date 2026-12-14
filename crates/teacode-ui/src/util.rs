@@ -983,6 +983,7 @@ mod tests {
             stock: false,
             prose: false,
             behaviors: Vec::new(),
+            is_default: false,
         }
     }
 

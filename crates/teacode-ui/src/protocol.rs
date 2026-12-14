@@ -502,6 +502,17 @@ pub struct ModelInfo {
     /// The behaviour settings this model offers: "stock" (vendor agents only), "prose".
     #[serde(default)]
     pub behaviors: Vec<String>,
+    /// The owner's default model (`models.setDefault`): a message that names no
+    /// model, in a session without one, goes to it.
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Who a message that names no model goes to: the owner's default model, else
+/// the first usable one (as the daemon picks).
+pub fn default_model(models: &[ModelInfo]) -> Option<&ModelInfo> {
+    let mut usable = models.iter().filter(|m| !m.placeholder);
+    usable.clone().find(|m| m.is_default).or_else(|| usable.next())
 }
 
 /// A vendor agent's slash command or skill (`agentCommands.list`).

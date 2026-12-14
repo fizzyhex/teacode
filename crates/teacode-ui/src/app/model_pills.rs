@@ -23,6 +23,8 @@ pub(super) struct ComposerExtras {
     pub nickname_seq: u64,
     /// Behaviour setting saves (stock mode, prose) in flight, by call tag.
     pub behavior_undo: HashMap<String, model_profile::BehaviorUndo>,
+    /// Default model saves in flight, by call tag.
+    pub default_undo: HashMap<String, model_profile::DefaultUndo>,
 }
 
 /// Whether a click keeps its menu open: Shift does (touch has no Shift).
@@ -188,6 +190,13 @@ impl TeaCodeApp {
             (t, Err(e)) if t.starts_with("composer.behavior:") => {
                 self.undo_behavior(t);
                 self.toast(format!("Couldn't save the setting: {e}"), true, cx);
+            }
+            (t, Ok(_)) if t.starts_with("composer.default:") => {
+                self.composer_x.default_undo.remove(t);
+            }
+            (t, Err(e)) if t.starts_with("composer.default:") => {
+                self.undo_default_model(t);
+                self.toast(format!("Couldn't save the default model: {e}"), true, cx);
             }
             _ => {}
         }

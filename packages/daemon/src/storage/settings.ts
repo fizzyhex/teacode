@@ -42,6 +42,11 @@ export interface DaemonSettings {
   nicknames: Record<string, string>;
   /** Per-model behaviour settings that are on, by `<provider>/<model id>` (see models.setBehavior). */
   modelBehaviors: Record<string, ModelBehaviors>;
+  /**
+   * The owner's default model, `<provider>/<model id>` (see models.setDefault):
+   * where a message goes when it names no model and its session has none yet.
+   */
+  defaultModel?: string;
   /** Phone notifications wait until this machine has had no input for this many minutes. */
   pushIdleMinutes: number;
   /**
@@ -194,6 +199,7 @@ export function readSettings(home: string): DaemonSettings {
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
     modelBehaviors: parseModelBehaviors(raw.modelBehaviors),
+    ...(typeof raw.defaultModel === "string" && raw.defaultModel.includes("/") ? { defaultModel: raw.defaultModel.trim() } : {}),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
     memory: raw.memory === true,
@@ -254,6 +260,7 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
   if (patch.licensing === null) {
     delete next.licensing;
   }
+  // `defaultModel: undefined` in the patch clears it (JSON leaves undefined out).
   writePrivateFileAtomic(settingsPath(home), `${JSON.stringify(next, null, 2)}\n`);
   return readSettings(home);
 }

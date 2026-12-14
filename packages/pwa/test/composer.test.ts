@@ -5,6 +5,7 @@ import {
   activeMentionQueryForModels,
   activeSlashQuery,
   agentDefaultModel,
+  defaultModel,
   agentGroupLabel,
   groupAgentRows,
   isAgentModel,
@@ -475,5 +476,17 @@ describe("one row per agent per device", () => {
     expect(groupAgentRows(only, (m) => m, () => undefined, true).filter((r) => r.kind === "item" && r.child)).toHaveLength(2);
     expect(groupAgentRows(only, (m) => m, () => false, true).filter((r) => r.kind === "item" && r.child)).toHaveLength(0);
     expect(groupAgentRows(all, (m) => m, () => undefined, true).some((r) => r.kind === "item" && r.child)).toBe(false);
+  });
+});
+
+describe("defaultModel", () => {
+  test("the owner's default model, else the first usable one", () => {
+    const ollama = model({ id: "llama", provider: "ollama", displayName: "Llama" });
+    const placeholder = model({ id: "x", provider: "setup", placeholder: true, isDefault: true });
+    expect(defaultModel([ollama, sonnet, opus])?.id).toBe("llama");
+    expect(defaultModel([ollama, { ...sonnet, isDefault: true }, opus])?.id).toBe("sonnet");
+    // A setup placeholder can't answer, marked or not.
+    expect(defaultModel([placeholder, ollama])?.id).toBe("llama");
+    expect(defaultModel([])).toBeUndefined();
   });
 });

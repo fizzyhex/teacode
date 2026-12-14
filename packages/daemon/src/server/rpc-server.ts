@@ -329,6 +329,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.engine.approvals.onOwnReviewerBlocked = () => void this.tips.refresh();
     this.engine.registry.setNicknames(initialSettings.nicknames);
     this.engine.registry.setModelBehaviors(initialSettings.modelBehaviors);
+    this.engine.registry.setDefaultModel(initialSettings.defaultModel ?? null);
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
     this.engine.mcp.setDevice(this.device);
@@ -1816,6 +1817,16 @@ export class DaemonRpcServer implements UiCommandRouter {
         writeSettings(this.home, { modelBehaviors: all });
         this.engine.registry.setModelBehaviors(all);
         return { stock, prose };
+      }
+      case "models.setDefault": {
+        const key = nicknameKey(params.provider as string, params.model as string);
+        const current = readSettings(this.home).defaultModel ?? null;
+        // Turning off a model that isn't the default leaves the default alone.
+        const next = params.isDefault ? key : current === key ? null : current;
+        // Save first: a default that can't be kept shouldn't show.
+        writeSettings(this.home, { defaultModel: next ?? undefined });
+        this.engine.registry.setDefaultModel(next);
+        return { defaultModel: next };
       }
       case "agentCommands.list":
         return this.engine.registry.agentCommands();

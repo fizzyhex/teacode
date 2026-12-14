@@ -32,6 +32,7 @@ import {
   stripSlashQuery,
   uniqueAliases,
   usableModels,
+  defaultModel,
   type ActiveQuery,
   type AgentGroup,
   type MentionOverrides,
@@ -344,10 +345,10 @@ export function Composer() {
 
   // The model chip: the pills and `@agent`s the message starts with (one further
   // in is only named, the current agent still answers), else the chip's pick,
-  // else the session's agent.
+  // else the session's agent, else the owner's default model.
   const resolveLegacy = (alias: string) => mentionsFromText(`@${alias}`, allModels, overrides)[0] ?? null;
   const leadingMentions = leadingMentionsOf({ text: draft, pills }, allModels, overrides, resolveLegacy);
-  const fallback = usableModels(allModels)[0];
+  const fallback = defaultModel(allModels);
   const target: Mention | null =
     leadingMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
   const targetModel = modelForMention(allModels, target);

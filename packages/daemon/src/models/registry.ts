@@ -211,9 +211,15 @@ export class ModelRegistry {
   /** Behaviour settings that differ from the default, by `<provider>/<model id>` (settings.json `modelBehaviors`). */
   private behaviors = new Map<string, ModelBehaviors>();
 
-  /** `m` with the owner's nickname and behaviour settings (see context/model-behavior.ts) on it. */
+  /** The owner's default model, `<provider>/<model id>` (settings.json `defaultModel`). */
+  private defaultModel: string | null = null;
+
+  /**
+   * `m` with the owner's nickname, behaviour settings (see context/model-behavior.ts)
+   * and default mark on it. A linked device's own marks are dropped first.
+   */
   private withNickname(m: ModelInfo): ModelInfo {
-    const { nickname: _nick, stock: _stock, prose: _prose, behaviors: _behaviors, ...rest } = m;
+    const { nickname: _nick, stock: _stock, prose: _prose, behaviors: _behaviors, isDefault: _default, ...rest } = m;
     const key = `${m.provider}/${m.id}`;
     const nick = this.nicknames.get(key);
     const offered = behaviorsFor(m);
@@ -225,12 +231,14 @@ export class ModelRegistry {
       // Stock mode is on unless the owner turned it off.
       ...(on?.stock !== false && offered.includes("stock") ? { stock: true } : {}),
       ...(on?.prose && offered.includes("prose") ? { prose: true } : {}),
+      ...(this.defaultModel === key ? { isDefault: true } : {}),
     };
     // The same object when nothing changed, so an unchanged list compares equal.
     const same =
       m.nickname === next.nickname &&
       m.stock === next.stock &&
       m.prose === next.prose &&
+      m.isDefault === next.isDefault &&
       (m.behaviors ?? []).join() === (next.behaviors ?? []).join();
     return same ? m : next;
   }
@@ -241,6 +249,19 @@ export class ModelRegistry {
     if (this.all.length === 0 && this.detected.length === 0) return;
     this.rebuild();
     this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /** Sets (or with null clears) the owner's default model; emits models.updated when the list was built. */
+  setDefaultModel(key: string | null): void {
+    this.defaultModel = key;
+    if (this.all.length === 0 && this.detected.length === 0) return;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /** The owner's default model key, if one is set (it may not be detected right now). */
+  getDefaultModel(): string | null {
+    return this.defaultModel;
   }
 
   /** Replaces every nickname (from settings.json); emits models.updated when the list was built. */
@@ -535,6 +556,9 @@ export class ModelRegistry {
     if (this.all.length === 0 && this.detected.length === 0) return null;
 
     if (!mention) {
+      // The owner's default, while it is found; otherwise the first model found.
+      const chosen = this.detected.find((m) => m.isDefault);
+      if (chosen) return { model: chosen, reasoning: this.clampReasoning(chosen) };
       const pool = this.detected.filter((m) => m.runsOn !== "remote-session");
       if (pool.length === 0) return null;
       const first = pool.find((m) => m.role !== "researcher" && m.transport !== "remote") ?? pool[0]!;

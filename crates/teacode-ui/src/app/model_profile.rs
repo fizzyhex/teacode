@@ -28,6 +28,25 @@ pub(super) struct BehaviorUndo {
     shown: bool,
 }
 
+/// A default model shown before the daemon confirmed it, and the one it replaced
+/// (`(provider, model id)`; None: no default).
+pub(super) struct DefaultUndo {
+    previous: Option<(String, String)>,
+    shown: Option<(String, String)>,
+}
+
+/// The owner's default model, as `(provider, model id)`.
+fn default_key(models: &[ModelInfo]) -> Option<(String, String)> {
+    models.iter().find(|m| m.is_default).map(|m| (m.provider.clone(), m.id.clone()))
+}
+
+/// Marks `key` as the default model and unmarks the rest (one default at most).
+fn mark_default(models: &mut [ModelInfo], key: Option<&(String, String)>) {
+    for m in models {
+        m.is_default = key.is_some_and(|(p, id)| &m.provider == p && &m.id == id);
+    }
+}
+
 /// A per-model behaviour setting (`models.setBehavior`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Behavior {
@@ -301,6 +320,29 @@ impl TeaCodeApp {
         }
     }
 
+    /// Makes the card's model the default for messages that name none, or stops it being the default.
+    fn set_default_model(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(card) = self.composer_x.profile.as_ref() else { return };
+        let key = (card.provider.clone(), card.model.clone());
+        self.composer_x.nickname_seq += 1;
+        let tag = format!("composer.default:{}", self.composer_x.nickname_seq);
+        self.client.call(tag.clone(), "models.setDefault", json!({ "provider": key.0, "model": key.1, "isDefault": on }));
+        // Shown at once; models.updated confirms it, a failed save undoes it.
+        let previous = default_key(&self.models);
+        let shown = if on { Some(key) } else { previous.clone().filter(|p| *p != key) };
+        mark_default(&mut self.models, shown.as_ref());
+        self.composer_x.default_undo.insert(tag, DefaultUndo { previous, shown });
+        cx.notify();
+    }
+
+    /// Puts back the default a failed save replaced, unless something newer changed it since.
+    pub(super) fn undo_default_model(&mut self, tag: &str) {
+        let Some(u) = self.composer_x.default_undo.remove(tag) else { return };
+        if default_key(&self.models) == u.shown {
+            mark_default(&mut self.models, u.previous.as_ref());
+        }
+    }
+
     pub(super) fn after_nickname_change(&mut self, cx: &mut Context<Self>) {
         let mut aliases = unique_aliases(&self.models);
         for m in &self.models {
@@ -447,6 +489,35 @@ impl TeaCodeApp {
                 );
             }
             facts.push(row("Transport", text(m.transport.clone())));
+            // The default model: the owner switches it; others see it only when on.
+            if !m.placeholder && (owner || m.is_default) {
+                let on = m.is_default;
+                facts.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(label("Default model"))
+                        .child(toggle_switch(
+                            SharedString::from("profile-default-model"),
+                            on,
+                            owner,
+                            Some("Messages that name no model, in a session without one, go to this model"),
+                            cx.listener(move |this, _ev, _w, cx| this.set_default_model(!on, cx)),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(colors::TEXT_MUTED())
+                                .child("When no model is named"),
+                        )
+                        .into_any_element(),
+                );
+            }
             // Behaviour settings: the owner toggles them; others see the ones that are on.
             for key in [Behavior::Stock, Behavior::Prose] {
                 let on = key.value(m);
@@ -643,6 +714,32 @@ mod tests {
         let api = row(serde_json::json!({ "prose": true, "behaviors": ["prose"] }));
         assert!(!api.offers("stock"));
         assert_eq!(api.behavior_tags().as_deref(), Some("prose"));
+    }
+
+    #[test]
+    fn one_default_model_at_most_and_the_composer_prefers_it() {
+        let row = |provider: &str, id: &str, extra: serde_json::Value| -> ModelInfo {
+            let mut v = serde_json::json!({
+                "id": id, "provider": provider, "transport": "pi-ai", "displayName": id, "agentAlias": provider,
+                "contextWindow": 1000, "supportsReasoning": false, "defaultReasoning": "none", "supportsPromptCache": true,
+            });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        let mut models = vec![
+            row("setup", "x", serde_json::json!({ "placeholder": true })),
+            row("ollama", "llama", serde_json::json!({})),
+            row("anthropic", "opus", serde_json::json!({ "isDefault": true })),
+        ];
+        // An older daemon sends no mark: the first usable model, as before.
+        assert!(!models[1].is_default);
+        assert_eq!(crate::protocol::default_model(&models).map(|m| m.id.as_str()), Some("opus"));
+        let llama = ("ollama".to_string(), "llama".to_string());
+        mark_default(&mut models, Some(&llama));
+        assert_eq!(default_key(&models), Some(llama));
+        assert!(!models[2].is_default);
+        mark_default(&mut models, None);
+        assert_eq!(crate::protocol::default_model(&models).map(|m| m.id.as_str()), Some("llama"));
     }
 
     #[test]

@@ -105,7 +105,7 @@ export function mentionFor(model: ModelInfo, effort?: ReasoningLevel): Mention {
 /**
  * Who answers the session's next message without a mention of its own: the
  * model `/session model` picked, else the session's agent, else the default.
- * Like the PWA's chip: its pick, else the session's agent, else the first model.
+ * Like the PWA's chip: its pick, else the session's agent, else the default model.
  */
 export async function currentModel(
   engine: SessionEngine,
