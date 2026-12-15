@@ -18,7 +18,7 @@
 // worker. The cost is one local round trip per new connection to such a host.
 
 import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { addUntrustedGitRoots } from "../git/git.ts";
@@ -671,6 +671,30 @@ export class SandboxService implements SandboxControl {
     roots.push(sessionSandboxDir(meta.id, { root: this.root }));
     roots.push(getSessionChatDir(paths, meta.id), getSessionTmpDir(paths, meta.id));
     return roots;
+  }
+
+  /**
+   * Copies of a message's attachments where the session's sandbox can read
+   * them: they're saved in the user's chat folder, inside their profile, which
+   * the sandbox user can't open. Written afresh (not copied with their
+   * security) so they take the sandbox folder's access. Maps original → copy;
+   * one that can't be copied keeps its original path.
+   */
+  async readableAttachments(sessionId: string, paths: readonly string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (!paths.length) return out;
+    const dir = join(sessionSandboxDir(sessionId, { root: this.root }), "attachments");
+    await mkdir(dir, { recursive: true });
+    for (const src of paths) {
+      const copy = join(dir, basename(src));
+      try {
+        if (!existsSync(copy)) await writeFile(copy, await readFile(src));
+        out.set(src, copy);
+      } catch {
+        // The agent sees the original path, and the sandbox's refusal if it tries it.
+      }
+    }
+    return out;
   }
 
   /**

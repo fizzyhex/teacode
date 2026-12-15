@@ -725,8 +725,8 @@ describe("where the bot isn't (answer-only mode)", () => {
     const id = absentPrompt("what's up");
     expect(await firstCallback(id)).toEqual({ type: 5, data: {} });
     const edit = await until(() => originals(id)[0], "the answer in the response");
-    // The echo opens it; a short reply is one standard message.
-    expect(json(edit).content).toBe("> what's up\nHello from teacode");
+    // No echo of the prompt (user, 2026-12-15); a short reply is one standard message.
+    expect(json(edit).content).toBe("Hello from teacode");
     expect(followups(id)).toHaveLength(0);
     await sleep(150);
     expect(intrusions()).toEqual([]);
@@ -741,7 +741,7 @@ describe("where the bot isn't (answer-only mode)", () => {
     adapter.plan = () => text("one\ntwo\nthree");
     const id = absentPrompt("count");
     const edit = await until(() => originals(id)[0], "the answer");
-    expect(json(edit).content).toBe("> count\none\ntwo\nthree");
+    expect(json(edit).content).toBe("one\ntwo\nthree");
     await sleep(150);
     expect(followups(id)).toHaveLength(0);
     expect(intrusions()).toEqual([]);
@@ -821,7 +821,7 @@ describe("where the bot isn't (answer-only mode)", () => {
     adapter.release();
     const dm = await until(() => sends("DM1")[0], "the answer in the DM");
     expect(textOf(dm)).toContain("Hello from teacode");
-    expect(textOf(dm)).toContain("> think hard");
+    expect(textOf(dm)).not.toContain("> think hard");
     expect(dm.body.message_reference).toBeUndefined();
     expect(fake.callsTo("POST", "/users/@me/channels")[0]!.body).toEqual({ recipient_id: OWNER.id });
     expect(originals(id)).toHaveLength(1);
@@ -844,7 +844,7 @@ describe("where the bot isn't (answer-only mode)", () => {
   test("a group DM works the same way", async () => {
     await configured();
     const id = absentPrompt("hey all", { groupDm: true });
-    expect(json(await until(() => originals(id)[0], "the answer")).content).toBe("> hey all\nHello from teacode");
+    expect(json(await until(() => originals(id)[0], "the answer")).content).toBe("Hello from teacode");
     expect(store().botAbsent("GD1")).toBe(true);
     await sleep(150);
     expect(intrusions()).toEqual([]);

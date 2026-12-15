@@ -2143,10 +2143,10 @@ export class SessionEngine {
     await this.compactor.emitUsage(sessionId, this.contextAgent(sessionId, meta.activeAgents[0])?.model ?? null).catch(() => {});
   }
 
-  private formatAttachmentsSection(attachments: MediaAttachment[]): string {
+  private formatAttachmentsSection(attachments: MediaAttachment[], readable?: Map<string, string>): string {
     if (attachments.length === 0) return "";
     const lines = attachments.map(
-      (a) => `- ${a.name} (${a.mimeType}, ${formatSize(a.sizeBytes)}): ${a.path}`,
+      (a) => `- ${a.name} (${a.mimeType}, ${formatSize(a.sizeBytes)}): ${readable?.get(a.path) ?? a.path}`,
     );
     return `<attachments>\n${lines.join("\n")}\nUse \`tc read <path>\` to inspect attached media.\n</attachments>`;
   }
@@ -3217,7 +3217,11 @@ export class SessionEngine {
     // The message as typed, for a handover ticket.
     const originText = handles.any ? withFilePaths(handles.labelText, msg.files ?? [], fileCwd) : textForAgent;
     const notes = (msg.editedFiles ?? []).map((edited) => sectionEditedNote(edited));
-    const attachmentsBlock = this.formatAttachmentsSection(msg.attachments ?? []);
+    // A sandboxed session's commands can't open the chat folder: they get copies in the sandbox's own.
+    const attached = msg.attachments ?? [];
+    const readable =
+      attached.length && meta.sandbox?.enabled ? await this.sandbox.readableAttachments(sessionId, attached.map((a) => a.path)).catch(() => undefined) : undefined;
+    const attachmentsBlock = this.formatAttachmentsSection(attached, readable);
 
     if (subagentId) {
       const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);

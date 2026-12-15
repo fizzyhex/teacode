@@ -4,7 +4,7 @@
 // (sandbox-live.test.ts runs the real thing, opt-in).
 
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionEngine } from "../engine/session-engine.ts";
@@ -337,6 +337,19 @@ describe("sessions and shells", () => {
     expect(Object.keys(backend.wrapped[0]!.env)).not.toContain("TEACODE_HOME");
     expect((await engine.listSessions()).find((s) => s.id === id)?.sandboxed).toBe(true);
     expect((await engine.listSessions()).find((s) => s.id === plain.id)?.sandboxed).toBeUndefined();
+  });
+
+  test("attachments are copied where the sandbox can read them; an unreadable one keeps its path", async () => {
+    const id = await sandboxedSession();
+    const src = join(root, "chat", id, "media", "image-png-abc.png");
+    mkdirSync(join(root, "chat", id, "media"), { recursive: true });
+    writeFileSync(src, "png-bytes");
+    const missing = join(root, "chat", id, "media", "gone.png");
+    const copies = await engine.sandbox.readableAttachments(id, [src, missing]);
+    const copy = copies.get(src)!;
+    expect(grantFolderKey(copy)).toBe(grantFolderKey(join(root, "sbx-root", "sessions", id, "attachments", "image-png-abc.png")));
+    expect(readFileSync(copy, "utf8")).toBe("png-bytes");
+    expect(copies.has(missing)).toBe(false);
   });
 
   test("a background shell and a stop go through the worker too", async () => {

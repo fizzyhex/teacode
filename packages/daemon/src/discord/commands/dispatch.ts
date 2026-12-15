@@ -66,8 +66,6 @@ import { sandboxModelRefusal } from "../../sandbox/models.ts";
 const FORM_TTL_MS = 15 * 60_000;
 /** The echo's quote stays within one text display. */
 const MAX_ECHO_CHARS = 3_800;
-/** Where the bot isn't, the echo opens the answer's own message: kept short. */
-const MAX_LEAD_CHARS = 600;
 const FORM_PREFIX = "tc:m:";
 
 const NO_ACCESS = "-# You don't have access to teacode here.";
@@ -129,9 +127,9 @@ const quote = (text: string): string =>
     .map((l) => `> ${l}`)
     .join("\n");
 
-function clipQuote(text: string, max = MAX_ECHO_CHARS): string {
+function clipQuote(text: string): string {
   const q = quote(text);
-  return q.length <= max ? q : `${q.slice(0, max - 1)}…`;
+  return q.length <= MAX_ECHO_CHARS ? q : `${q.slice(0, MAX_ECHO_CHARS - 1)}…`;
 }
 
 function showPath(abs: string): string {
@@ -363,7 +361,7 @@ export class DiscordCommands {
         : undefined;
     const attached = images.length ? `📎 ${images.map((a) => escapeText(a.name ?? "picture")).join(", ")}` : undefined;
     const line = [picked, folder ? `in ${showPath(folder)}` : undefined, attached].filter(Boolean);
-    // Where the bot isn't, the response is the answer's ("thinking…" until then), and the echo opens it.
+    // Where the bot isn't, the response is the answer's ("thinking…" until then).
     let echoId: string | null;
     if (where.botAbsent) {
       await r.defer(false);
@@ -404,8 +402,8 @@ export class DiscordCommands {
     if (input.sandbox !== undefined) await this.applySandbox(sessionId, input.sandbox, speaker);
     if (folder) await engine.setSessionCwd(sessionId, folder);
 
-    const lead = [...(input.text ? [clipQuote(input.text, MAX_LEAD_CHARS)] : []), ...(line.length ? [`-# ${line.join(", ")}`] : [])].join("\n");
-    const answerOnly = where.botAbsent ? this.answerOnly(r, where, lead) : undefined;
+    // Where the bot isn't, the answer stands alone: Discord already shows who used /prompt (user, 2026-12-15: no echo).
+    const answerOnly = where.botAbsent ? this.answerOnly(r, where) : undefined;
     const trigger: Trigger = {
       channelId: where.channelId,
       messageId: echoId,
