@@ -21,16 +21,19 @@ export function planAnswer(store: DiscordStore, sessionId: string, trigger: Trig
   const announces = Boolean(personal && !personal.announced && personal.scopeId === channelId);
   if (announces) leads.push(`<@${personal!.userId}>'s personal session`);
   // "Reply" on someone else's message: the reply doesn't ping its author; the line names (and pings) who asked.
-  if (trigger.askedBy) {
+  // (An interaction's response already shows who asked.)
+  if (trigger.askedBy && !trigger.answerOnly) {
     if (!(announces && personal!.userId === trigger.askedBy)) leads.push(`asked by <@${trigger.askedBy}>`);
     ping.push(trigger.askedBy);
   }
+  // Where the bot isn't, the answer is the interaction's response: nothing to reply to; it opens with the prompt's echo.
+  const lead = [trigger.answerOnly?.lead, leads.length ? `-# ${leads.join(", ")}` : undefined].filter(Boolean).join("\n");
   return {
     target: {
       channelId,
-      ...(trigger.answerChannelId ? {} : { replyTo: trigger.messageId }),
+      ...(trigger.answerChannelId || trigger.answerOnly ? {} : { replyTo: trigger.messageId }),
       ...(trigger.askedBy ? { noReplyPing: true } : {}),
-      ...(leads.length ? { lead: `-# ${leads.join(", ")}` } : {}),
+      ...(lead ? { lead } : {}),
       ...(ping.length ? { pingUsers: ping } : {}),
     },
     announces,

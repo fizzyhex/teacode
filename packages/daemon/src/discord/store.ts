@@ -475,6 +475,27 @@ export class DiscordStore {
     this.db.query("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
   }
 
+  // --- where the bot isn't ------------------------------------------------------
+
+  /**
+   * Whether the bot is missing from a server (by its id) or a group DM (by the
+   * channel's): only the user installed teacode there, as its interactions last said.
+   */
+  botAbsent(placeId: string): boolean {
+    return this.get(`absent:${placeId}`) === "1";
+  }
+
+  setBotAbsent(placeId: string, absent: boolean): void {
+    if (this.botAbsent(placeId) === absent) return;
+    if (absent) this.set(`absent:${placeId}`, "1");
+    else this.db.query("DELETE FROM kv WHERE key = ?").run(`absent:${placeId}`);
+  }
+
+  /** The bot isn't where this scope (or personal session) is. */
+  scopeBotAbsent(scope: { scopeId: string; guildId: string | null }): boolean {
+    return this.botAbsent(scope.guildId ?? scope.scopeId);
+  }
+
   // --- messages -------------------------------------------------------------
 
   recordMessage(row: MessageRow): void {

@@ -24,6 +24,7 @@ import { messageBody } from "./render/plain.ts";
 import { fence } from "./render/split.ts";
 import { svgToWebp } from "./raster.ts";
 import { mermaidToWebp } from "./mermaid.ts";
+import { channelOutlet, type Outlet } from "./outlet.ts";
 import type { DiscordRest, UploadFile } from "./rest.ts";
 import { looksLikeMedia } from "../server/web.ts";
 import { getDefaultStoragePaths, resolveCwd } from "../storage/paths.ts";
@@ -45,6 +46,8 @@ export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_SVG_BYTES = 2 * 1024 * 1024;
 /** Files one Discord message may carry. */
 const MAX_FILES_PER_MESSAGE = 10;
+/** Messages one answer takes at most before the rest goes in response.md (the renderer's default). */
+const DEFAULT_MAX_MESSAGES = 3;
 /** Longest error a failed turn's note shows. */
 const MAX_ERROR_CHARS = 300;
 
@@ -393,6 +396,8 @@ export function placeDetailsFooter(
 export async function postAnswer(opts: {
   rest: DiscordRest;
   target: AnswerTarget;
+  /** Where it goes instead of `target.channelId` (an interaction's response, where the bot isn't). */
+  out?: Outlet;
   markdown: string;
   turn: TurnSummary;
   cwd?: string;
@@ -404,7 +409,14 @@ export async function postAnswer(opts: {
   emoji?: (key: string) => string | undefined;
 }): Promise<string[]> {
   const { rest, target, turn } = opts;
-  const rendered = renderAnswer(opts.markdown, { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, emoji: opts.emoji });
+  const out = opts.out ?? channelOutlet(rest, target.channelId);
+  // Only so many messages fit where it goes: the rest is the response.md.
+  const room = out.room();
+  const rendered = renderAnswer(
+    opts.markdown,
+    { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, emoji: opts.emoji },
+    Number.isFinite(room) ? { maxMessages: Math.max(1, Math.min(DEFAULT_MAX_MESSAGES, room)) } : {},
+  );
   const prepared = await prepareRendered(rendered, opts.log);
   const last = prepared[prepared.length - 1];
   if (rendered.overflow && last) {
@@ -433,27 +445,28 @@ export async function postAnswer(opts: {
       },
       ...(first && target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
     };
-    const sent = await rest.send(target.channelId, body, m.files);
-    ids.push(sent.id);
+    ids.push(await out.send(body, m.files));
   }
-  if (separateFooter && footer) {
-    const sent = await rest.send(target.channelId, {
-      ...messageBody([footer], SUPPRESS_NOTIFICATIONS),
-      allowed_mentions: { parse: [] },
-    });
-    ids.push(sent.id);
+  // The Details button on its own, where there's still room for it.
+  if (separateFooter && footer && ids.length < room) {
+    ids.push(
+      await out.send({
+        ...messageBody([footer], SUPPRESS_NOTIFICATIONS),
+        allowed_mentions: { parse: [] },
+      }),
+    );
   }
   return ids;
 }
 
 /** A failed turn that said nothing: a short silent note. */
-export async function postErrorNote(rest: DiscordRest, target: AnswerTarget, error: string, warning = "⚠️"): Promise<string> {
-  const sent = await rest.send(target.channelId, {
+export async function postErrorNote(rest: DiscordRest | Outlet, target: AnswerTarget, error: string, warning = "⚠️"): Promise<string> {
+  const out = "room" in rest ? rest : channelOutlet(rest, target.channelId);
+  return out.send({
     ...messageBody([errorNote(error, warning)], SUPPRESS_NOTIFICATIONS),
     allowed_mentions: { parse: [] },
     ...(target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
   });
-  return sent.id;
 }
 
 /** The note a failed turn that said nothing posts. */

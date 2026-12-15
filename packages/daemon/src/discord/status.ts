@@ -39,6 +39,7 @@ import { actionRow, clipLabel, LIMITS, textDisplay } from "./render/components.t
 import { escapeText } from "./render/inline.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
 import { fence } from "./render/split.ts";
+import { channelOutlet, type InteractionOutlet, type Outlet } from "./outlet.ts";
 import type { DiscordRest } from "./rest.ts";
 import type { DiscordStore } from "./store.ts";
 
@@ -63,6 +64,8 @@ export interface StatusHost {
   prompterOf(sessionId: string): string | null;
   /** The message a session's card replies to (its turn's trigger), when it's in the card's channel. */
   replyTargetOf?(sessionId: string): string | null;
+  /** Where the bot isn't: the running turn's interaction, whose follow-ups the cards go out as. */
+  answerOnlyOf?(sessionId: string): InteractionOutlet | null;
   /** Whether the session has a turn running now (network cards asked during a turn go with it). */
   isTurnRunning?(sessionId: string): boolean;
   track<T>(p: Promise<T>): Promise<T>;
@@ -73,6 +76,8 @@ export interface StatusHost {
 interface Card {
   sessionId: string;
   channelId: string;
+  /** What posted it (and edits and removes it). */
+  out: Outlet;
   /** Resolves to the posted message's id (null: posting failed). */
   posted: Promise<string | null>;
   gone?: boolean;
@@ -104,6 +109,7 @@ interface Task {
 interface Widget {
   sessionId: string;
   channelId: string;
+  out: Outlet;
   tasks: Map<string, Task>;
   messageId?: string;
   lastEdit: number;
@@ -227,14 +233,29 @@ export class StatusCards {
 
   // --- posting ---------------------------------------------------------------------
 
+  /** Where a session's cards go now: its turn's interaction where the bot isn't, else its channel. */
+  private placeOf(sessionId: string): { channelId: string; out: Outlet } | null {
+    const answerOnly = this.host.answerOnlyOf?.(sessionId);
+    if (answerOnly) return { channelId: answerOnly.channelId, out: answerOnly };
+    const channelId = this.host.channelOf(sessionId);
+    return channelId ? { channelId, out: channelOutlet(this.host.rest, channelId) } : null;
+  }
+
   /** Who a card pings: a respondent's Discord id, else the owner when they can see the channel. */
-  private async pingFor(channelId: string, respondent: PermissionRequest["respondent"] | undefined, fallback: string | null): Promise<string | null> {
+  private async pingFor(
+    place: { channelId: string; out: Outlet },
+    respondent: PermissionRequest["respondent"] | undefined,
+    fallback: string | null,
+  ): Promise<string | null> {
+    const channelId = place.channelId;
     const owner = this.host.ownerIds()[0] ?? null;
     if (respondent) {
       if (respondent.id.startsWith(DISCORD_AUTHOR_PREFIX)) return respondent.id.slice(DISCORD_AUTHOR_PREFIX.length);
       if (respondent.id === "owner") return owner;
     }
     if (fallback) return fallback;
+    // Where the bot isn't, it can't look: no ping.
+    if (!place.out.botPresent) return null;
     return owner && (await this.ownerCanSee(channelId, owner)) ? owner : null;
   }
 
@@ -256,19 +277,25 @@ export class StatusCards {
     return here;
   }
 
-  private async post(channelId: string, components: APIMessageTopLevelComponent[], ping: string | null): Promise<string> {
-    const sent = await this.host.rest.send(channelId, {
-      flags: ping ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-      components,
-      allowed_mentions: ping ? { parse: [], users: [ping] } : { parse: [] },
-    });
-    return sent.id;
+  private post(out: Outlet, components: APIMessageTopLevelComponent[], ping: string | null): Promise<string> {
+    return out.send(
+      {
+        flags: ping ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+        components,
+        allowed_mentions: ping ? { parse: [], users: [ping] } : { parse: [] },
+      },
+      [],
+      { aside: true },
+    );
   }
 
+  /** Recorded for the cleanup after a restart: only what the bot can reach in a channel then. */
   private record(card: Card, messageId: string, ref: string): void {
+    const channelId = card.out.channelOf(messageId);
+    if (!channelId) return;
     this.host.store.recordMessage({
       messageId,
-      channelId: card.channelId,
+      channelId,
       sessionId: card.sessionId,
       role: "status",
       turnId: null,
@@ -284,28 +311,28 @@ export class StatusCards {
     card.gone = true;
     void this.host.track(
       card.posted.then(async (messageId) => {
-        if (messageId) await this.remove(card.channelId, messageId);
+        if (messageId) await this.remove(card.out, messageId);
       }),
     );
   }
 
-  private async remove(channelId: string, messageId: string): Promise<void> {
+  private async remove(out: Outlet, messageId: string): Promise<void> {
     this.host.store.forgetMessage(messageId);
-    await this.host.rest.remove(channelId, messageId).catch((err: unknown) => this.host.log(`discord: removing a card failed: ${describe(err)}`));
+    await out.remove(messageId).catch((err: unknown) => this.host.log(`discord: removing a card failed: ${describe(err)}`));
   }
 
   // --- approvals ---------------------------------------------------------------------
 
   private openPermission(req: PermissionRequest): void {
-    const channelId = this.host.channelOf(req.sessionId);
-    if (!channelId || this.perms.has(req.requestId)) return;
-    const card: Card = { sessionId: req.sessionId, channelId, posted: Promise.resolve(null) };
+    const place = this.placeOf(req.sessionId);
+    if (!place || this.perms.has(req.requestId)) return;
+    const card: Card = { sessionId: req.sessionId, ...place, posted: Promise.resolve(null) };
     card.posted = this.host.track(
       (async () => {
-        const ping = await this.pingFor(channelId, req.respondent, null);
-        const id = await this.post(channelId, this.permissionCard(req, ping), ping);
+        const ping = await this.pingFor(place, req.respondent, null);
+        const id = await this.post(place.out, this.permissionCard(req, ping), ping);
         this.record(card, id, `perm:${req.requestId}`);
-        if (card.gone) await this.remove(channelId, id);
+        if (card.gone) await this.remove(place.out, id);
         return id;
       })().catch((err: unknown) => {
         this.host.log(`discord: approval card failed: ${describe(err)}`);
@@ -336,15 +363,15 @@ export class StatusCards {
 
   private openAsk(ask: AskInfo): void {
     if (ask.status !== "pending" || this.asks.has(ask.id)) return;
-    const channelId = this.host.channelOf(ask.sessionId);
-    if (!channelId) return;
-    const card: AskCard = { sessionId: ask.sessionId, channelId, posted: Promise.resolve(null), ask, answers: new Map(), held: new Map() };
+    const place = this.placeOf(ask.sessionId);
+    if (!place) return;
+    const card: AskCard = { sessionId: ask.sessionId, ...place, posted: Promise.resolve(null), ask, answers: new Map(), held: new Map() };
     card.posted = this.host.track(
       (async () => {
-        const ping = ask.background ? null : await this.pingFor(channelId, undefined, this.host.prompterOf(ask.sessionId));
-        const id = await this.post(channelId, this.askCard(card, ping), ping);
+        const ping = ask.background ? null : await this.pingFor(place, undefined, this.host.prompterOf(ask.sessionId));
+        const id = await this.post(place.out, this.askCard(card, ping), ping);
         this.record(card, id, `ask:${ask.id}`);
-        if (card.gone) await this.remove(channelId, id);
+        if (card.gone) await this.remove(place.out, id);
         return id;
       })().catch((err: unknown) => {
         this.host.log(`discord: ask card failed: ${describe(err)}`);
@@ -415,13 +442,13 @@ export class StatusCards {
    * prompter, a friend in the session or an owner. Not bound to Discord: denied.
    */
   askNetwork(ask: NetworkAsk): Promise<NetworkAnswer> {
-    const channelId = this.host.channelOf(ask.sessionId);
-    if (!channelId || this.stopped) return Promise.resolve("deny");
+    const place = this.placeOf(ask.sessionId);
+    if (!place || this.stopped) return Promise.resolve("deny");
     return new Promise<NetworkAnswer>((resolve) => {
       const key = String(++this.nextKey);
       const card: NetworkCard = {
         sessionId: ask.sessionId,
-        channelId,
+        ...place,
         posted: Promise.resolve(null),
         ask,
         inTurn: this.host.isTurnRunning?.(ask.sessionId) ?? false,
@@ -429,17 +456,21 @@ export class StatusCards {
       };
       card.posted = this.host.track(
         (async () => {
-          const ping = await this.pingFor(channelId, undefined, this.host.prompterOf(ask.sessionId));
+          const ping = await this.pingFor(place, undefined, this.host.prompterOf(ask.sessionId));
           const replyTo = this.host.replyTargetOf?.(ask.sessionId) ?? null;
-          const sent = await this.host.rest.send(channelId, {
-            flags: ping ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-            components: this.networkCard(key, card, ping),
-            allowed_mentions: ping ? { parse: [], users: [ping] } : { parse: [] },
-            ...(replyTo ? { message_reference: { message_id: replyTo, fail_if_not_exists: false } } : {}),
-          });
-          this.record(card, sent.id, `net:${key}`);
-          if (card.gone) await this.remove(channelId, sent.id);
-          return sent.id;
+          const id = await place.out.send(
+            {
+              flags: ping ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+              components: this.networkCard(key, card, ping),
+              allowed_mentions: ping ? { parse: [], users: [ping] } : { parse: [] },
+              ...(replyTo ? { message_reference: { message_id: replyTo, fail_if_not_exists: false } } : {}),
+            },
+            [],
+            { aside: true },
+          );
+          this.record(card, id, `net:${key}`);
+          if (card.gone) await this.remove(place.out, id);
+          return id;
         })().catch((err: unknown) => {
           this.host.log(`discord: network card failed: ${describe(err)}`);
           // Nobody can answer a card that never appeared.
@@ -490,7 +521,7 @@ export class StatusCards {
     card.resolve(answer);
     void this.host.track(
       card.posted.then(async (messageId) => {
-        if (messageId) await this.remove(card.channelId, messageId);
+        if (messageId) await this.remove(card.out, messageId);
       }),
     );
   }
@@ -507,12 +538,16 @@ export class StatusCards {
     await this.ack(i);
     this.closeNetwork(key, answer);
     if (answer === "folder") {
-      await this.host.rest
-        .send(card.channelId, {
-          content: `-# allowed \`${card.ask.host.replace(/`/g, "")}\` for this folder.`,
-          flags: SUPPRESS_NOTIFICATIONS,
-          allowed_mentions: { parse: [] },
-        })
+      await card.out
+        .send(
+          {
+            content: `-# allowed \`${card.ask.host.replace(/`/g, "")}\` for this folder.`,
+            flags: SUPPRESS_NOTIFICATIONS,
+            allowed_mentions: { parse: [] },
+          },
+          [],
+          { aside: true },
+        )
         .catch((err: unknown) => this.host.log(`discord: network note failed: ${describe(err)}`));
     }
   }
@@ -522,9 +557,9 @@ export class StatusCards {
   private addTask(sessionId: string, kind: Task["kind"], id: string, title: string): void {
     let w = this.widgets.get(sessionId);
     if (!w) {
-      const channelId = this.host.channelOf(sessionId);
-      if (!channelId) return;
-      w = { sessionId, channelId, tasks: new Map(), lastEdit: 0, chain: Promise.resolve() };
+      const place = this.placeOf(sessionId);
+      if (!place) return;
+      w = { sessionId, ...place, tasks: new Map(), lastEdit: 0, chain: Promise.resolve() };
       this.widgets.set(sessionId, w);
     }
     const key = String(++this.nextKey);
@@ -560,25 +595,23 @@ export class StatusCards {
     const run = async () => {
       if (w.tasks.size === 0) {
         if (this.widgets.get(w.sessionId) === w) this.widgets.delete(w.sessionId);
-        if (w.messageId) await this.remove(w.channelId, w.messageId);
+        if (w.messageId) await this.remove(w.out, w.messageId);
         w.messageId = undefined;
         return;
       }
       const components = this.widgetCard(w);
       w.lastEdit = Date.now();
       if (w.messageId) {
-        await this.host.rest.edit(w.channelId, w.messageId, { components });
+        await w.out.edit(w.messageId, { components });
         return;
       }
-      const sent = await this.host.rest.send(w.channelId, {
-        flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-        components,
-        allowed_mentions: { parse: [] },
-      });
-      w.messageId = sent.id;
+      const id = await w.out.send({ flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS, components, allowed_mentions: { parse: [] } }, [], { aside: true });
+      w.messageId = id;
+      const channelId = w.out.channelOf(id);
+      if (!channelId) return;
       this.host.store.recordMessage({
-        messageId: sent.id,
-        channelId: w.channelId,
+        messageId: id,
+        channelId,
         sessionId: w.sessionId,
         role: "status",
         turnId: null,
@@ -622,7 +655,7 @@ export class StatusCards {
     for (const row of this.host.store.statusCards()) {
       const ref = row.ref ?? "";
       const keep = (cards: Map<string, Card>, id: string) => {
-        cards.set(id, { sessionId: row.sessionId, channelId: row.channelId, posted: Promise.resolve(row.messageId) });
+        cards.set(id, { sessionId: row.sessionId, channelId: row.channelId, out: channelOutlet(this.host.rest, row.channelId), posted: Promise.resolve(row.messageId) });
       };
       if (ref.startsWith("perm:")) {
         const id = ref.slice(5);
@@ -637,6 +670,7 @@ export class StatusCards {
           this.asks.set(id, {
             sessionId: row.sessionId,
             channelId: row.channelId,
+            out: channelOutlet(this.host.rest, row.channelId),
             posted: Promise.resolve(row.messageId),
             ask,
             answers: new Map(),
@@ -645,7 +679,7 @@ export class StatusCards {
           continue;
         }
       }
-      await this.remove(row.channelId, row.messageId);
+      await this.remove(channelOutlet(this.host.rest, row.channelId), row.messageId);
     }
   }
 

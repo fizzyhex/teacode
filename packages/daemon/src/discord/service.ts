@@ -39,6 +39,8 @@ import { buildAllEmoji, type BuiltEmoji } from "./emoji/build.ts";
 import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
 import { StatusCards } from "./status.ts";
+import { channelOutlet, InteractionOutlet, type Outlet } from "./outlet.ts";
+import { placeIdOf, whereOf } from "./commands/interaction.ts";
 import { Mirror } from "./mirror.ts";
 import { postChunks, shortReplyLines } from "./chunks.ts";
 import { planAnswer } from "./commands/answer-target.ts";
@@ -73,8 +75,10 @@ export interface DiscordServiceOptions {
   statusThrottleMs?: number;
   /** The emoji images to sync (tests: a few); default the whole catalog, built once per process. */
   emojiBuild?: () => Promise<BuiltEmoji[]>;
-  /** The clock Share's clipboard expires by (tests). */
+  /** The clock Share's clipboard expires by, and an interaction token's life is counted on (tests). */
   now?: () => number;
+  /** How long an interaction's token answers a turn where the bot isn't (default 14 min; tests: shorter). */
+  answerOnlyMs?: number;
   /** Instead of the sandbox the daemon passes in `attach` (tests). */
   sandbox?: SandboxControl;
   log?: (msg: string) => void;
@@ -442,8 +446,9 @@ export class DiscordService {
         },
         replyTargetOf: (sessionId) => {
           const t = running.presence.triggers(sessionId).at(-1);
-          return t && !t.answerChannelId ? t.messageId : null;
+          return t && !t.answerChannelId && !t.answerOnly ? t.messageId : null;
         },
+        answerOnlyOf: (sessionId) => running.presence.triggers(sessionId).at(-1)?.answerOnly ?? null,
         isTurnRunning: (sessionId) => this.sandbox()?.isTurnRunning(sessionId) ?? false,
         track: (p) => this.track(p),
         log: this.log,
@@ -491,11 +496,15 @@ export class DiscordService {
     ).catch((err: unknown) => this.log(`discord: emoji sync failed: ${describe(err)}`));
   }
 
-  /** Where a session's status cards go: its trigger's channel, else its bound scope (or personal session's channel). */
+  /**
+   * Where a session's status cards go: its trigger's channel, else its bound scope (or personal
+   * session's channel). Null where the bot isn't (only a running turn's interaction reaches there).
+   */
   private channelOf(r: Running, sessionId: string): string | null {
     const t = r.presence.triggers(sessionId).at(-1);
-    if (t) return t.answerChannelId ?? t.channelId;
-    return r.store.scopesOf(sessionId)[0]?.scopeId ?? r.store.personalOf(sessionId)?.scopeId ?? null;
+    if (t) return t.answerOnly ? null : (t.answerChannelId ?? t.channelId);
+    const place = r.store.scopesOf(sessionId)[0] ?? r.store.personalOf(sessionId);
+    return place && !r.store.scopeBotAbsent(place) ? place.scopeId : null;
   }
 
   private async stop(): Promise<void> {
@@ -532,6 +541,8 @@ export class DiscordService {
         r.botUserId = p.d.user.id;
         return;
       case GatewayDispatchEvents.GuildCreate: {
+        // The bot is in this server (again): it posts there as itself.
+        r.store.setBotAbsent(p.d.id, false);
         const d = p.d as { roles?: { id: string; name: string }[]; channels?: { id: string; name?: string }[]; threads?: { id: string; name?: string }[] };
         for (const role of d.roles ?? []) r.roles.set(role.id, role.name);
         for (const c of [...(d.channels ?? []), ...(d.threads ?? [])]) if (c.name) r.channels.set(c.id, c.name);
@@ -717,8 +728,19 @@ export class DiscordService {
     }
   }
 
-  /** A quiet note (no ping) replying to the message that started the turn. */
-  private async quietNote(r: Running, trigger: Trigger, text: string): Promise<void> {
+  /**
+   * A quiet note (no ping) replying to the message that started the turn. Where the bot isn't,
+   * a `final` one (nothing more will come) takes the interaction's placeholder, else it's a follow-up.
+   */
+  private async quietNote(r: Running, trigger: Trigger, text: string, final = true): Promise<void> {
+    if (trigger.answerOnly) {
+      const content = `-# ${escapeText(text)}`;
+      if (final) return trigger.answerOnly.settle(content);
+      await trigger.answerOnly
+        .send({ content, flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } }, [], { aside: true })
+        .catch((e: unknown) => this.log(`discord: note failed: ${describe(e)}`));
+      return;
+    }
     await r.rest
       .send(trigger.answerChannelId ?? trigger.channelId, {
         ...messageBody([renderNote(escapeText(text))], SUPPRESS_NOTIFICATIONS),
@@ -828,7 +850,7 @@ export class DiscordService {
     const own = r.store.personal(channelId, speaker.author.discordId ?? trigger.userId);
     if (own && own.sessionId !== sessionId && (await this.isSandboxed(own.sessionId))) {
       if (!own.sticky) r.store.setPersonal({ ...own, sticky: true });
-      await this.quietNote(r, trigger, "this session runs outside the sandbox, so your messages go to your sandboxed copy.");
+      await this.quietNote(r, trigger, "this session runs outside the sandbox, so your messages go to your sandboxed copy.", false);
       return own.sessionId;
     }
     const channel = await this.channelName(r, channelId);
@@ -846,6 +868,7 @@ export class DiscordService {
       r,
       trigger,
       "this session runs outside the sandbox, so i forked a sandboxed copy for you. your messages go there now.",
+      false,
     );
     return forked;
   }
@@ -991,6 +1014,15 @@ export class DiscordService {
         revokeGrant: (cwd, host, port) => this.sandbox()?.revokeGrant?.(cwd, host, port) ?? false,
       },
       setGuestModels: (keys) => void this.setGuestModels(keys),
+      answerOnly: (given) =>
+        new InteractionOutlet({
+          rest: running().rest,
+          applicationId: running().settings.applicationId,
+          ...given,
+          ...(this.opts.now ? { now: this.opts.now } : {}),
+          ...(this.opts.answerOnlyMs ? { lifeMs: this.opts.answerOnlyMs } : {}),
+          log: this.log,
+        }),
       submit: (opts) => this.submit(running(), opts),
       images: (list) => this.images(list),
       fineTune: () => this.deps?.fineTune?.() ?? null,
@@ -1001,6 +1033,12 @@ export class DiscordService {
   // --- interactions -----------------------------------------------------------
 
   private async onInteraction(r: Running, i: APIInteraction): Promise<void> {
+    // Whether the bot is where this happened, remembered for what the session does there later
+    // (mirroring, cards, the agent's note); and the channel's name, which it may not be able to fetch.
+    const where = whereOf(i);
+    if (where && (where.guildId || where.botAbsent)) r.store.setBotAbsent(placeIdOf(where), where.botAbsent);
+    const named = (i.channel as { name?: string | null } | undefined)?.name;
+    if (where && named) r.channels.set(where.channelId, named);
     if (this.automations?.handlesInteraction(i)) return this.automations.handleInteraction(i);
     if (r.commands.handles(i)) return r.commands.handle(i);
     if (r.choices.handles(i)) return r.choices.handle(i);
@@ -1113,10 +1151,33 @@ export class DiscordService {
     if (!engine) return;
     // The latest Discord message the turn answered; a turn started elsewhere goes to the bound channel.
     const latest = triggers[triggers.length - 1];
+    // Earlier prompts asked where the bot isn't: their placeholders point at the answer.
+    for (const t of triggers.slice(0, -1)) void t.answerOnly?.settle("-# Answered with a later prompt.");
     const scope = latest ? null : r.store.scopesOf(e.sessionId)[0];
-    if (!latest && !scope) return;
+    // A turn started elsewhere has no way into a place without the bot.
+    if (!latest && (!scope || r.store.scopeBotAbsent(scope))) return;
     const plan = latest ? planAnswer(r.store, e.sessionId, latest) : null;
     const target: AnswerTarget = plan ? plan.target : { channelId: scope!.scopeId };
+    const answerOnly = latest?.answerOnly;
+    const out: Outlet = answerOnly ?? channelOutlet(r.rest, target.channelId);
+    try {
+      await this.postTurn(r, e, t, target, out, plan?.announces ?? false);
+    } finally {
+      // Nothing answered: the placeholder says why, not "thinking…" forever.
+      await answerOnly?.settle(e.stopped ? "-# Stopped." : e.error ? undefined : "-# Nothing to say.");
+    }
+  }
+
+  private async postTurn(
+    r: Running,
+    e: Extract<DaemonEvent, { type: "turn.finished" }>,
+    t: TurnTrack | undefined,
+    target: AnswerTarget,
+    out: Outlet,
+    announces: boolean,
+  ): Promise<void> {
+    const engine = this.engine;
+    if (!engine) return;
 
     const meta = await engine.store.loadMeta(e.sessionId);
     const endSeq = meta?.nextResponseSeq;
@@ -1138,7 +1199,8 @@ export class DiscordService {
 
     const record = (ids: string[], role: "answer" | "status") => {
       for (const id of ids) {
-        r.store.recordMessage({ messageId: id, channelId: target.channelId, sessionId: e.sessionId, role, turnId: e.turnId, userId: null });
+        if (!id || id === "@original") continue;
+        r.store.recordMessage({ messageId: id, channelId: out.channelOf(id) ?? target.channelId, sessionId: e.sessionId, role, turnId: e.turnId, userId: null });
       }
     };
     if (markdown) {
@@ -1157,6 +1219,7 @@ export class DiscordService {
         ? await postChunks({
             rest: r.rest,
             target,
+            out,
             lines,
             turn,
             emoji,
@@ -1167,6 +1230,7 @@ export class DiscordService {
         : await postAnswer({
             rest: r.rest,
             target,
+            out,
             markdown,
             turn,
             cwd: meta?.cwd,
@@ -1176,9 +1240,9 @@ export class DiscordService {
             emoji,
           });
       record(ids, "answer");
-      if (plan?.announces) r.store.markAnnounced(e.sessionId);
+      if (announces) r.store.markAnnounced(e.sessionId);
     } else if (e.error && !e.stopped) {
-      record([await postErrorNote(r.rest, target, e.error, glyph(r.emoji, "warning"))], "status");
+      record([await postErrorNote(out, target, e.error, glyph(r.emoji, "warning"))], "status");
     }
   }
 }

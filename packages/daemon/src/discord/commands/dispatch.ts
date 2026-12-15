@@ -3,6 +3,9 @@
 // not run it gets one short ephemeral line. Replies and confirmations are
 // ephemeral one-liners, except what the channel should see (the /prompt echo,
 // a model switch), which is posted silently.
+// Where the bot isn't (a server only the user installed teacode in, a group
+// DM), /prompt and Reply defer publicly and the answer comes back through the
+// interaction itself (outlet.ts); /thread can't, and says so.
 
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -46,7 +49,8 @@ import { SUPPRESS_NOTIFICATIONS } from "../render/markdown-v2.ts";
 import { messageBody } from "../render/plain.ts";
 import { cleanContent } from "../router.ts";
 import { autocomplete } from "./autocomplete.ts";
-import { routedSession, scopeKindOf, type CommandHost, type Place } from "./host.ts";
+import { routedSession, scopeKindOf, type CommandHost, type Place, type SubmitOptions } from "./host.ts";
+import type { InteractionOutlet } from "../outlet.ts";
 import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
 import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText } from "./models.ts";
 import { registerCommands } from "./register.ts";
@@ -62,6 +66,8 @@ import { sandboxModelRefusal } from "../../sandbox/models.ts";
 const FORM_TTL_MS = 15 * 60_000;
 /** The echo's quote stays within one text display. */
 const MAX_ECHO_CHARS = 3_800;
+/** Where the bot isn't, the echo opens the answer's own message: kept short. */
+const MAX_LEAD_CHARS = 600;
 const FORM_PREFIX = "tc:m:";
 
 const NO_ACCESS = "-# You don't have access to teacode here.";
@@ -123,9 +129,9 @@ const quote = (text: string): string =>
     .map((l) => `> ${l}`)
     .join("\n");
 
-function clipQuote(text: string): string {
+function clipQuote(text: string, max = MAX_ECHO_CHARS): string {
   const q = quote(text);
-  return q.length <= MAX_ECHO_CHARS ? q : `${q.slice(0, MAX_ECHO_CHARS - 1)}…`;
+  return q.length <= max ? q : `${q.slice(0, max - 1)}…`;
 }
 
 function showPath(abs: string): string {
@@ -199,10 +205,6 @@ export class DiscordCommands {
         }
         const p = parseOptions((i.data as APIChatInputApplicationCommandInteractionData).options);
         return await this.share.paste(where, str(p, "comment"), r);
-      }
-      if (where.botAbsent) {
-        await r.note("-# Add teacode to this server to use it here.");
-        return;
       }
       const speaker = this.host.access.speaker(where.user, where.guildId, where.member);
       if (i.type === InteractionType.ModalSubmit && this.fineTune.handles(i.data.custom_id)) {
@@ -295,6 +297,7 @@ export class DiscordCommands {
     data?: { resolved?: { users?: Record<string, { id: string; username: string; global_name?: string | null }> } },
   ): Promise<void> {
     const engine = this.host.engine;
+    if (thread && where.botAbsent) return void (await r.note("-# Threads need teacode in this server; use /prompt."));
     if (thread && where.isThread) return void (await r.note("-# Already in a thread."));
     // A session's folder is what its sandbox may write: a friend can't point it anywhere.
     if ((input.folder || input.sandbox !== undefined) && speaker.level !== "owner") return void (await r.note(refusal(commandLevel(speaker.level), "owner")));
@@ -360,13 +363,20 @@ export class DiscordCommands {
         : undefined;
     const attached = images.length ? `📎 ${images.map((a) => escapeText(a.name ?? "picture")).join(", ")}` : undefined;
     const line = [picked, folder ? `in ${showPath(folder)}` : undefined, attached].filter(Boolean);
-    const echoId = await r.reply({
-      ...messageBody(
-        [...(input.text ? [textDisplay(clipQuote(input.text))] : []), ...(line.length ? [textDisplay(`-# ${line.join(", ")}`)] : [])],
-        SUPPRESS_NOTIFICATIONS,
-      ),
-      allowed_mentions: { parse: [] },
-    });
+    // Where the bot isn't, the response is the answer's ("thinking…" until then), and the echo opens it.
+    let echoId: string | null;
+    if (where.botAbsent) {
+      await r.defer(false);
+      echoId = r.interaction.id;
+    } else {
+      echoId = await r.reply({
+        ...messageBody(
+          [...(input.text ? [textDisplay(clipQuote(input.text))] : []), ...(line.length ? [textDisplay(`-# ${line.join(", ")}`)] : [])],
+          SUPPRESS_NOTIFICATIONS,
+        ),
+        allowed_mentions: { parse: [] },
+      });
+    }
     if (!echoId) throw new Error("Discord didn't say which message it posted.");
 
     const users = Object.values(data?.resolved?.users ?? {});
@@ -394,13 +404,16 @@ export class DiscordCommands {
     if (input.sandbox !== undefined) await this.applySandbox(sessionId, input.sandbox, speaker);
     if (folder) await engine.setSessionCwd(sessionId, folder);
 
+    const lead = [...(input.text ? [clipQuote(input.text, MAX_LEAD_CHARS)] : []), ...(line.length ? [`-# ${line.join(", ")}`] : [])].join("\n");
+    const answerOnly = where.botAbsent ? this.answerOnly(r, where, lead) : undefined;
     const trigger: Trigger = {
       channelId: where.channelId,
       messageId: echoId,
       userId: where.user.id,
       ...(answerChannelId ? { answerChannelId } : {}),
+      ...(answerOnly ? { answerOnly } : {}),
     };
-    await this.host.submit({
+    await this.submitting(answerOnly, {
       sessionId,
       speaker,
       text,
@@ -408,8 +421,24 @@ export class DiscordCommands {
       ...(mention ? { mentions: [mention] } : {}),
       trigger,
       guildId: where.guildId,
-      record: true,
+      // Nothing of the bot's is in the channel for a reply to route by.
+      record: !answerOnly,
     });
+  }
+
+  /** Where the bot isn't: the turn's answer goes back through this interaction. */
+  private answerOnly(r: Responder, where: Where, lead?: string) {
+    return this.host.answerOnly({ token: r.interaction.token, channelId: where.channelId, userId: where.user.id, ...(lead ? { lead } : {}) });
+  }
+
+  /** Into the session; a send that throws leaves the interaction's placeholder to the error note. */
+  private async submitting(answerOnly: InteractionOutlet | undefined, opts: SubmitOptions): Promise<void> {
+    try {
+      await this.host.submit(opts);
+    } catch (err) {
+      void answerOnly?.settle();
+      throw err;
+    }
   }
 
   /** The owner's `sandbox` choice for a session: only a change is made. */
@@ -810,7 +839,9 @@ export class DiscordCommands {
   private async reply(data: APIMessageApplicationCommandInteractionData, where: Where, speaker: Speaker, r: Responder): Promise<void> {
     const msg = data.resolved.messages[data.target_id] as (APIMessage & { member?: { nick?: string | null } }) | undefined;
     if (!msg) return void (await r.note("-# That message is gone."));
-    await r.note("-# On it");
+    // Where the bot isn't, the answer is this interaction's response.
+    if (where.botAbsent) await r.defer(false);
+    else await r.note("-# On it");
     const name = displayName(msg.author, msg.member);
     const content = cleanContent(msg, "0", this.host.names);
     const link = `https://discord.com/channels/${where.guildId ?? "@me"}/${where.channelId}/${msg.id}`;
@@ -818,7 +849,8 @@ export class DiscordCommands {
     const text = [content ? `${name} wrote:\n${quote(content)}` : `${name} shared:`, link].join("\n");
     const place: Place = { channelId: where.channelId, guildId: where.guildId, isThread: where.isThread };
     const { sessionId } = (await routedSession(this.host, place, speaker, where.user.id, true))!;
-    await this.host.submit({
+    const answerOnly = where.botAbsent ? this.answerOnly(r, where, `-# re: ${link}`) : undefined;
+    await this.submitting(answerOnly, {
       sessionId,
       speaker,
       text,
@@ -830,6 +862,7 @@ export class DiscordCommands {
         messageId: msg.id,
         userId: where.user.id,
         ...(msg.author.id !== where.user.id ? { askedBy: where.user.id } : {}),
+        ...(answerOnly ? { answerOnly } : {}),
       },
       record: false,
     });

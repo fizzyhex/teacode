@@ -251,6 +251,8 @@ export class FineTuneCommands {
       chosen: text,
     });
     await r.note("-# thanks! saved.");
+    // Where the bot isn't, it can't touch the answer's message.
+    if (where.botAbsent) return;
     await this.show(form.sessionId, form.turnId, record).catch((err: unknown) =>
       host.log(`discord: fine tune: showing the rewrite failed: ${err instanceof Error ? err.message : String(err)}`),
     );

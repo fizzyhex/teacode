@@ -7,6 +7,7 @@ import type { RawFile, REST } from "@discordjs/rest";
 import {
   ApplicationCommandOptionType,
   ChannelType,
+  InteractionContextType,
   InteractionResponseType,
   MessageFlags,
   Routes,
@@ -197,9 +198,15 @@ export interface Where {
   memberRoles: string[];
   member: { nick?: string | null; roles?: string[] } | null;
   isThread: boolean;
-  /** User-installed only: the bot isn't in this server, so it can't post or read here. */
+  /**
+   * User-installed only: the bot isn't in this server (or this is a group DM, or a DM
+   * between others), so it can't post or read here: it answers through the interaction alone.
+   */
   botAbsent: boolean;
 }
+
+/** What the bot's presence is remembered by: the server, or a guildless channel (a DM). */
+export const placeIdOf = (w: Pick<Where, "guildId" | "channelId">): string => w.guildId ?? w.channelId;
 
 const THREAD_TYPES = new Set<number>([ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread]);
 
@@ -216,6 +223,8 @@ export function whereOf(i: APIInteraction): Where | null {
     memberRoles: i.member?.roles ?? [],
     member: i.member ? { nick: i.member.nick ?? null, roles: i.member.roles ?? [] } : null,
     isThread: i.channel?.type !== undefined && THREAD_TYPES.has(i.channel.type),
-    botAbsent: Boolean(guildId && owners && Object.keys(owners).length > 0 && owners["0"] === undefined),
+    botAbsent: guildId
+      ? Boolean(owners && Object.keys(owners).length > 0 && owners["0"] === undefined)
+      : (i as { context?: number }).context === InteractionContextType.PrivateChannel,
   };
 }

@@ -299,6 +299,15 @@ export class DiscordProxy {
     if (!ctx) return null;
     const who = `from ${plainName(author.name, "someone")} (${author.discordId})`;
     const scope = ctx.store.scopesOf(sessionId)[0];
+    // A server (or group DM) where only the user installed teacode: the bot isn't there to read or post.
+    const place = scope ?? ctx.store.personalOf(sessionId);
+    if (place && ctx.store.scopeBotAbsent(place)) {
+      const there = place.guildId ? `a server (${place.guildId}), channel ${place.scopeId}` : `a group DM (${place.scopeId})`;
+      return {
+        note: `Discord, in ${there} · ${who} · teacode's bot isn't in this ${place.guildId ? "server" : "conversation"}: your answer goes back as the reply to their command, and tc discord can't read or post there`,
+        tip: DISCORD_TIP,
+      };
+    }
     let where = "Discord";
     let can = "";
     if (scope?.kind === "dm") where = "Discord DM";

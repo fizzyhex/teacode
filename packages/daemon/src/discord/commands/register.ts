@@ -32,12 +32,9 @@ const OPTION_TYPES: Record<CommandOptionType, ApplicationCommandOptionType> = {
 
 /** Server installs and user installs. */
 const INTEGRATION_TYPES = [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall];
-/**
- * Servers and DMs with the bot. Group DMs (and servers without the bot, for a
- * user install) would need answers sent as interaction follow-ups only: not yet.
- */
+/** Servers (with the bot, or only the user's install: answer-only mode) and DMs with the bot. */
 const CONTEXTS = [InteractionContextType.Guild, InteractionContextType.BotDM];
-/** A command that answers only through its own interaction response (`/paste`) works in group DMs too. */
+/** Commands that answer through their own interaction (`/paste`, `/prompt`, Reply) work in group DMs too. */
 const ANYWHERE = [...CONTEXTS, InteractionContextType.PrivateChannel];
 
 function optionJson(o: CommandOption): Record<string, unknown> {

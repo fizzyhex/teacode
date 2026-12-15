@@ -8,6 +8,7 @@ import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordAccess, Speaker } from "../access.ts";
 import type { EmojiSet } from "../emoji/sync.ts";
 import type { Trigger } from "../presence.ts";
+import type { InteractionOutlet } from "../outlet.ts";
 import type { DiscordRest } from "../rest.ts";
 import type { MentionNames } from "../router.ts";
 import type { ThreadOffer } from "../thread-choice.ts";
@@ -52,6 +53,11 @@ export interface CommandHost {
   channelName(channelId: string): Promise<string | undefined>;
   /** A thread off an earlier session: post its start buttons and hold its prompt until one is pressed. */
   offerThreadChoice(offer: ThreadOffer): Promise<void>;
+  /**
+   * Where the bot isn't: the outlet a turn's answer goes back through, an interaction's
+   * (deferred) response and follow-ups, then the asker's DM. `lead` opens the answer.
+   */
+  answerOnly(given: { token: string; channelId: string; userId: string; lead?: string }): InteractionOutlet;
   /** Send into a session as the speaker, with the reaction and typing on the trigger. */
   submit(opts: SubmitOptions): Promise<void>;
   /** The models guests may use, the first being their default (`settings.discord.guestModels`). */

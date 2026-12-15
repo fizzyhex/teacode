@@ -152,7 +152,8 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
   },
 
   // --- discord ------------------------------------------------------------
-  { name: "prompt", description: "Ask teacode", level: "chat", surfaces: ["discord"], options: promptOptions },
+  // Answered through the interaction where the bot isn't (answer-only mode): group DMs too.
+  { name: "prompt", description: "Ask teacode", level: "chat", surfaces: ["discord"], anywhere: true, options: promptOptions },
   {
     name: "thread",
     description: "Ask teacode in a new thread",
@@ -378,7 +379,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     anywhere: true,
     options: [{ name: "comment", description: "A line to go with it", type: "string", maxLength: 1000 }],
   },
-  { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message" },
+  { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message", anywhere: true },
   { name: "Share", description: "Copy this answer, to /paste it elsewhere", level: "view", surfaces: ["discord"], kind: "message" },
   // A friend's rewrite waits for the owner's review (the Prose lab); the owner's is kept at once.
   { name: "Fine Tune", description: "Write a better version of this answer", level: "chat", surfaces: ["discord"], kind: "message" },

@@ -9,6 +9,7 @@
 // over from the one before (one unreact, one react), and the turn's end takes it
 // off wherever it is.
 
+import type { InteractionOutlet } from "./outlet.ts";
 import type { DiscordRest } from "./rest.ts";
 
 /** The unicode reactions, until the application emoji (`ui:working`, `ui:thinking`, `ui:warning`) are synced. */
@@ -31,6 +32,11 @@ export interface Trigger {
   answerChannelId?: string;
   /** "Reply" on someone else's message: the answer replies to it without pinging its author, and names who asked. */
   askedBy?: string;
+  /**
+   * Where the bot isn't (answer-only mode): the interaction the answer goes back through.
+   * Such a trigger gets no reaction or typing (the bot can't), its "thinking…" stands in.
+   */
+  answerOnly?: InteractionOutlet;
 }
 
 interface Working {
@@ -115,6 +121,7 @@ export class Presence {
       this.sessions.set(sessionId, w);
     }
     w.triggers.push(trigger);
+    if (trigger.answerOnly) return;
     this.wear(w, trigger);
     const channel = trigger.answerChannelId ?? trigger.channelId;
     if (!w.typing.has(channel)) this.startTyping(w, channel);
@@ -122,6 +129,7 @@ export class Presence {
 
   /** `trigger` takes the reaction over from whichever trigger wore it. */
   private wear(w: Working, trigger: Trigger): void {
+    if (trigger.answerOnly) return;
     const next = this.reaction(w.shown);
     for (const [t, old] of [...w.reacted]) {
       if (t === trigger) continue;
@@ -165,7 +173,7 @@ export class Presence {
     clearTimeout(w.swap);
     for (const t of w.typing.values()) clearInterval(t);
     for (const [t, emoji] of w.reacted) this.quietly("unreact", this.rest.unreact(t.channelId, t.messageId, emoji));
-    if (failed) for (const t of w.triggers) this.quietly("react", this.rest.react(t.channelId, t.messageId, this.reaction("warning")));
+    if (failed) for (const t of w.triggers) if (!t.answerOnly) this.quietly("react", this.rest.react(t.channelId, t.messageId, this.reaction("warning")));
     return w.triggers;
   }
 
@@ -180,7 +188,7 @@ export class Presence {
       this.quietly("unreact", this.rest.unreact(trigger.channelId, trigger.messageId, worn));
       w.reacted.delete(trigger);
     }
-    if (failed) this.quietly("react", this.rest.react(trigger.channelId, trigger.messageId, this.reaction("warning")));
+    if (failed && !trigger.answerOnly) this.quietly("react", this.rest.react(trigger.channelId, trigger.messageId, this.reaction("warning")));
     // It wore the reaction: the latest one left takes it back.
     const latest = w.triggers.at(-1);
     if (worn && latest) this.wear(w, latest);

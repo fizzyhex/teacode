@@ -12,6 +12,7 @@ import { ComponentType, type RESTPostAPIChannelMessageJSONBody } from "discord-a
 import { detailsCustomId, type AnswerTarget, type TurnSummary } from "./answer.ts";
 import { actionRow } from "./render/components.ts";
 import { detailsButton, isLinkedMedia, renderMarkdown } from "./render/markdown-v2.ts";
+import { channelOutlet, type Outlet } from "./outlet.ts";
 import type { DiscordRest } from "./rest.ts";
 
 export const SHORT_MAX_CHARS = 600;
@@ -70,10 +71,15 @@ export function shortReplyLines(markdown: string, emoji?: (key: string) => strin
   return out;
 }
 
-/** Post a short reply line by line. Returns the ids of the messages sent (fewer when aborted). */
+/**
+ * Post a short reply line by line (as one message where an answer has only a few:
+ * an interaction's response). Returns the ids of the messages sent (fewer when aborted).
+ */
 export async function postChunks(opts: {
   rest: DiscordRest;
   target: AnswerTarget;
+  /** Where it goes instead of `target.channelId`. */
+  out?: Outlet;
   lines: string[];
   turn: TurnSummary;
   emoji?: (key: string) => string | undefined;
@@ -83,7 +89,9 @@ export async function postChunks(opts: {
   aborted: () => boolean;
   log?: (msg: string) => void;
 }): Promise<string[]> {
-  const { rest, target, lines, turn } = opts;
+  const { rest, target, turn } = opts;
+  const out = opts.out ?? channelOutlet(rest, target.channelId);
+  const lines = out.oneMessage ? [opts.lines.join("\n")] : opts.lines;
   const delay = opts.delayMs ?? chunkDelayMs;
   const ids: string[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -92,7 +100,7 @@ export async function postChunks(opts: {
     const last = i === lines.length - 1;
     if (!first) {
       if (opts.aborted()) break;
-      rest.typing(target.channelId).catch((err: unknown) => opts.log?.(`discord: typing failed: ${String(err)}`));
+      out.typing().catch((err: unknown) => opts.log?.(`discord: typing failed: ${String(err)}`));
       await new Promise((resolve) => setTimeout(resolve, Math.max(0, delay(line.length))));
       if (opts.aborted()) break;
     }
@@ -108,8 +116,7 @@ export async function postChunks(opts: {
       allowed_mentions: allowed,
       ...reply,
     };
-    const sent = await rest.send(target.channelId, body);
-    ids.push(sent.id);
+    ids.push(await out.send(body));
   }
   return ids;
 }

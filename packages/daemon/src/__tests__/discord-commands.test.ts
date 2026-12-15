@@ -178,7 +178,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true }).catch(() => {});
 });
 
-async function configured(commandDeferMs?: number): Promise<TestClient> {
+async function configured(commandDeferMs?: number, extra: Record<string, unknown> = {}): Promise<TestClient> {
   server = new DaemonRpcServer(engine, {
     home,
     port: 0,
@@ -188,7 +188,7 @@ async function configured(commandDeferMs?: number): Promise<TestClient> {
     pwa: null,
     idleProbe: null,
     pushSettleMs: 0,
-    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, sandbox: new FakeSandbox(engine), ...(commandDeferMs ? { commandDeferMs } : {}) },
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, sandbox: new FakeSandbox(engine), ...(commandDeferMs ? { commandDeferMs } : {}), ...extra },
   });
   url = server.start().url;
   const { token } = server.access.addDevice("Desk", "desktop");
@@ -224,6 +224,33 @@ function interaction(type: number, data: Record<string, unknown>, over: Record<s
   fake.dispatch("INTERACTION_CREATE", payload);
   return id;
 }
+
+/**
+ * An interaction where only the user installed the app: a server without the bot
+ * (G9, channel C9), or (`groupDm`) a group DM.
+ */
+function absentInteraction(type: number, data: Record<string, unknown>, over: Record<string, any> = {}) {
+  const id = `i${++nextInteraction}`;
+  const user = over.user ?? OWNER;
+  const channel = over.channel ?? (over.groupDm ? { id: "GD1", type: 3 } : { id: "C9", type: 0, name: "elsewhere" });
+  interactionChannel.set(`tok-${id}`, channel.id);
+  fake.dispatch("INTERACTION_CREATE", {
+    id,
+    application_id: "555",
+    type,
+    token: `tok-${id}`,
+    version: 1,
+    channel,
+    channel_id: channel.id,
+    data,
+    authorizing_integration_owners: { "1": user.id },
+    ...(over.groupDm ? { context: 2, user } : { context: 0, guild_id: "G9", member: { user, roles: [], permissions: "0", nick: null } }),
+  });
+  return id;
+}
+
+const absentPrompt = (text: string, over: Record<string, any> = {}) =>
+  absentInteraction(2, { id: "cmd", name: over.name ?? "prompt", type: 1, options: [{ name: "text", type: 3, value: text }] }, over);
 
 /** `/name` with options (`sub` / `group` nest them). */
 function command(name: string, options: Record<string, unknown> = {}, over: Record<string, any> = {}) {
@@ -292,8 +319,8 @@ describe("registration", () => {
     expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "workspace", "paste", "Reply", "Share", "Fine Tune"]);
     for (const cmd of body) {
       expect(cmd.integration_types).toEqual([0, 1]);
-      // /paste answers through its own response: group DMs too.
-      expect(cmd.contexts).toEqual(cmd.name === "paste" ? [0, 1, 2] : [0, 1]);
+      // /paste, /prompt and Reply answer through their own response: group DMs too.
+      expect(cmd.contexts).toEqual(["paste", "prompt", "Reply"].includes(cmd.name) ? [0, 1, 2] : [0, 1]);
     }
     expect(body.find((x) => x.name === "Share")).toMatchObject({ type: 3 });
     expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
@@ -568,24 +595,8 @@ describe("access", () => {
     store().setAccess("G1", "user", GUEST.id, "friend");
     expect(await note(command("session", { title: "x" }, { sub: "rename", user: GUEST }))).toBe("-# Only the owner can do that.");
     expect(await note(command("teacode", { mode: "auto" }, { sub: "approvals", user: GUEST }))).toBe("-# Only the owner can do that.");
-    // A user-installed command in a server without the bot.
-    const id = interaction(2, { id: "cmd", name: "prompt", type: 1, options: [] }, {});
-    await firstCallback(id);
-    const absent = `i${++nextInteraction}`;
-    fake.dispatch("INTERACTION_CREATE", {
-      id: absent,
-      application_id: "555",
-      type: 2,
-      token: `tok-${absent}`,
-      version: 1,
-      guild_id: "G9",
-      channel: { id: "C9", type: 0 },
-      channel_id: "C9",
-      member: { user: OWNER, roles: [], permissions: "0" },
-      authorizing_integration_owners: { "1": OWNER.id },
-      data: { id: "cmd", name: "prompt", type: 1, options: [{ name: "text", type: 3, value: "x" }] },
-    });
-    expect(await note(absent)).toBe("-# Add teacode to this server to use it here.");
+    // A user-installed command in a server without the bot: the access checks are the same.
+    expect(await note(absentPrompt("hi", { user: STRANGER }))).toBe("-# You don't have access to teacode here.");
   });
 
   test("/teacode access grant, list and revoke change who is heard", async () => {
@@ -692,5 +703,158 @@ describe("autocomplete", () => {
     // A guest is offered the owner's list: until it is set, the daemon's default model alone.
     expect(await choices(ask("prompt", "model", { model: "" }, { user: GUEST }))).toEqual([{ name: "Claude Test (mock)", value: "mock/claude-test" }]);
     expect(await choices(ask("prompt", "model", { model: "" }, { user: STRANGER }))).toEqual([]);
+  });
+});
+
+describe("where the bot isn't (answer-only mode)", () => {
+  const json = (c: RestCall): Record<string, any> =>
+    (c.body instanceof FormData ? JSON.parse(String(c.body.get("payload_json"))) : c.body) as Record<string, any>;
+  const originals = (id: string) => fake.calls.filter((c) => c.method === "PATCH" && new RegExp(`^/webhooks/555/tok-${id}/messages/(@|%40)original$`).test(c.path));
+  const followups = (id: string) => fake.calls.filter((c) => c.method === "POST" && c.path === `/webhooks/555/tok-${id}`);
+  /** Anything the bot tried in the place it isn't: posts, typing, reactions, lookups. */
+  const intrusions = () => fake.calls.filter((c) => /^\/channels\/(C9|GD1)(\/|$)/.test(c.path) || c.path.startsWith("/guilds/G9"));
+
+  beforeEach(() => {
+    fake.route("DELETE", "/webhooks/:app/:token/messages/:message", () => undefined);
+    fake.route("DELETE", "/channels/:c/messages/:m", () => undefined);
+    fake.route("POST", "/users/@me/channels", (c) => ({ id: "DM1", type: 1, recipients: [{ id: (c.body as { recipient_id: string }).recipient_id }] }));
+  });
+
+  test("/prompt: a public defer, then the answer in the response itself; nothing in the channel", async () => {
+    await configured();
+    const id = absentPrompt("what's up");
+    expect(await firstCallback(id)).toEqual({ type: 5, data: {} });
+    const edit = await until(() => originals(id)[0], "the answer in the response");
+    // The echo opens it; a short reply is one standard message.
+    expect(json(edit).content).toBe("> what's up\nHello from teacode");
+    expect(followups(id)).toHaveLength(0);
+    await sleep(150);
+    expect(intrusions()).toEqual([]);
+    // The channel's session, named from the interaction (the bot can't look the channel up).
+    const session = await only("#elsewhere");
+    expect(store().scope("C9")).toMatchObject({ sessionId: session.id, guildId: "G9" });
+    expect(store().botAbsent("G9")).toBe(true);
+  });
+
+  test("a short multi-line reply goes as one message", async () => {
+    await configured();
+    adapter.plan = () => text("one\ntwo\nthree");
+    const id = absentPrompt("count");
+    const edit = await until(() => originals(id)[0], "the answer");
+    expect(json(edit).content).toBe("> count\none\ntwo\nthree");
+    await sleep(150);
+    expect(followups(id)).toHaveLength(0);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("a long answer: the response, then follow-ups within the budget", async () => {
+    await configured();
+    const para = (n: number) => `Paragraph ${n}: ${"lorem ipsum dolor sit amet ".repeat(55).trim()}`;
+    adapter.plan = () => text(Array.from({ length: 8 }, (_, n) => para(n)).join("\n\n"));
+    const id = absentPrompt("write a lot");
+    await until(() => originals(id)[0], "the answer's first message");
+    await until(() => followups(id).length >= 1, "its follow-ups");
+    await sleep(200);
+    // Three messages, as in a channel: past them, the whole answer as response.md.
+    expect(originals(id)).toHaveLength(1);
+    expect(followups(id)).toHaveLength(2);
+    expect(JSON.stringify(json(originals(id)[0]!))).toContain("Paragraph 0");
+    expect(json(followups(id)[1]!).attachments).toEqual([{ id: 0, filename: "response.md" }]);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("with the follow-ups spent, cards go to the DM and the answer fits the response", async () => {
+    await configured();
+    const para = (n: number) => `Paragraph ${n}: ${"lorem ipsum dolor sit amet ".repeat(55).trim()}`;
+    adapter.plan = () => text(Array.from({ length: 4 }, (_, n) => para(n)).join("\n\n"));
+    adapter.gated = true;
+    const id = absentPrompt("busy turn");
+    await until(() => adapter.calls.length > 0, "the turn");
+    const session = await only("#elsewhere");
+    const ask = (n: number) =>
+      void engine.registry.permissions.confirm({ sessionId: session.id, providerId: "mock", title: `Step ${n}`, kind: "execute", command: `step ${n}` }, undefined);
+    for (let n = 1; n <= 4; n++) {
+      ask(n);
+      await until(() => followups(id).length >= n, `card ${n}`);
+    }
+    // The fifth follow-up is the pointer; the card itself goes to the DM.
+    ask(5);
+    const dmCard = await until(() => sends("DM1")[0], "the card in the DM");
+    expect(JSON.stringify(dmCard.body)).toContain("Step 5");
+    expect(followups(id)).toHaveLength(5);
+    expect(json(followups(id)[4]!).content).toBe("-# The rest went to your DMs.");
+    engine.registry.permissions.cancelSession(session.id);
+    adapter.release();
+    // One message is left (the response): the answer is cut to it, with response.md.
+    const edit = await until(() => originals(id)[0], "the answer");
+    expect(JSON.stringify(json(edit))).toContain("Paragraph 0");
+    expect(json(edit).attachments).toEqual([{ id: 0, filename: "response.md" }]);
+    await sleep(150);
+    expect(followups(id)).toHaveLength(5);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("an approval card is a follow-up whose buttons work; it goes when answered", async () => {
+    await configured();
+    adapter.gated = true;
+    const id = absentPrompt("do it");
+    await until(() => adapter.calls.length > 0, "the turn");
+    const session = await only("#elsewhere");
+    void engine.registry.permissions.confirm({ sessionId: session.id, providerId: "mock", title: "Run a command", kind: "execute", command: "make" }, undefined);
+    const card = await until(() => followups(id)[0], "the card");
+    expect(JSON.stringify(json(card))).toContain("Run a command");
+    // The response is kept for the answer.
+    expect(originals(id)).toHaveLength(0);
+    engine.registry.permissions.cancelSession(session.id);
+    await until(() => fake.calls.find((c) => c.method === "DELETE" && c.path.startsWith(`/webhooks/555/tok-${id}/messages/`)), "the card removed");
+    adapter.release();
+    expect(json(await until(() => originals(id)[0], "the answer")).content).toContain("Hello from teacode");
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("a turn outliving the token: a note on the response, the answer in a DM", async () => {
+    await configured(undefined, { answerOnlyMs: 300 });
+    adapter.gated = true;
+    const id = absentPrompt("think hard");
+    const note = await until(() => originals(id)[0], "the note on the response");
+    expect(json(note).content).toBe("-# This is taking a while: the answer will come in your DMs.");
+    adapter.release();
+    const dm = await until(() => sends("DM1")[0], "the answer in the DM");
+    expect(textOf(dm)).toContain("Hello from teacode");
+    expect(textOf(dm)).toContain("> think hard");
+    expect(dm.body.message_reference).toBeUndefined();
+    expect(fake.callsTo("POST", "/users/@me/channels")[0]!.body).toEqual({ recipient_id: OWNER.id });
+    expect(originals(id)).toHaveLength(1);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("the Reply menu: the message from the interaction, the answer in its response", async () => {
+    await configured();
+    const target = { id: "M9", channel_id: "C9", author: GUEST, content: "is this right?", mentions: [], attachments: [], embeds: [], type: 0, timestamp: new Date().toISOString() };
+    const id = absentInteraction(2, { id: "cmd", name: "Reply", type: 3, target_id: "M9", resolved: { messages: { M9: target } } });
+    expect(await firstCallback(id)).toEqual({ type: 5, data: {} });
+    const edit = await until(() => originals(id)[0], "the answer");
+    expect(json(edit).content).toBe("-# re: https://discord.com/channels/G9/C9/M9\nHello from teacode");
+    const session = await only("#elsewhere");
+    expect((await engine.getSession(session.id))!.messages[0]!.text).toBe("Guest wrote:\n> is this right?\nhttps://discord.com/channels/G9/C9/M9");
+    await sleep(150);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("a group DM works the same way", async () => {
+    await configured();
+    const id = absentPrompt("hey all", { groupDm: true });
+    expect(json(await until(() => originals(id)[0], "the answer")).content).toBe("> hey all\nHello from teacode");
+    expect(store().botAbsent("GD1")).toBe(true);
+    await sleep(150);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("/thread says why it can't; the rest answer through their own response", async () => {
+    await configured();
+    expect(await note(absentPrompt("x", { name: "thread" }))).toBe("-# Threads need teacode in this server; use /prompt.");
+    const personal = absentInteraction(2, { id: "cmd", name: "personal", type: 1, options: [] });
+    expect(await note(personal)).toBe("-# Your messages here now go to your own session.");
+    expect(intrusions()).toEqual([]);
   });
 });
