@@ -421,6 +421,31 @@ describe("talking to teacode", () => {
     expect(detail.messages.map((m) => m.text)).toEqual(["hello there", "and then?"]);
   });
 
+  test("an earlier answer edited while a turn runs is not posted again with its answer", async () => {
+    await configured();
+    fake.dispatch("MESSAGE_CREATE", message());
+    await until(() => sends("C1")[0], "first answer");
+    const [session] = await sessionsTitled("#general");
+    const [earlier] = await engine.store.listSections(session!.id);
+    adapter.plan = () => text("Second answer");
+    adapter.gated = true;
+    fake.dispatch("MESSAGE_CREATE", message({ content: "and then?", mentions: [BOT] }));
+    await until(() => adapter.calls.length === 2, "second turn");
+    // The file watcher reports the edit while the second turn runs.
+    let edited = false;
+    const off = engine.onEvent((e) => {
+      if (e.type === "section.updated" && e.section.id === earlier!.id && e.section.content.includes("edited")) edited = true;
+    });
+    await Bun.write(earlier!.path, "Hello, edited later");
+    await until(() => edited, "the edit reported");
+    off();
+    adapter.release();
+    const second = await until(() => sends("C1")[1], "second answer");
+    expect(body(second).content).toBe("Second answer");
+    await server.discord.idle();
+    expect(sends("C1")).toHaveLength(2);
+  });
+
   test("a reply with the ping off is sent without follow-up", async () => {
     await configured();
     fake.dispatch("MESSAGE_CREATE", message());

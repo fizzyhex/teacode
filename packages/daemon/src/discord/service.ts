@@ -132,6 +132,8 @@ interface TurnTrack {
   turnId: string;
   /** The session's next section number when it started: its sections are numbered from here. */
   startSeq?: number;
+  /** When it started: a section made before then is an earlier turn's, whatever touches it now. */
+  startedAt: string;
   sectionIds: Set<string>;
   dropped: Set<string>;
   tools: Set<string>;
@@ -1042,7 +1044,7 @@ export class DiscordService {
       case "turn.started": {
         if (e.subagentId) return;
         this.latestTurn.set(e.sessionId, e.turnId);
-        const t: TurnTrack = { turnId: e.turnId, sectionIds: new Set(), dropped: new Set(), tools: new Set() };
+        const t: TurnTrack = { turnId: e.turnId, startedAt: e.startedAt ?? new Date().toISOString(), sectionIds: new Set(), dropped: new Set(), tools: new Set() };
         this.turns.set(e.sessionId, t);
         void this.engine?.store
           .loadMeta(e.sessionId)
@@ -1058,9 +1060,13 @@ export class DiscordService {
           r.presence.activity(e.sessionId, "working");
         }
         return;
-      case "section.updated":
-        if (!e.section.subagentId) this.noteSection(e.sessionId, e.section.id);
+      case "section.updated": {
+        // An earlier answer edited now (or the file watcher catching up on its
+        // write) is not this turn's: it would repost it with this answer.
+        const t = this.turns.get(e.sessionId);
+        if (!e.section.subagentId && !(t && e.section.createdAt < t.startedAt)) this.noteSection(e.sessionId, e.section.id);
         return;
+      }
       case "section.dropped":
         if (!e.subagentId) this.turns.get(e.sessionId)?.dropped.add(e.sectionId);
         return;

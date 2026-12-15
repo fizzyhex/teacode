@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** 32 random bytes, base64url. Used for every bearer token the daemon issues. */
@@ -32,7 +32,15 @@ export function tokensEqual(a: string, b: string): boolean {
   return tokenMatchesHash(a, hashToken(b));
 }
 
-/** Write a private file atomically (tmp + rename) with mode 0600 (best effort on Windows). */
+/** Errors Windows gives while another handle (an antivirus scan, the indexer, a reader) has the target open. */
+const TRANSIENT_RENAME = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_ATTEMPTS = 10;
+
+/**
+ * Write a private file atomically (tmp + rename) with mode 0600 (best effort on Windows).
+ * Windows refuses the rename while another handle has the target open, so that is
+ * retried with a growing backoff (about half a second in all), as writeFileAtomic does.
+ */
 export function writePrivateFileAtomic(path: string, data: string): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
@@ -42,5 +50,18 @@ export function writePrivateFileAtomic(path: string, data: string): void {
   } catch {
     // Windows has no POSIX modes; the file still lives in the user's profile.
   }
-  renameSync(tmp, path);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(tmp, path);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt < RENAME_ATTEMPTS - 1 && code && TRANSIENT_RENAME.has(code)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
+        continue;
+      }
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+  }
 }
