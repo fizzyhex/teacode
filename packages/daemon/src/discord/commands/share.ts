@@ -82,18 +82,26 @@ export class ShareCommands {
     return (this.deps.now ?? Date.now)();
   }
 
-  /** "Share" on a message: copy it if it's one of teacode's answers. */
+  /**
+   * "Share" on a message: copy it if it's one of teacode's answers, or a message
+   * of files a turn posted itself (`tc discord`), which copies that turn's answer
+   * and, with it, its files.
+   */
   async share(targetId: string, where: Where, r: Responder): Promise<void> {
     const store = this.deps.host.store;
     const row = store.message(targetId);
-    if (!row || row.role !== "answer" || !row.turnId) return void (await r.note(NOT_AN_ANSWER));
-    const sectionIds = store.answerSections(row.sessionId, row.turnId);
-    if (!sectionIds?.length) return void (await r.note("-# That answer can't be shared anymore"));
+    const answer = row && row.role === "answer" && row.turnId ? { sessionId: row.sessionId, turnId: row.turnId } : null;
+    const turn = answer ?? store.turnFileMessage(targetId);
+    if (!turn) return void (await r.note(NOT_AN_ANSWER));
+    const sectionIds = store.answerSections(turn.sessionId, turn.turnId);
+    if (!sectionIds?.length) {
+      return void (await r.note(answer ? "-# That answer can't be shared anymore" : "-# Share it once teacode has answered"));
+    }
     store.setClipboard({
       userId: where.user.id,
       messageId: targetId,
-      sessionId: row.sessionId,
-      turnId: row.turnId,
+      sessionId: turn.sessionId,
+      turnId: turn.turnId,
       sectionIds,
       createdAt: this.now,
     });
@@ -180,8 +188,9 @@ export class ShareCommands {
     const rendered = await this.render(clip.sessionId, md, 1);
     let own = rendered.pages.length === 1 && !rendered.overflow ? keepWithin(rendered.pages[0]!) : null;
     // The files the turn posted beside its answer, where the answer is.
-    const answer = clip.turnId ? store.message(clip.messageId) : null;
-    const posted = answer && clip.turnId ? store.turnFiles(clip.sessionId, clip.turnId, answer.channelId) : [];
+    // (Shared from a message of the turn's files: that message's channel.)
+    const answerChannel = clip.turnId ? (store.message(clip.messageId)?.channelId ?? store.turnFileMessage(clip.messageId)?.channelId) : undefined;
+    const posted = answerChannel && clip.turnId ? store.turnFiles(clip.sessionId, clip.turnId, answerChannel) : [];
     const carriedFor = (alongside: UploadFile[]) =>
       this.carried(
         posted,

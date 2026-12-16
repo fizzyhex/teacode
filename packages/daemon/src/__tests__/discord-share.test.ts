@@ -323,6 +323,18 @@ describe("a turn's own files", () => {
     expect(h.fake.callsTo("POST", "/channels/C2/messages")).toHaveLength(0);
   }, 30_000);
 
+  test("Share on the message the agent posted its video in: that turn's answer, with the video", async () => {
+    await h.configured({ now: () => clock });
+    await videoTurn();
+    const posted = [...held].find(([, msg]) => msg.attachments.length)![0];
+    expect((await h.callback(share(posted))).data.content).toBe("-# copied! transfer it anywhere with `/paste`.");
+    const cb = await h.callback(paste());
+    expect(cb.data.content).toContain("Done — the video's up in the channel.");
+    expect(cb.data.attachments).toEqual([{ id: 0, filename: "puff.mp4" }]);
+    // A message teacode knows nothing of still can't be shared.
+    expect((await h.callback(share("424243"))).data.content).toBe("-# Only teacode's answers can be shared");
+  }, 30_000);
+
   test("a file past what a paste carries is a link; a deleted message's files don't come along", async () => {
     await h.configured({ now: () => clock });
     const answer = await videoTurn();

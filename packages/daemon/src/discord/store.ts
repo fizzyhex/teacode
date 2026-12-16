@@ -664,6 +664,14 @@ export class DiscordStore {
       .run(row.sessionId, row.turnId, row.channelId, row.guildId, row.messageId, row.attachmentId, row.filename, row.url, row.size, row.contentType, Date.now());
   }
 
+  /** The turn that posted `messageId` (a message of files it sent itself), or null. */
+  turnFileMessage(messageId: string): { sessionId: string; turnId: string; channelId: string } | null {
+    const row = this.db
+      .query("SELECT session_id, turn_id, channel_id FROM turn_files WHERE message_id = ? LIMIT 1")
+      .get(messageId) as { session_id: string; turn_id: string; channel_id: string } | null;
+    return row ? { sessionId: row.session_id, turnId: row.turn_id, channelId: row.channel_id } : null;
+  }
+
   /** The files a turn posted in a channel, in the order it posted them. */
   turnFiles(sessionId: string, turnId: string, channelId: string): TurnFileRow[] {
     const rows = this.db
