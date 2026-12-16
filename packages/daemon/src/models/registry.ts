@@ -27,7 +27,7 @@ import { PermissionBroker } from "./native/permissions.ts";
 import { OpenAICompatDiscovery } from "./openai-compat.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
-import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest, ThinkingReplay, VendorEvent } from "./types.ts";
+import type { ModelProviderAdapter, SteerRequest, SteerResult, StreamChunk, StreamRequest, ThinkingReplay, VendorEvent } from "./types.ts";
 
 export interface ModelRegistryOptions {
   enableAgyProbe?: boolean;
@@ -730,7 +730,7 @@ export class ModelRegistry {
   }
 
   /** Deliver input into a running turn where the transport supports it (see ModelProviderAdapter.steer). */
-  async steer(model: ModelInfo, req: SteerRequest): Promise<boolean> {
+  async steer(model: ModelInfo, req: SteerRequest): Promise<SteerResult> {
     const adapter = this.steerAdapter(model);
     if (!adapter?.steer) return false;
     return adapter.steer(req);

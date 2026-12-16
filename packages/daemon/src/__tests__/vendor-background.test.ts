@@ -315,7 +315,12 @@ describe("steering Claude mid-turn", () => {
     (await store.readLog(sessionId)).filter((e) => e.type === "message_state" && e.messageId === messageId && e.change === "read");
   const allText = async (engine: SessionEngine, sessionId: string) => (await mainTexts(engine, sessionId)).join("\n");
 
-  test("send now while a foreground subagent works: a steer, no interrupt; the subagent runs on and the message is read once", async () => {
+  const statesOf = async (sessionId: string, messageId: string) =>
+    (await store.readLog(sessionId)).flatMap((e) => (e.type === "message_state" && e.messageId === messageId ? [e.change] : []));
+  const deliveryOf = async (engine: SessionEngine, sessionId: string, messageId: string) =>
+    (await engine.getSession(sessionId))!.messages.find((m) => m.id === messageId)?.delivery;
+
+  test("send now while a foreground subagent works: a steer, no interrupt; queued until Claude takes it in, then read once", async () => {
     const { engine, events, sessionId, finished } = await startSession();
     await engine.submitChat({ sessionId, text: "@Cc STEER_AGENT" });
     await until(() => events.some((e) => e.type === "section.delta" && e.sessionId === sessionId), "Claude to start");
@@ -326,8 +331,13 @@ describe("steering Claude mid-turn", () => {
     expect(await readsOf(sessionId, id)).toHaveLength(0);
 
     expect(await engine.sendMessageNow({ sessionId, messageId: id })).toEqual({ ok: true });
-    expect(await readsOf(sessionId, id)).toHaveLength(1);
+    // Handed over, but Claude holds it until its next step (after the subagent): queued, not read.
+    expect(await statesOf(sessionId, id)).toEqual(["queued"]);
+    expect(events.some((e) => e.type === "message.updated" && e.messageId === id && e.message?.delivery === "queued")).toBe(true);
     await until(() => finished() >= 1, "the turn");
+    await until(async () => (await readsOf(sessionId, id)).length === 1, "the read");
+    expect(await statesOf(sessionId, id)).toEqual(["queued", "read"]);
+    expect(await deliveryOf(engine, sessionId, id)).toBe("read");
     await sleep(300);
     expect(finished()).toBe(1);
     const turn = events.find((e) => e.type === "turn.finished" && e.sessionId === sessionId) as { stopped?: boolean } | undefined;
@@ -350,8 +360,9 @@ describe("steering Claude mid-turn", () => {
     await until(async () => (await allText(engine, sessionId)).includes("Writing a long reply."), "the reply to start", 5_000).catch(() => {});
     await sleep(600);
     const s = await engine.submitChat({ sessionId, text: "and add KIWI" });
-    // Steered at once: read, not queued for a turn of its own.
-    expect(await readsOf(sessionId, s.result.messageId!)).toHaveLength(1);
+    // Steered at once (not kept for a turn of its own): queued until Claude starts on it, then read.
+    expect(await statesOf(sessionId, s.result.messageId!)).toEqual(["queued"]);
+    await until(async () => (await readsOf(sessionId, s.result.messageId!)).length === 1, "the read");
     await until(() => finished() >= 1, "the turn");
     await sleep(300);
     expect(finished()).toBe(1);
@@ -362,6 +373,28 @@ describe("steering Claude mid-turn", () => {
     expect(text).toContain("interrupts=0");
     // No turn running any more: the caller keeps the message for the next one.
     expect(await adapter.steer({ sessionKey: sessionId, text: "late" })).toBe(false);
+  }, 60_000);
+
+  test("a steer queued behind a subagent can't be edited; a stop cancels it and it is unread again", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc STEER_AGENT HOLD" });
+    await until(async () => (await engine.getSession(sessionId))!.subagents[0]?.tools.length === 1, "the subagent's command");
+    const s = await engine.submitChat({ sessionId, text: "say MANGO" });
+    const id = s.result.messageId!;
+    await until(async () => (await deliveryOf(engine, sessionId, id)) === "queued", "the steer to queue");
+    // Claude has it: no more editing or taking it back.
+    await expect(engine.editMessage({ sessionId, messageId: id, text: "say LIME" })).rejects.toThrow(/already has that message/);
+    await expect(engine.retractMessage({ sessionId, messageId: id })).rejects.toThrow(/already has that message/);
+
+    expect(engine.stopChat(sessionId)).toBe(true);
+    await until(() => finished() >= 1, "the turn");
+    await until(async () => (await deliveryOf(engine, sessionId, id)) === "unread", "the steer to be unread again");
+    expect(await statesOf(sessionId, id)).toEqual(["queued", "unqueued"]);
+    expect(events.some((e) => e.type === "message.updated" && e.messageId === id && e.message?.delivery === "unread")).toBe(true);
+    // A stop holds it back: no turn starts for it, and it can be edited again.
+    await sleep(300);
+    expect(finished()).toBe(1);
+    expect((await engine.editMessage({ sessionId, messageId: id, text: "say LIME" })).text).toBe("say LIME");
   }, 60_000);
 
   test("Stop still interrupts: the subagent is stopped", async () => {

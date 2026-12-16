@@ -11,7 +11,7 @@ export interface ResolvedUserMessage {
   text: string;
   mentions: Mention[];
   /** Absent for messages that were read when sent. */
-  delivery?: "unread" | "read";
+  delivery?: "unread" | "queued" | "read";
   readAt?: string;
   retracted: boolean;
   /** Sent without follow-up: never starts or steers a turn. */
@@ -48,6 +48,10 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
       msg.mentions = e.mentions;
     } else if (e.change === "steerOnly") {
       msg.steerOnly = true;
+    } else if (e.change === "queued") {
+      msg.delivery = "queued";
+    } else if (e.change === "unqueued") {
+      if (msg.delivery === "queued") msg.delivery = "unread";
     } else {
       msg.retracted = true;
     }

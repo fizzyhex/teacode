@@ -21,6 +21,8 @@ export function DeliveryTicks({
   noFollowUp?: boolean;
 }) {
   const isUnread = delivery === "unread";
+  // Queued: the agent has it and reads it at its next step (double ticks, not lit yet).
+  const isQueued = delivery === "queued";
 
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
@@ -123,7 +125,7 @@ export function DeliveryTicks({
     <span class="delivery-wrap" ref={wrapRef}>
       <button
         type="button"
-        class={isUnread ? "delivery-ticks delivery-ticks-unread" : "delivery-ticks delivery-ticks-read"}
+        class={`delivery-ticks ${isUnread ? "delivery-ticks-unread" : isQueued ? "delivery-ticks-queued" : "delivery-ticks-read"}`}
         aria-label={ariaLabel}
         aria-expanded={open}
         onPointerDown={handlePointerDown}

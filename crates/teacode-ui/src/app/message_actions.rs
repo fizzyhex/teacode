@@ -555,16 +555,18 @@ impl TeaCodeApp {
     }
 
     /// Delivery ticks for the time line of a user message: one muted tick
-    /// while unread, two leaf ticks once read. Hover shows when, a click
+    /// while unread, two muted ticks while queued (the agent has it and reads
+    /// it at its next step), two leaf ticks once read. Hover shows when, a click
     /// pins that open until the next click elsewhere.
     pub(super) fn delivery_ticks(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let unread = msg.is_unread();
         let sent = clock_local(&msg.timestamp);
         let read = msg.read_at.as_deref().map(clock_local).filter(|s| !s.is_empty());
-        let (primary, secondary) = delivery_lines(unread, &sent, read.as_deref(), msg.no_follow_up);
+        let queued = msg.is_queued();
+        let (primary, secondary) = if queued { queued_lines(&sent) } else { delivery_lines(unread, &sent, read.as_deref(), msg.no_follow_up) };
         let st = &self.msg_actions;
         let open = st.ticks_pinned.as_deref() == Some(msg.id.as_str()) || st.ticks_hover.as_deref() == Some(msg.id.as_str());
-        let color = if unread { colors::TEXT_MUTED() } else { tint(colors::ACCENT_LEAF(), 0.85) };
+        let color = if unread || queued { colors::TEXT_MUTED() } else { tint(colors::ACCENT_LEAF(), 0.85) };
         let (id_hover, id_click, id_out) = (msg.id.clone(), msg.id.clone(), msg.id.clone());
         div()
             .relative()
@@ -765,6 +767,12 @@ pub(crate) fn delivery_lines(unread: bool, sent: &str, read: Option<&str>, no_fo
     }
 }
 
+/// The popover's lines for a queued message (see `DeliveryState::Queued`).
+pub(crate) fn queued_lines(sent: &str) -> (String, Option<String>) {
+    let next = "The agent reads it at its next step";
+    ("Queued".into(), Some(if sent.is_empty() { next.to_string() } else { format!("{next} · Sent {sent}") }))
+}
+
 /// Paints its child after the rest of the window, like `deferred`, but
 /// keeps the content mask it was placed under: a bar floating below a
 /// message draws over the next row yet stays inside the chat.
@@ -834,7 +842,13 @@ impl Element for ChatOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::delivery_lines;
+    use super::{delivery_lines, queued_lines};
+
+    #[test]
+    fn queued_popover_lines() {
+        assert_eq!(queued_lines("10:18"), ("Queued".into(), Some("The agent reads it at its next step · Sent 10:18".into())));
+        assert_eq!(queued_lines(""), ("Queued".into(), Some("The agent reads it at its next step".into())));
+    }
 
     #[test]
     fn delivery_popover_lines() {

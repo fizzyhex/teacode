@@ -264,6 +264,19 @@ export type MessageStateEntry =
       messageId: string;
       /** From now on steer-only (a friend's message waiting when its session left the sandbox). */
       change: "steerOnly";
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "message_state";
+      messageId: string;
+      /**
+       * queued: handed to the agent mid-turn, not taken in yet (its `read` entry
+       * follows when it is). unqueued: the agent never took it in (a stop
+       * cancelled it, its process ended): unread again.
+       */
+      change: "queued" | "unqueued";
     };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

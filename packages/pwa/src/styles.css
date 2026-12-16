@@ -6337,12 +6337,14 @@ button.tc-chip:active {
   transform: scale(0.9);
 }
 
-.delivery-ticks-unread {
+.delivery-ticks-unread,
+.delivery-ticks-queued {
   color: var(--text-muted);
 }
 
 @media (hover: hover) {
-  .delivery-ticks-unread:hover {
+  .delivery-ticks-unread:hover,
+  .delivery-ticks-queued:hover {
     color: var(--text-secondary);
   }
 }

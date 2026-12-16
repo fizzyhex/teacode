@@ -106,4 +106,10 @@ describe("delivery popover copy", () => {
       secondary: "Sent 10:18",
     });
   });
+
+  test("a steer the agent holds for its next step: queued, ticks shown", () => {
+    const queued = { delivery: "queued" as const, timestamp: sent };
+    expect(shouldShowDeliveryTicks(queued)).toBe(true);
+    expect(deliveryPopoverText(queued, time)).toEqual({ primary: "Queued", secondary: "The agent reads it at its next step · Sent 10:18" });
+  });
 });

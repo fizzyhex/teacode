@@ -113,7 +113,7 @@ export function devicesInContext(entries: readonly SessionLogEntry[]): Set<strin
   }
   for (const id of ids) {
     const m = messages.get(id);
-    if (!m || m.delivery === "unread") continue;
+    if (!m || m.delivery === "unread" || m.delivery === "queued") continue;
     for (const d of mentionedDevices(m.text)) out.add(d);
   }
   return out;

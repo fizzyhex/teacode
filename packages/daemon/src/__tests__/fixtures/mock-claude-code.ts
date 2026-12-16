@@ -22,7 +22,8 @@
 // whose Bash waits for a steer (or an interrupt), then the subagent reports and
 // the main thread takes the steers in ("FOLDED: ..."). STEER_TEXT writes its
 // reply and waits for one: the steer comes after the result, as a turn of its
-// own ("AFTER: ..."). Both start a moment late (their init too).
+// own ("AFTER: ..."). Both start a moment late (their init too). With HOLD,
+// STEER_AGENT's subagent ignores steers and runs until interrupted.
 // SLOW_MCP: an MCP tool call running past 30 s gets Claude Code's heartbeat, a
 // `tool_progress` whose parent_tool_use_id is the call's own id (probe capture
 // slow-mcp-progress2), then a foreground subagent whose own long tool gets one too.
@@ -142,7 +143,7 @@ function cancelSteers(cancel: boolean): void {
   for (const s of queuedSteers.splice(0)) lifecycle(s.uuid, "cancelled");
 }
 
-async function steerAgent(): Promise<void> {
+async function steerAgent(hold = false): Promise<void> {
   const ptu = "toolu_agent_steer";
   const taskId = "a_steer_1";
   const description = "Count slowly";
@@ -150,7 +151,8 @@ async function steerAgent(): Promise<void> {
   send({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: ptu, description, subagent_type: "general-purpose", is_backgrounded: false, task_type: "local_agent", prompt: "Count to three slowly", accepts_messages: true });
   sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ type: "text", text: "Count to three slowly" }] } });
   subAssistant(ptu, taskId, description, [{ type: "tool_use", id: "toolu_sub_sleep", name: "Bash", input: { command: "sleep 5 && echo three", description: "Count" } }]);
-  const why = await waitForSteer(10_000);
+  let why = await waitForSteer(10_000);
+  while (hold && why === "steer") why = await waitForSteer(10_000);
   if (why === "interrupt") {
     sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ tool_use_id: "toolu_sub_sleep", type: "tool_result", content: REJECTION, is_error: true }] } });
     send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: ptu, status: "stopped", output_file: "x", summary: "Stopped" });
@@ -366,7 +368,7 @@ function onUser(text: string): void {
     send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Starting. " } } });
     setTimeout(() => {
       init();
-      void (text.includes("STEER_AGENT") ? steerAgent() : steerText());
+      void (text.includes("STEER_AGENT") ? steerAgent(text.includes("HOLD")) : steerText());
     }, 400);
     return;
   }

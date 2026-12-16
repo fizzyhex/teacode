@@ -783,10 +783,13 @@ export type InviteInfo = z.infer<typeof InviteInfoSchema>;
 
 /**
  * unread: in the transcript, not yet seen by the agent.
+ * queued: handed to the agent mid-turn, which takes it in at its next step
+ *         (Claude Code queues a steer until then). It can no longer be edited
+ *         or taken back; it becomes read once the agent takes it in.
  * read:   delivered into the agent's context (see `readAt`).
  * Messages that started a turn are read when sent.
  */
-export const DeliveryStateSchema = z.enum(["unread", "read"]);
+export const DeliveryStateSchema = z.enum(["unread", "queued", "read"]);
 export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 
 /**

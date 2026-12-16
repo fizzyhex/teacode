@@ -7,15 +7,15 @@ import type { UserMessage } from "./protocol.ts";
  * and shows just its time.
  */
 export function shouldShowDeliveryTicks(message: Pick<UserMessage, "delivery" | "readAt">): boolean {
-  return message.delivery === "unread" || Boolean(message.readAt);
+  return message.delivery === "unread" || message.delivery === "queued" || Boolean(message.readAt);
 }
 
 export const NO_FOLLOW_UP_LABEL = "Sent without follow-up";
 
 /**
  * The tick popover's two lines. `time` formats an ISO time as a clock time
- * ("" when it can't). Unread steers say "Unread"; a message sent without
- * follow-up says what it waits for instead.
+ * ("" when it can't). Unread steers say "Unread", ones the agent holds for its
+ * next step "Queued"; a message sent without follow-up says what it waits for instead.
  */
 export function deliveryPopoverText(
   message: Pick<UserMessage, "delivery" | "readAt" | "timestamp" | "noFollowUp">,
@@ -28,6 +28,9 @@ export function deliveryPopoverText(
       return { primary: "Waiting for the next turn", secondary: sent ? `${NO_FOLLOW_UP_LABEL} at ${sent}` : NO_FOLLOW_UP_LABEL };
     }
     return { primary: "Unread", secondary: sent ? `Delivered ${sent}` : null };
+  }
+  if (message.delivery === "queued") {
+    return { primary: "Queued", secondary: sent ? `The agent reads it at its next step · Sent ${sent}` : "The agent reads it at its next step" };
   }
   const primary = read ? `Read ${read}` : "Read";
   if (message.noFollowUp) return { primary, secondary: sent ? `${NO_FOLLOW_UP_LABEL} at ${sent}` : NO_FOLLOW_UP_LABEL };

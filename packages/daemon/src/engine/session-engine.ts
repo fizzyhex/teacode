@@ -63,7 +63,7 @@ import {
 } from "../models/modalities.ts";
 import { isLicensingModelRef, resolveLicensingTarget } from "../models/licensing.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
-import type { ExternalToolChunk, ResearchBackendKind, SignedThinking, ToolResultMedia, VendorEvent } from "../models/types.ts";
+import type { ExternalToolChunk, ResearchBackendKind, SignedThinking, SteerResult, ToolResultMedia, VendorEvent } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
@@ -283,6 +283,7 @@ const VENDOR_SUBAGENT_FINISHED = "This Claude subagent has finished, so messages
 const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
 const MESSAGE_GONE = "That message no longer exists.";
 const MESSAGE_READ = "The agent has already read that message.";
+const MESSAGE_QUEUED = "The agent already has that message: it reads it at its next step.";
 const NO_FOLLOW_UP_SEND_NOW = "That message was sent without follow-up; send a new message to get a reply.";
 /** How often to look for a usage reset time that isn't known yet. */
 const USAGE_POLL_MS = 60_000;
@@ -406,6 +407,12 @@ export class SessionEngine {
   private readonly interrupting = new Set<string>();
   /** Lines (send-now notes) to put in front of the next message the key's agent reads. */
   private readonly pendingReadNotes = new Map<string, string[]>();
+  /**
+   * Messages handed to an agent that queued them for its next step (a Claude
+   * Code steer), by message id: settled when it takes them in. A `queued`
+   * message not here is left from before a restart (see readUnread).
+   */
+  private readonly queuedSteers = new Set<string>();
   private readonly messageLocks = new Map<string, Promise<void>>();
   /** Bumped when something may be waiting for a key, so a turn ending in a race still picks it up. */
   private readonly keyGenerations = new Map<string, number>();
@@ -2404,6 +2411,7 @@ export class SessionEngine {
   private async requireUnread(sessionId: string, subagentId: string | undefined, messageId: string) {
     const msg = await this.findUserMessage(sessionId, subagentId, messageId);
     if (!msg) throw new Error(MESSAGE_GONE);
+    if (msg.delivery === "queued") throw new Error(MESSAGE_QUEUED);
     if (msg.delivery !== "unread") throw new Error(MESSAGE_READ);
     return msg;
   }
@@ -2498,7 +2506,9 @@ export class SessionEngine {
    * first: a short note in front when the agent did things since it was
    * written (and any send-now notes), a `read` entry, `message.updated`.
    * With `deliver`, each is handed to the agent first and stays unread if
-   * that fails. Returns how to run a turn for the last plain one read (null
+   * that fails; where the agent queues it for its next step it is `queued`
+   * until it takes it in (then `read`), or unread again if it never does
+   * (see settleQueued). Returns how to run a turn for the last plain one read (null
    * when none was: ones sent without follow-up never start a turn).
    *
    * `scope` picks which unread messages (see UnreadScope); `needsFollowUp`
@@ -2509,7 +2519,7 @@ export class SessionEngine {
     sessionId: string,
     subagentId: string | undefined,
     opts: {
-      deliver?: (agentText: string) => Promise<boolean>;
+      deliver?: (agentText: string) => Promise<SteerResult>;
       scope?: UnreadScope;
       needsFollowUp?: boolean;
       nativeDelivered?: boolean;
@@ -2520,7 +2530,13 @@ export class SessionEngine {
     const { deliver, scope = "all" } = opts;
     const key = scheduleKey(sessionId, subagentId);
     return this.withMessageLock(key, async () => {
-      const entries = await this.store.readLog(sessionId, subagentId);
+      let entries = await this.store.readLog(sessionId, subagentId);
+      // Queued by an agent process that is gone (the daemon restarted): it never took them in.
+      const stale = [...resolveUserMessages(entries).values()].filter((m) => m.delivery === "queued" && !m.retracted && !this.queuedSteers.has(m.entry.id));
+      if (stale.length > 0) {
+        for (const m of stale) await this.unqueue(sessionId, subagentId, m);
+        entries = await this.store.readLog(sessionId, subagentId);
+      }
       // Outside the sandbox a friend's message is steer-only, marked or not (the mark may
       // still be on its way after the sandbox was turned off; see markFriendsSteerOnly).
       const friendsSteerOnly = !this.sandboxedNow(sessionId);
@@ -2559,8 +2575,19 @@ export class SessionEngine {
         const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, body]
           .filter(Boolean)
           .join("\n\n");
-        if (deliver && !(await deliver(agentText))) break;
+        const delivered = deliver ? await deliver(agentText) : true;
+        if (!delivered) break;
         if (!note) this.pendingReadNotes.delete(key);
+        if (delivered !== true) {
+          // The agent holds it for its next step: read once it takes it in.
+          this.queuedSteers.add(msg.entry.id);
+          await this.store.appendLog(sessionId, { type: "message_state", messageId: msg.entry.id, change: "queued" }, subagentId);
+          this.emit({ type: "message.updated", sessionId, subagentId, messageId: msg.entry.id, message: toUserMessage({ ...msg, delivery: "queued" }) });
+          void delivered.taken
+            .catch(() => false)
+            .then((taken) => this.settleQueued(sessionId, subagentId, msg.entry.id, taken, { agentText, injectedMacros: composed.injectedMacros }));
+          continue;
+        }
         const read = await this.store.appendLog(
           sessionId,
           {
@@ -2588,6 +2615,42 @@ export class SessionEngine {
   }
 
   /**
+   * A queued message's fate: read (with the text it was handed over as) once
+   * the agent took it in, else unread again, for its next turn (a stop
+   * cancelled it, or its process ended before it got there).
+   */
+  private async settleQueued(
+    sessionId: string,
+    subagentId: string | undefined,
+    messageId: string,
+    taken: boolean,
+    read: { agentText: string; injectedMacros?: string[] },
+  ): Promise<void> {
+    const key = scheduleKey(sessionId, subagentId);
+    const unqueued = await this.withMessageLock(key, async () => {
+      this.queuedSteers.delete(messageId);
+      const msg = resolveUserMessages(await this.store.readLog(sessionId, subagentId).catch(() => [])).get(messageId);
+      if (!msg || msg.retracted || msg.delivery !== "queued") return false;
+      if (!taken) {
+        await this.unqueue(sessionId, subagentId, msg);
+        return true;
+      }
+      const entry = await this.store.appendLog(sessionId, { type: "message_state", messageId, change: "read", agentText: read.agentText, injectedMacros: read.injectedMacros }, subagentId);
+      this.emit({ type: "message.updated", sessionId, subagentId, messageId, message: toUserMessage({ ...msg, delivery: "read", readAt: entry.timestamp }) });
+      return false;
+    }).catch(() => false);
+    // Unread again with the key idle (its process ended): the next turn takes it. After a stop it waits.
+    if (unqueued && !this.stoppedKeys.has(key)) this.drain(sessionId, subagentId);
+  }
+
+  /** A queued message the agent never took in: unread again (the lock must be held). */
+  private async unqueue(sessionId: string, subagentId: string | undefined, msg: ResolvedUserMessage): Promise<void> {
+    this.queuedSteers.delete(msg.entry.id);
+    await this.store.appendLog(sessionId, { type: "message_state", messageId: msg.entry.id, change: "unqueued" }, subagentId);
+    this.emit({ type: "message.updated", sessionId, subagentId, messageId: msg.entry.id, message: toUserMessage({ ...msg, delivery: "unread" }) });
+  }
+
+  /**
    * Vendor agents run a whole turn in one long step, so the loop never reaches
    * its next step mid-turn. Where the transport takes input mid-turn (Codex
    * `turn/steer`, a message into Claude Code's running turn), deliver unread
@@ -2605,10 +2668,11 @@ export class SessionEngine {
       inTurn: true,
       deliver: async (text) => {
         if (!this.activeTurns.has(key)) return (delivered = false);
-        delivered = await this.registry
+        const result = await this.registry
           .steer(active.model, { sessionKey: key, role: active.role, text })
-          .catch(() => false);
-        return delivered;
+          .catch(() => false as const);
+        delivered = result !== false;
+        return result;
       },
     });
     return delivered;

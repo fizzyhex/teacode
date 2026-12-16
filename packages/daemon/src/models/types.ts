@@ -238,13 +238,22 @@ export interface SteerRequest {
   text: string;
 }
 
+/**
+ * What became of a steer: false, not delivered (the caller keeps it); true,
+ * in the agent's context now; `taken`, queued for the agent's next step (Claude
+ * Code holds it until then): resolves true once the agent takes it in (or is
+ * as good as certain to), false when it never will (cancelled by a stop, the
+ * process ended).
+ */
+export type SteerResult = boolean | { taken: Promise<boolean> };
+
 export interface ModelProviderAdapter {
   stream(req: StreamRequest): AsyncIterable<StreamChunk>;
   /**
    * Deliver `text` into the running turn for `sessionKey`, if the transport
    * supports mid-turn input. Resolves false when it can't (the caller queues it).
    */
-  steer?(req: SteerRequest): Promise<boolean>;
+  steer?(req: SteerRequest): Promise<SteerResult>;
   /**
    * Add `text` to the agent's own history for `sessionKey` between turns,
    * without running a turn (Codex `thread/inject_items`). Resolves false when

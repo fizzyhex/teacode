@@ -8,7 +8,7 @@ import type { ProviderSpec } from "../../providers/catalog.ts";
 import { getDefaultStoragePaths, getSessionTmpDir, resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
-import type { CanonicalMessage, ExternalToolChunk, ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest, VendorEvent } from "../types.ts";
+import type { CanonicalMessage, ExternalToolChunk, ModelProviderAdapter, SteerRequest, SteerResult, StreamChunk, StreamRequest, VendorEvent } from "../types.ts";
 import {
   buildDiff,
   ChunkQueue,
@@ -580,8 +580,11 @@ class ClaudeCodeSession {
   private readonly onVendorEvent?: (event: VendorEvent) => void;
   /** Claude reports what becomes of each input message (`command_lifecycle`, system/init `msg_lifecycle_v1`): steering needs it. */
   private lifecycle = false;
-  /** Steers written into a running turn that Claude hasn't taken in yet, by their uuid. */
-  private readonly steers = new Set<string>();
+  /**
+   * Steers written into a running turn that Claude hasn't taken in yet, by
+   * their uuid: each settles true when Claude takes it in, false when it never will.
+   */
+  private readonly steers = new Map<string, (taken: boolean) => void>();
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -674,7 +677,8 @@ class ClaudeCodeSession {
       onExit: (code, stderr) => {
         for (const [, w] of this.controlWaiters) w(false);
         this.controlWaiters.clear();
-        this.steers.clear();
+        // Never taken in: the process that held them is gone.
+        this.settleSteers(false);
         if (this.turn?.heldTimer) clearTimeout(this.turn.heldTimer);
         if (this.turn) {
           const why = stderr ? lastLines(stderr, 6) : `exit code ${code ?? "?"}`;
@@ -808,9 +812,11 @@ class ClaudeCodeSession {
    * included, in the same turn). Sent while Claude writes its last reply, it
    * runs right after as a turn of its own, which carries on this one (see
    * TurnSink.heldResult). False with no teacode turn running, after a stop, or
-   * where Claude wouldn't say what became of it.
+   * where Claude wouldn't say what became of it; else `taken` settles when
+   * Claude takes it in (its `command_lifecycle` leaves "queued"; behind a
+   * foreground subagent, only once that subagent ends).
    */
-  steer(text: string): boolean {
+  steer(text: string): SteerResult {
     const turn = this.turn;
     if (!turn?.bound || turn.interrupted || !this.lifecycle || !this.proc.isAlive) return false;
     const uuid = randomUUID();
@@ -821,8 +827,15 @@ class ClaudeCodeSession {
       parent_tool_use_id: null,
       message: { role: "user", content: [{ type: "text", text }] },
     });
-    if (sent) this.steers.add(uuid);
-    return sent;
+    if (!sent) return false;
+    const taken = new Promise<boolean>((resolve) => this.steers.set(uuid, resolve));
+    return { taken };
+  }
+
+  /** Settles every steer still waiting (see `steers`). */
+  private settleSteers(taken: boolean): void {
+    for (const settle of this.steers.values()) settle(taken);
+    this.steers.clear();
   }
 
   interrupt(): void {
@@ -1071,6 +1084,9 @@ class ClaudeCodeSession {
           result && (result.isAsync === true || result.status === "async_launched" || typeof result.backgroundTaskId === "string");
         if (launched && !block.is_error) {
           this.backgroundTools.add(id);
+          // A foreground subagent moved to the background (its task_updated may come after): it ends on its task's notification.
+          const moved = this.agents.get(id);
+          if (moved) moved.background = true;
           if (card.name === "delegate") card.output = "Working in the background.";
           else {
             card.output = toolResultParts(block.content).text;
@@ -1103,8 +1119,11 @@ class ClaudeCodeSession {
   /** What became of an input message: a steer taken in (or cancelled) is no longer waiting. */
   private onLifecycle(msg: Record<string, unknown>): void {
     const id = typeof msg.command_uuid === "string" ? msg.command_uuid : "";
-    if (!this.steers.has(id) || msg.state === "queued") return;
+    const settle = this.steers.get(id);
+    if (!settle || msg.state === "queued") return;
     this.steers.delete(id);
+    // Cancelled (a stop with `cancel_queued`): Claude never read it. Any other state: it took it in.
+    settle(msg.state !== "cancelled");
     const turn = this.turn;
     if (!turn?.heldResult) return;
     if (msg.state === "started") {
@@ -1129,7 +1148,8 @@ class ClaudeCodeSession {
     // Never started (it said nothing more about it): the turn ends as it was.
     turn.heldTimer = setTimeout(() => {
       if (this.turn !== turn || !turn.heldResult) return;
-      this.steers.clear();
+      // Claude still holds them (it may yet run them): counted as read, so they aren't delivered twice.
+      this.settleSteers(true);
       this.finishTurn(turn, turn.heldResult);
     }, claudeSteerCarry.ms);
   }
@@ -1630,7 +1650,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   }
 
   /** Delivers `req.text` into the running turn for its key (see ClaudeCodeSession.steer). */
-  async steer(req: SteerRequest): Promise<boolean> {
+  async steer(req: SteerRequest): Promise<SteerResult> {
     return this.sessions.get(`${req.sessionKey}:${req.role ?? "default"}`)?.steer(req.text) ?? false;
   }
 

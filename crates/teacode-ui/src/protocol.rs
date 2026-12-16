@@ -822,10 +822,14 @@ impl UserMessage {
         self.delivery == Some(DeliveryState::Unread)
     }
 
-    /// Delivery ticks only say something for messages that waited: unread now,
-    /// or read later (`read_at`). A message that started a turn shows its time only.
+    pub fn is_queued(&self) -> bool {
+        self.delivery == Some(DeliveryState::Queued)
+    }
+
+    /// Delivery ticks only say something for messages that waited: unread or
+    /// queued now, or read later (`read_at`). A message that started a turn shows its time only.
     pub fn shows_delivery_ticks(&self) -> bool {
-        self.is_unread() || self.read_at.is_some()
+        self.is_unread() || self.is_queued() || self.read_at.is_some()
     }
 
     /// Whether "Send now" applies: unread, and not sent without follow-up
@@ -1355,6 +1359,9 @@ pub struct InviteInfo {
 #[serde(rename_all = "lowercase")]
 pub enum DeliveryState {
     Unread,
+    /// Handed to the agent mid-turn, which takes it in at its next step
+    /// (a Claude Code steer): no longer editable, read once taken in.
+    Queued,
     Read,
 }
 
@@ -2486,6 +2493,8 @@ mod tests {
         assert!(!msg(serde_json::json!({})).shows_delivery_ticks());
         assert!(!msg(serde_json::json!({ "delivery": "read" })).shows_delivery_ticks());
         assert!(msg(serde_json::json!({ "delivery": "unread" })).shows_delivery_ticks());
+        let queued = msg(serde_json::json!({ "delivery": "queued" }));
+        assert!(queued.is_queued() && !queued.is_unread() && queued.shows_delivery_ticks());
         let ev = parse_daemon_event(serde_json::json!({
             "type": "remote.updated",
             "status": { "tailscale": { "installed": true, "running": true, "dnsName": "pc.ts.net" },
