@@ -16,6 +16,7 @@ import {
   shellLeftRunningNote,
   shellYieldRanOutNote,
   stopShellHintNote,
+  silentCurlHintNote,
   type RunningShellLine,
 } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
@@ -1161,7 +1162,9 @@ export class ShellManager {
       const output = entry.output.toString();
       let outputForAgent = formatOutputForAgent(output, logDisplayPath, res.tool.exitCode, limits);
       if (res.editTip) outputForAgent = outputForAgent ? `${outputForAgent}\n\n${res.editTip}` : res.editTip;
-      return { tool: res.tool, backgrounded: false, outputForAgent: this.withStopHint(outputForAgent, output, opts, id), logDisplayPath };
+      outputForAgent = this.withStopHint(outputForAgent, output, opts, id);
+      if (curlFailedSilently(opts.command, res.tool.exitCode ?? null, output)) outputForAgent = `${outputForAgent}\n\n${silentCurlHintNote()}`.trim();
+      return { tool: res.tool, backgrounded: false, outputForAgent, logDisplayPath };
     };
 
     const toBackground = async () => {
@@ -1730,4 +1733,21 @@ const KILL_BY_NAME_RE =
 
 export function triedToKillByName(output: string): boolean {
   return KILL_BY_NAME_RE.test(output);
+}
+
+/**
+ * A `curl` run with `-s` but not `-S` (`--show-error`) failed: curl kept its
+ * reason to itself, leaving only an exit code or a `000` status.
+ */
+export function curlFailedSilently(command: string, exitCode: number | null, output: string): boolean {
+  const silent = command.split(/;|&&|\|\||\||\n/).some((part) => {
+    const m = /(?:^|[\s(`$])curl(?:\.exe)?\s(.*)$/.exec(part);
+    if (!m) return false;
+    const args = m[1]!.split(/\s+/);
+    const isSilent = args.some((a) => a === "--silent" || /^-[a-zA-Z]*s[a-zA-Z]*$/.test(a));
+    const showsErrors = args.some((a) => a === "--show-error" || /^-[a-zA-Z]*S[a-zA-Z]*$/.test(a));
+    return isSilent && !showsErrors;
+  });
+  if (!silent) return false;
+  return (exitCode !== null && exitCode !== 0) || /(?:^|\s)000(?:\s|$)/.test(output);
 }

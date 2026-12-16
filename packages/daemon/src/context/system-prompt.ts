@@ -301,6 +301,14 @@ export function stopShellHintNote(running: RunningShellLine[] = []): string {
   );
 }
 
+/** A `curl -s` failed with its error hidden (see curlFailedSilently). */
+export function silentCurlHintNote(): string {
+  return formatNote(
+    "curl's `-s` hid why it failed (a `000` status means no response arrived). Run it again with `-sS` to see the error " +
+      "before deciding the network or the site is blocked.",
+  );
+}
+
 /** The session has `count` shells in the background, past the soft cap. */
 export function backgroundCapNote(count: number, cap: number, maxSeconds: number): string {
   return formatNote(

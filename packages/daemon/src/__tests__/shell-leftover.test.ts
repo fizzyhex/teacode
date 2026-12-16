@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolRunInfo } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
-import { resolveBashExecutable, ShellManager, triedToKillByName, type ShellEnding } from "../tools/shell.ts";
+import { curlFailedSilently, resolveBashExecutable, ShellManager, triedToKillByName, type ShellEnding } from "../tools/shell.ts";
 import { shellCompletedNote } from "../context/system-prompt.ts";
 
 setDefaultTimeout(60_000);
@@ -158,6 +158,36 @@ describe("a shell whose bash exits while what it started runs on", () => {
     expect(note).toContain("what it left running with `&` has ended");
     expect(note).toContain("Nothing of it is running now.");
     expect(note).not.toContain("finished (exit");
+  });
+});
+
+describe("a curl -s that failed", () => {
+  test("is recognised only when -s hid the error and the call failed", () => {
+    expect(curlFailedSilently('curl -sL "https://x.test/a" -o /tmp/a -w "%{http_code}"', 1, "000 https://x.test/a")).toBe(true);
+    expect(curlFailedSilently("getent hosts x; curl -s -o /dev/null https://example.com", 43, "000")).toBe(true);
+    expect(curlFailedSilently("curl --silent https://x.test | head", 0, "000\n")).toBe(true);
+    expect(curlFailedSilently("curl -sS https://x.test", 6, "curl: (6) Could not resolve host")).toBe(false);
+    expect(curlFailedSilently("curl -s --show-error https://x.test", 7, "")).toBe(false);
+    expect(curlFailedSilently("curl -s https://x.test", 0, "<html>ok</html>")).toBe(false);
+    expect(curlFailedSilently("curl https://x.test; ls -s", 1, "")).toBe(false);
+    expect(curlFailedSilently("du -s . && echo 000", 1, "000")).toBe(false);
+  });
+
+  test("its result carries the -sS hint", async () => {
+    const root = await mkdtemp(join(tmpdir(), "teacode-curlhint-"));
+    const store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+    const manager = new ShellManager(store);
+    try {
+      const meta = await store.createSession({ cwd: root });
+      // A function stands in for curl: no network needed, same command line.
+      const failed = await manager.runShell({ sessionId: meta.id, command: 'curl() { echo 000; return 7; }; curl -s -w "%{http_code}" https://x.test', title: "Fetch", cwd: root, yieldSeconds: 30 });
+      expect(failed.outputForAgent).toContain("Run it again with `-sS`");
+      const shown = await manager.runShell({ sessionId: meta.id, command: 'curl() { echo 000; return 7; }; curl -sS https://x.test', title: "Fetch", cwd: root, yieldSeconds: 30 });
+      expect(shown.outputForAgent).not.toContain("-sS");
+    } finally {
+      manager.killAll();
+      await rm(root, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
 
