@@ -73,7 +73,8 @@ export interface CommandHost {
   /** Fine Tune's pairs (`<home>/finetune.db`); null where the daemon didn't give one. */
   fineTune(): FineTuneStore | null;
   /** Image attachments, downloaded for the session's media. */
-  images(attachments: readonly APIAttachment[]): Promise<MediaAttachmentInput[]>;
+  /** Pictures downloaded; any left out are named in `skipped`. */
+  images(attachments: readonly APIAttachment[], skipped?: string[]): Promise<MediaAttachmentInput[]>;
   log(msg: string): void;
 }
 

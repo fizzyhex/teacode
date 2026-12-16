@@ -67,6 +67,8 @@ const FORM_TTL_MS = 15 * 60_000;
 /** The echo's quote stays within one text display. */
 const MAX_ECHO_CHARS = 3_800;
 const FORM_PREFIX = "tc:m:";
+/** A file named like a picture (Discord may leave out its type). */
+const PICTURE_NAME = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
 
 const NO_ACCESS = "-# You don't have access to teacode here.";
 
@@ -336,12 +338,13 @@ export class DiscordCommands {
     // with no text they are the whole prompt. A slow download defers the echo, publicly.
     const given = input.attachments ?? [];
     let images: MediaAttachmentInput[] = [];
+    const skipped: string[] = [];
     if (given.length) {
-      if (!input.text && !given.some((a) => a.content_type?.startsWith("image/"))) {
+      if (!input.text && !given.some((a) => a.content_type?.startsWith("image/") || PICTURE_NAME.test(a.filename))) {
         return void (await r.note("-# Only pictures can go with a prompt."));
       }
       r.armDefer(false);
-      images = await this.host.images(given);
+      images = await this.host.images(given, skipped);
       if (!input.text && images.length === 0) return void (await r.note("-# Those pictures couldn't be read (too big?)."));
     }
 
@@ -360,7 +363,9 @@ export class DiscordCommands {
         ? mention.reasoning
         : undefined;
     const attached = images.length ? `📎 ${images.map((a) => escapeText(a.name ?? "picture")).join(", ")}` : undefined;
-    const line = [picked, folder ? `in ${showPath(folder)}` : undefined, attached].filter(Boolean);
+    // A picture that didn't make it is said here, so nobody waits on an answer about it.
+    const missed = skipped.length ? `⚠️ couldn't attach ${skipped.map((n) => escapeText(n)).join(", ")}` : undefined;
+    const line = [picked, folder ? `in ${showPath(folder)}` : undefined, attached, missed].filter(Boolean);
     // Where the bot isn't, the response is the answer's ("thinking…" until then).
     let echoId: string | null;
     if (where.botAbsent) {

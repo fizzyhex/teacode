@@ -56,6 +56,19 @@ const SEEN_LIMIT = 512;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGES = 4;
 const DISCORD_MEDIA_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
+
+/** A picture's type from its first bytes, or undefined when it isn't one teacode knows. */
+export function sniffImage(b: Uint8Array): string | undefined {
+  const at = (i: number, ...v: number[]) => v.every((x, k) => b[i + k] === x);
+  if (at(0, 0x89, 0x50, 0x4e, 0x47)) return "image/png";
+  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (at(0, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
+  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
+  if (at(4, 0x66, 0x74, 0x79, 0x70) && (at(8, 0x61, 0x76, 0x69, 0x66) || at(8, 0x61, 0x76, 0x69, 0x73))) return "image/avif";
+  if (at(0, 0x42, 0x4d)) return "image/bmp";
+  return undefined;
+}
 
 export interface DiscordServiceOptions {
   home: string;
@@ -908,34 +921,66 @@ export class DiscordService {
   }
 
   /** Pictures attached to a message, downloaded from Discord's CDN for the session's media. */
-  private async images(list: readonly APIAttachment[]): Promise<MediaAttachmentInput[]> {
+  /**
+   * Pictures from Discord attachments, downloaded. The type is read from the
+   * bytes: Discord's `content_type` can be missing or wrong (a WebP saved as
+   * .png). Each one left out is logged and, when `skipped` is given, named there.
+   */
+  private async images(list: readonly APIAttachment[], skipped?: string[]): Promise<MediaAttachmentInput[]> {
     const out: MediaAttachmentInput[] = [];
     const apiOrigin = new URL(this.api).origin;
+    const skip = (a: APIAttachment, why: string) => {
+      this.log(`discord: picture ${a.filename} left out: ${why}`);
+      skipped?.push(a.filename);
+    };
     for (const a of list) {
-      if (out.length >= MAX_IMAGES) break;
-      if (!a.content_type?.startsWith("image/") || a.size > MAX_IMAGE_BYTES) continue;
+      const named = a.content_type?.startsWith("image/") || IMAGE_EXT.test(a.filename);
+      if (!named) continue;
+      if (out.length >= MAX_IMAGES) {
+        skip(a, `more than ${MAX_IMAGES}`);
+        continue;
+      }
+      if (a.size > MAX_IMAGE_BYTES) {
+        skip(a, "too big");
+        continue;
+      }
       let url: URL;
       try {
         url = new URL(a.url);
       } catch {
+        skip(a, "bad url");
         continue;
       }
       // Discord's CDN only (or the fake Discord a test runs).
-      if (!(url.protocol === "https:" && DISCORD_MEDIA_HOSTS.has(url.hostname)) && url.origin !== apiOrigin) continue;
+      if (!(url.protocol === "https:" && DISCORD_MEDIA_HOSTS.has(url.hostname)) && url.origin !== apiOrigin) {
+        skip(a, `not on Discord's CDN (${url.hostname})`);
+        continue;
+      }
       try {
         const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(20_000) });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          skip(a, `download failed (HTTP ${res.status})`);
+          continue;
+        }
         const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.byteLength > MAX_IMAGE_BYTES) continue;
+        if (bytes.byteLength > MAX_IMAGE_BYTES) {
+          skip(a, "too big");
+          continue;
+        }
+        const mimeType = sniffImage(bytes) ?? (a.content_type?.startsWith("image/") ? a.content_type : undefined);
+        if (!mimeType) {
+          skip(a, "not a picture");
+          continue;
+        }
         out.push({
           name: a.filename,
           originalFilename: a.filename,
           kind: "image",
-          mimeType: a.content_type,
+          mimeType,
           base64: Buffer.from(bytes).toString("base64"),
         });
       } catch (err) {
-        this.log(`discord: image download failed: ${describe(err)}`);
+        skip(a, `download failed (${describe(err)})`);
       }
     }
     return out;
@@ -1024,7 +1069,7 @@ export class DiscordService {
           log: this.log,
         }),
       submit: (opts) => this.submit(running(), opts),
-      images: (list) => this.images(list),
+      images: (list, skipped) => this.images(list, skipped),
       fineTune: () => this.deps?.fineTune?.() ?? null,
       log: (msg) => this.log(msg),
     };

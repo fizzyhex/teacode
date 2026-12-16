@@ -489,6 +489,20 @@ describe("/thread", () => {
     expect((await engine.listSessions()).filter((s) => s.title === "#general")).toHaveLength(2);
   });
 
+  test("/thread pictures: typed by their bytes (a WebP named .png, no type given); one that fails is named in the echo", async () => {
+    await configured();
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 1, 2]);
+    fake.route("GET", "/cdn/:name", (call) => (call.params.name === "gone.png" ? new Response("no", { status: 404 }) : new Response(webp)));
+    const att = (id: string, filename: string) => ({ id, filename, size: webp.byteLength, url: `${fake.api}/cdn/${filename}`, proxy_url: "" });
+    const resolved = { attachments: { a1: att("a1", "puff.png"), a2: att("a2", "gone.png") } };
+    const id = command("thread", { text: "render this", attachment0: "a1", attachment1: "a2" }, { resolved });
+    const cb = await firstCallback(id);
+    expect(cb.data.content).toBe("> render this\n-# 📎 puff.png, ⚠️ couldn't attach gone.png");
+    const fresh = await until(async () => (await engine.listSessions())[0], "session");
+    const msg = await until(async () => (await engine.getSession(fresh.id))!.messages[0], "prompt");
+    expect(msg.attachments?.map((a) => a.mimeType)).toEqual(["image/webp"]);
+  });
+
   test("without text: a standalone thread; inside a thread: refused; in a DM: just a prompt", async () => {
     await configured();
     const id = command("thread", { name: "Plans" });
