@@ -91,6 +91,9 @@ export interface DiscordServiceOptions {
   progressAfterMs?: number;
   /** The progress line's least gap between edits (default 2.5 s; tests: shorter). */
   progressEditGapMs?: number;
+  /** A tool shows how long it has run after this long, kept current every tick (defaults 10 s and 5 s; tests: shorter). */
+  progressDurationAfterMs?: number;
+  progressTickMs?: number;
   /** The emoji images to sync (tests: a few); default the whole catalog, built once per process. */
   emojiBuild?: () => Promise<BuiltEmoji[]>;
   /** The clock Share's clipboard expires by, and an interaction token's life is counted on (tests). */
@@ -498,6 +501,8 @@ export class DiscordService {
         log: this.log,
         afterMs: this.opts.progressAfterMs,
         editGapMs: this.opts.progressEditGapMs,
+        durationAfterMs: this.opts.progressDurationAfterMs,
+        tickMs: this.opts.progressTickMs,
       }),
       commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
       gateway: this.gatewayFor(() => running, settings.token, restClient, GATEWAY_INTENTS | (this.automations?.intents() ?? 0)),

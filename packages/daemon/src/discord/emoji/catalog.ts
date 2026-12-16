@@ -61,6 +61,20 @@ const GLYPHS: Record<string, [name: string, icon: string, rotate?: number]> = {
   pause: ["pause", "icons/pause"],
   play: ["play", "icons/play"],
   trash: ["trash", "icons/trash"],
+  // Emotes (user, 2026-12-16): Polish forum emoticons from emots.yetihehe.com, named in English,
+  // scaled up nearest-neighbour by a whole factor and centred in 128x128. The wide ones
+  // (about 2:1) are cut in two halves, `_l` and `_r`, shown side by side (emoteText).
+  coffee: ["coffee", "assets/discord/emots/coffee-128.png"],
+  shush: ["shush", "assets/discord/emots/shush-128.gif"],
+  muscles: ["muscles", "assets/discord/emots/muscles-128.gif"],
+  camera_l: ["camera_l", "assets/discord/emots/camera-l-128.gif"],
+  camera_r: ["camera_r", "assets/discord/emots/camera-r-128.gif"],
+  newspaper_l: ["newspaper_l", "assets/discord/emots/newspaper-l-128.gif"],
+  newspaper_r: ["newspaper_r", "assets/discord/emots/newspaper-r-128.gif"],
+  gaming_l: ["gaming_l", "assets/discord/emots/gaming-l-128.gif"],
+  gaming_r: ["gaming_r", "assets/discord/emots/gaming-r-128.gif"],
+  wine_l: ["wine_l", "assets/discord/emots/wine-l-128.gif"],
+  wine_r: ["wine_r", "assets/discord/emots/wine-r-128.gif"],
 };
 
 export const EMOJI_CATALOG: readonly EmojiSpec[] = [

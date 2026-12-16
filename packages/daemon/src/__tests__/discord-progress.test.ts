@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { StreamChunk } from "../models/types.ts";
-import { labelTail } from "../discord/progress.ts";
+import { emoteText, formatRun, labelTail, progressText } from "../discord/progress.ts";
+import type { EmojiSet } from "../discord/emoji/sync.ts";
 import { SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
 import { discordHarness, EPHEMERAL, OWNER, text, until, type Harness } from "./support/discord-harness.ts";
 import { sleep } from "./support/rpc-client.ts";
@@ -174,3 +175,46 @@ describe("progress line endings", () => {
     for (const l of ["Done.", "Why?", "Go!", "Clipped…", "Wait,", "(aside)"]) expect(labelTail(l)).toBe("");
   });
 });
+
+describe("a long-running tool's time", () => {
+  test("shown once the tool has run a while, and kept current", async () => {
+    await h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS, progressDurationAfterMs: 400, progressTickMs: 200 });
+    h.adapter.plan = (i) => (i === 0 ? toolsThenHold(tool("c1", "Render the clip")) : text("Done, the clip is rendered."));
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    expect(line.body.content).toBe(`🍵 Render the clip${labelTail("Render the clip")}`);
+    const timed = await until(() => h.edits.get(line.id)?.find((e: any) => /`\d+s`$/.test(e.content)), "the time shown");
+    expect(timed.content.startsWith(`🍵 Render the clip${labelTail("Render the clip")} \``)).toBe(true);
+    await until(() => h.edits.get(line.id)?.find((e: any) => /`1s`$/.test(e.content)), "the time kept current", 5_000);
+    h.adapter.release();
+  }, 15_000);
+
+  test("formatRun", () => {
+    expect(formatRun(42_400)).toBe("42s");
+    expect(formatRun(185_000)).toBe("3m 05s");
+    expect(formatRun(3_725_000)).toBe("1h 02m");
+  });
+});
+
+describe("emote endings", () => {
+  const set = (keys: string[]): EmojiSet => ({
+    get: (k) => (keys.includes(k) ? `<a:tc_${k.slice(3)}:1>` : undefined),
+    object: () => undefined,
+    size: keys.length,
+  });
+  test("a wide emote is its two halves side by side; one not uploaded is nothing", () => {
+    expect(emoteText(set(["ui:camera_l", "ui:camera_r"]), "camera")).toBe("<a:tc_camera_l:1><a:tc_camera_r:1>");
+    expect(emoteText(set(["ui:camera_l"]), "camera")).toBe("");
+    expect(emoteText(set(["ui:coffee"]), "coffee")).toBe("<a:tc_coffee:1>");
+  });
+  test("with the emotes uploaded, some labels end in one (after a space, in place of the dots)", () => {
+    const all = set(["coffee", "shush", "muscles", ...["camera", "newspaper", "gaming", "wine"].flatMap((w) => [`${w}_l`, `${w}_r`])].map((k) => `ui:${k}`));
+    const tails = Array.from({ length: 1000 }, (_, i) => labelTail(`Step ${i}`, all));
+    const emotes = tails.filter((t) => t.startsWith(" <a:tc_"));
+    expect(emotes.length).toBeGreaterThan(60);
+    expect(tails.filter((t) => t === "...").length).toBeGreaterThan(600);
+    // Without them, those labels end in dots.
+    expect(progressText(set([]), "Step 1")).toBe(`🍵 Step 1${labelTail("Step 1")}`);
+  });
+});
+

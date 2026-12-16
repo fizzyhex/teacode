@@ -345,6 +345,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       statusThrottleMs: opts.discord?.statusThrottleMs,
       progressAfterMs: opts.discord?.progressAfterMs,
       progressEditGapMs: opts.discord?.progressEditGapMs,
+      progressDurationAfterMs: opts.discord?.progressDurationAfterMs,
+      progressTickMs: opts.discord?.progressTickMs,
       emojiBuild: opts.discord?.emojiBuild,
       now: opts.discord?.now,
       answerOnlyMs: opts.discord?.answerOnlyMs,

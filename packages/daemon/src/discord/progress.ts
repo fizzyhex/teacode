@@ -23,6 +23,10 @@ import { escapeText } from "./render/inline.ts";
 export const PROGRESS_AFTER_MS = 10_000;
 /** The least time between two edits of a progress line. */
 export const EDIT_GAP_MS = 2_500;
+/** A tool running this long shows how long it has been going. */
+export const DURATION_AFTER_MS = 10_000;
+/** How often a shown duration is brought up to date. */
+export const TICK_MS = 5_000;
 /** The longest label shown. */
 const MAX_LABEL_CHARS = 120;
 
@@ -39,12 +43,15 @@ export interface ProgressDeps {
   log(msg: string): void;
   afterMs?: number;
   editGapMs?: number;
+  durationAfterMs?: number;
+  tickMs?: number;
 }
 
 interface Line {
   turnId: string;
-  /** The latest tool label, and the one the message shows. */
+  /** The latest tool label, since when it has run, and the text the message shows. */
   label: string | null;
+  labelAt: number;
   shown: string | null;
   /** The turn has run long enough. */
   due: boolean;
@@ -59,6 +66,7 @@ interface Line {
   timer?: ReturnType<typeof setTimeout>;
   editTimer?: ReturnType<typeof setTimeout>;
   editing?: Promise<unknown>;
+  ticker?: ReturnType<typeof setInterval>;
 }
 
 /**
@@ -66,7 +74,7 @@ interface Line {
  * instead, rarely both. Picked from the label itself, so an edit never swaps
  * one label's ending for another. A label already ending in punctuation keeps it.
  */
-export function labelTail(label: string): string {
+export function labelTail(label: string, emoji?: EmojiSet): string {
   if (/[.!?…,:;)\]}>"'*~-]$/.test(label)) return "";
   let h = 2166136261;
   for (let i = 0; i < label.length; i++) h = Math.imul(h ^ label.charCodeAt(i), 16777619);
@@ -75,14 +83,41 @@ export function labelTail(label: string): string {
   if (roll < 12) return " ;3";
   if (roll < 15) return "... :p";
   if (roll < 18) return "... ;3";
+  // Now and then one of the emotes instead (user, 2026-12-16), when they're uploaded.
+  if (roll < 30 && emoji) {
+    const e = emoteText(emoji, EMOTES[(h >>> 8) % EMOTES.length]!);
+    if (e) return ` ${e}`;
+  }
   return "...";
 }
 
-/** The text of a progress line: the bubbles and the label, on one line. */
-export function progressText(emoji: EmojiSet, label: string): string {
+/** The emotes a label may end with: one emoji, or a wide one's two halves. */
+export const EMOTES = ["coffee", "shush", "muscles", "camera", "newspaper", "gaming", "wine"] as const;
+const WIDE = new Set<string>(["camera", "newspaper", "gaming", "wine"]);
+
+/** An emote as message text (a wide one's halves side by side), or "" when it isn't uploaded. */
+export function emoteText(emoji: EmojiSet, name: string): string {
+  if (!WIDE.has(name)) return emoji.get(`ui:${name}`) ?? "";
+  const l = emoji.get(`ui:${name}_l`);
+  const r = emoji.get(`ui:${name}_r`);
+  return l && r ? `${l}${r}` : "";
+}
+
+/** How long a tool has run: "42s", "3m 05s", "1h 02m". */
+export function formatRun(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+/** The text of a progress line: the bubbles and the label, on one line; with how long it has run, once that's a while. */
+export function progressText(emoji: EmojiSet, label: string, runMs?: number): string {
   const one = label.replace(/\s+/g, " ").trim();
   const clipped = one.length > MAX_LABEL_CHARS ? `${one.slice(0, MAX_LABEL_CHARS - 1)}…` : one;
-  return `${glyph(emoji, "thinking")} ${escapeText(clipped)}${labelTail(clipped)}`.trim();
+  const run = runMs !== undefined ? ` \`${formatRun(runMs)}\`` : "";
+  return `${glyph(emoji, "thinking")} ${escapeText(clipped)}${labelTail(clipped, emoji)}${run}`.trim();
 }
 
 /** An icon-only Details button. */
@@ -102,7 +137,7 @@ export class ProgressLines {
   /** A main turn started: its line may show once it has run long enough. */
   started(sessionId: string, turnId: string): void {
     this.end(sessionId);
-    const line: Line = { turnId, label: null, shown: null, due: false, ended: false, skipped: false, lastEditAt: 0 };
+    const line: Line = { turnId, label: null, labelAt: 0, shown: null, due: false, ended: false, skipped: false, lastEditAt: 0 };
     this.lines.set(sessionId, line);
     line.timer = setTimeout(() => {
       line.due = true;
@@ -115,6 +150,7 @@ export class ProgressLines {
   tool(sessionId: string, label: string): void {
     const line = this.lines.get(sessionId);
     if (!line || line.ended || !label.trim()) return;
+    if (label !== line.label) line.labelAt = Date.now();
     line.label = label;
     this.update(sessionId, line);
   }
@@ -135,6 +171,7 @@ export class ProgressLines {
     line.ended = true;
     clearTimeout(line.timer);
     clearTimeout(line.editTimer);
+    clearInterval(line.ticker);
   }
 
   private end(sessionId: string): void {
@@ -152,10 +189,22 @@ export class ProgressLines {
     ).catch((err: unknown) => this.deps.log(`discord: removing the progress line failed: ${describe(err)}`));
   }
 
-  private body(sessionId: string, line: Line, label: string): Record<string, unknown> {
-    const emoji = this.deps.emoji();
+  /** What the line says now: the latest label, and its time once it has run a while. */
+  private text(line: Line): string {
+    const run = Date.now() - line.labelAt;
+    return progressText(this.deps.emoji(), line.label!, run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS) ? run : undefined);
+  }
+
+  private body(sessionId: string, line: Line, content: string): Record<string, unknown> {
     const id = detailsCustomId(sessionId, line.turnId);
-    return { content: progressText(emoji, label), components: id ? [actionRow([detailsIcon(id, emoji)])] : [] };
+    return { content, components: id ? [actionRow([detailsIcon(id, this.deps.emoji())])] : [] };
+  }
+
+  /** While the line is up, its time is kept current (an edit only when the text changed). */
+  private tick(sessionId: string, line: Line): void {
+    if (line.ticker || line.ended) return;
+    line.ticker = setInterval(() => this.scheduleEdit(sessionId, line), this.deps.tickMs ?? TICK_MS);
+    (line.ticker as { unref?: () => void }).unref?.();
   }
 
   private update(sessionId: string, line: Line): void {
@@ -172,14 +221,15 @@ export class ProgressLines {
     }
     const { out, target } = place;
     line.out = out;
-    const label = line.label!;
-    line.shown = label;
+    const content = this.text(line);
+    line.shown = content;
     line.lastEditAt = Date.now();
+    this.tick(sessionId, line);
     line.posting = this.deps
       .track(
         out.send(
           {
-            ...this.body(sessionId, line, label),
+            ...this.body(sessionId, line, content),
             flags: SUPPRESS_NOTIFICATIONS,
             allowed_mentions: { parse: [], replied_user: false },
             ...(target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
@@ -202,9 +252,9 @@ export class ProgressLines {
       );
   }
 
-  /** The latest label goes up after the gap since the last edit; labels in between are skipped. */
+  /** The latest text goes up after the gap since the last edit; texts in between are skipped. */
   private scheduleEdit(sessionId: string, line: Line): void {
-    if (line.ended || line.editTimer || line.label === line.shown) return;
+    if (line.ended || line.editTimer || !line.label || this.text(line) === line.shown) return;
     const wait = Math.max(0, line.lastEditAt + this.gap - Date.now());
     line.editTimer = setTimeout(() => {
       line.editTimer = undefined;
@@ -215,12 +265,13 @@ export class ProgressLines {
 
   private async edit(sessionId: string, line: Line): Promise<void> {
     const id = await line.posting;
-    if (!id || line.ended || !line.out || !line.label || line.label === line.shown) return;
-    const label = line.label;
-    line.shown = label;
+    if (!id || line.ended || !line.out || !line.label) return;
+    const content = this.text(line);
+    if (content === line.shown) return;
+    line.shown = content;
     line.lastEditAt = Date.now();
     line.editing = this.deps
-      .track(line.out.edit(id, { ...this.body(sessionId, line, label), allowed_mentions: { parse: [] } }))
+      .track(line.out.edit(id, { ...this.body(sessionId, line, content), allowed_mentions: { parse: [] } }))
       .catch((err: unknown) => this.deps.log(`discord: progress line edit failed: ${describe(err)}`));
     await line.editing;
     // A label that came during the edit goes up next.
