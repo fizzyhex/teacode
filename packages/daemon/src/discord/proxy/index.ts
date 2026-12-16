@@ -527,10 +527,46 @@ export class DiscordProxy {
       return { kind: "error", status: e.status && e.status >= 400 && e.status < 600 ? e.status : 502, error: `Discord ${e.status ?? "error"}: ${e.message ?? String(err)}${detail}` };
     }
     for (const id of touchedMessages(classified, bodyObj, data)) this.ownMessages.add(id);
+    await this.recordTurnFiles(cap, ctx, classified, data).catch((err: unknown) => this.log(`discord proxy: recording files failed: ${String(err)}`));
     data = await this.visibleOnly(ctx, prompter, classified, data ?? null);
     // Never a webhook's token, the owner's turns and automations included: posting goes through `tc discord send`.
     if (/\/webhooks(\/|$)/i.test(classified.path)) data = withoutWebhookTokens(data);
     return { kind: "ok", status: 200, data, classified };
+  }
+
+  /**
+   * Files a turn posted itself (`tc discord send` / `upload`, or a raw message
+   * call): kept by session and turn, so Share → /paste of that turn's answer
+   * carries them. An edit replaces a message's files; a delete drops them.
+   */
+  private async recordTurnFiles(cap: Cap, ctx: DiscordProxyContext, c: Classified, data: unknown): Promise<void> {
+    if (cap.automation) return;
+    const own = /^\/channels\/([^/]+)\/messages(?:\/([^/]+))?$/.exec(c.path);
+    if (!own) return;
+    if (c.method === "DELETE" && own[2]) return void ctx.store.dropTurnFiles(own[2]);
+    if (c.method !== "POST" && c.method !== "PATCH") return;
+    const m = asJson(data) as Partial<APIMessage>;
+    if (typeof m.id !== "string" || !Array.isArray(m.attachments)) return;
+    if (m.author && m.author.id !== ctx.botUserId) return;
+    if (c.method === "PATCH") ctx.store.dropTurnFiles(m.id);
+    if (m.attachments.length === 0) return;
+    const channelId = m.channel_id ?? own[1]!;
+    const guildId = (await this.channelOrNull(ctx, channelId))?.guild_id ?? null;
+    for (const a of m.attachments) {
+      if (!a?.id || !a.url || !a.filename) continue;
+      ctx.store.addTurnFile({
+        sessionId: cap.sessionId,
+        turnId: cap.turnId,
+        channelId,
+        guildId,
+        messageId: m.id,
+        attachmentId: a.id,
+        filename: a.filename,
+        url: a.url,
+        size: a.size ?? 0,
+        contentType: a.content_type ?? null,
+      });
+    }
   }
 
   /**

@@ -11,7 +11,8 @@
 //    replaces that placeholder (`@original`), the rest are follow-ups.
 //    Status cards are follow-ups only: the placeholder waits for the answer.
 //  - Four follow-ups are spent freely; the fifth is kept for the line that says
-//    the rest went to the prompter's DMs.
+//    the rest went to the prompter's DMs. A passing message (a long turn's
+//    progress line) takes one only while two would still be left for the answer.
 //  - Past the token's life (with a margin: TOKEN_LIFE_MS), or with no follow-ups
 //    left, messages go to the prompter's DM with the bot. A turn still running
 //    when the margin is up says so on the placeholder while it still can.
@@ -26,6 +27,8 @@ export const TOKEN_LIFE_MS = 14 * 60_000;
 /** Follow-ups Discord allows an interaction where only the user installed the app. */
 export const MAX_FOLLOWUPS = 5;
 const EPHEMERAL = 1 << 6;
+/** Follow-ups a passing message leaves the answer (its placeholder and these: three messages, an answer's most). */
+const ASIDE_KEEPS = 2;
 
 export interface SendOptions {
   /** A status card or note, not the answer: it never takes the interaction's placeholder. */
@@ -43,6 +46,8 @@ export interface Outlet {
   channelOf(messageId: string): string | null;
   /** How many more messages an answer may take here (Infinity: no limit). */
   room(): number;
+  /** Room for a passing message (a turn's progress line) that the answer still has room after. */
+  asideRoom(): boolean;
   /** Short replies go as one message, not a line per message. */
   readonly oneMessage: boolean;
   /** The bot can read the channel (look up who's in it). */
@@ -58,6 +63,7 @@ export function channelOutlet(rest: DiscordRest, channelId: string): Outlet {
     typing: () => rest.typing(channelId),
     channelOf: () => channelId,
     room: () => Infinity,
+    asideRoom: () => true,
     oneMessage: false,
     botPresent: true,
   };
@@ -133,6 +139,11 @@ export class InteractionOutlet implements Outlet {
     if (!this.live()) return Infinity;
     const n = (this.originalFree ? 1 : 0) + this.spare();
     return n > 0 ? n : Infinity;
+  }
+
+  /** A follow-up to spare for a passing message only while the answer keeps the placeholder and a full answer's follow-ups. */
+  asideRoom(): boolean {
+    return this.live() && !this.pointed && this.originalFree && this.spare() > ASIDE_KEEPS;
   }
 
   private run<T>(fn: () => Promise<T>): Promise<T> {

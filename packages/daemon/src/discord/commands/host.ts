@@ -75,6 +75,8 @@ export interface CommandHost {
   /** Image attachments, downloaded for the session's media. */
   /** Pictures downloaded; any left out are named in `skipped`. */
   images(attachments: readonly APIAttachment[], skipped?: string[]): Promise<MediaAttachmentInput[]>;
+  /** A file from Discord's CDN (nowhere else), at most `maxBytes`; null when it can't be had. */
+  download(url: string, maxBytes: number): Promise<Uint8Array | null>;
   log(msg: string): void;
 }
 

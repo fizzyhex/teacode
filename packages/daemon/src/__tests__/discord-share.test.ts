@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PermissionFlagsBits as P } from "discord-api-types/v10";
+import type { StreamChunk } from "../models/types.ts";
 import { IS_COMPONENTS_V2 } from "../discord/render/markdown-v2.ts";
-import { discordHarness, EPHEMERAL, GUEST, OWNER, STRANGER, text, until, type Harness } from "./support/discord-harness.ts";
+import { MAX_PASTE_BYTES } from "../discord/commands/share.ts";
+import { BOT, discordHarness, EPHEMERAL, GUEST, OWNER, STRANGER, text, until, type Harness } from "./support/discord-harness.ts";
 import { sleep } from "./support/rpc-client.ts";
 
 // Share → /paste (P3b): copy a teacode answer, paste it elsewhere, in full or
@@ -191,4 +194,168 @@ describe("pictures", () => {
     expect(withPicture.files).toHaveLength(1);
     expect(withPicture.data.attachments).toHaveLength(1);
   });
+});
+
+describe("a turn's own files", () => {
+  const VIDEO = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 1, 2, 3, 4]);
+  /** Messages the fake Discord holds (with their attachments), and the bytes its CDN serves. */
+  let held: Map<string, Record<string, any>>;
+  let cdn: Map<string, Uint8Array>;
+  /** Sizes the fake reports instead of the real ones (a file past what a paste carries). */
+  let reportedSize: Map<string, number>;
+
+  beforeEach(() => {
+    held = new Map();
+    cdn = new Map();
+    reportedSize = new Map();
+    let next = 50_000;
+    const origin = h.fake.api.replace(/\/api$/, "");
+    h.fake.route("GET", "/guilds/G1", () => ({ id: "G1", name: "Bikini Bottom", owner_id: "99" }));
+    h.fake.route("GET", "/guilds/G1/roles", () => [
+      { id: "G1", name: "@everyone", position: 0, permissions: String(P.ViewChannel | P.SendMessages | P.ReadMessageHistory | P.AttachFiles | P.AddReactions) },
+    ]);
+    // Posts keep their uploads as attachments on Discord's "CDN".
+    h.fake.route("POST", "/channels/:id/messages", async (c) => {
+      const id = String(++next);
+      const multipart = c.body instanceof FormData;
+      const body = multipart ? JSON.parse(String((c.body as FormData).get("payload_json"))) : (c.body as Record<string, any>);
+      const attachments: Record<string, any>[] = [];
+      if (multipart) {
+        for (const [key, raw] of (c.body as FormData).entries()) {
+          if (!key.startsWith("files") || typeof raw === "string") continue;
+          const value = raw as unknown as File;
+          const attId = String(++next);
+          const bytes = new Uint8Array(await value.arrayBuffer());
+          cdn.set(`${attId}/${value.name}`, bytes);
+          attachments.push({ id: attId, filename: value.name, size: bytes.byteLength, url: `${origin}/cdn/${attId}/${value.name}?ex=1`, content_type: value.type || undefined });
+        }
+      }
+      const msg = { id, channel_id: c.params.id, author: BOT, content: body.content ?? "", attachments };
+      held.set(id, msg);
+      h.posted.push({ id, channel: c.params.id!, body });
+      return msg;
+    });
+    h.fake.route("GET", "/channels/:c/messages/:m", (c) => {
+      const msg = held.get(c.params.m!);
+      if (!msg) return Response.json({ message: "Unknown Message", code: 10008 }, { status: 404 });
+      return { ...msg, attachments: msg.attachments.map((a: any) => ({ ...a, size: reportedSize.get(a.filename) ?? a.size })) };
+    });
+    h.fake.route("GET", "/cdn/:a/:name", (c) => {
+      const bytes = cdn.get(`${c.params.a}/${c.params.name}`);
+      return bytes ? new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream" } }) : new Response("gone", { status: 404 });
+    });
+  });
+
+  /** The agent's `tc discord upload` (its turn's cap, and its session's agent token). */
+  async function upload(name: string, data: Uint8Array, contentType: string, channel = "here") {
+    const sessionId = await until(() => h.server.discord.store?.scope("C1")?.sessionId, "a bound session");
+    const cap = await until(() => h.server.discordProxy.caps.current(sessionId), "a cap");
+    const res = await fetch(`${h.http}/api/discord/upload`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${cap.token}`,
+        "x-teacode-agent-token": h.engine.agentTokens.issue(sessionId, { sandboxed: true }),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ channel, file: { name, base64: Buffer.from(data).toString("base64"), contentType } }),
+    });
+    expect(res.status).toBe(200);
+  }
+
+  /**
+   * The user's case: the agent says something, runs a tool, posts the video itself
+   * (`tc discord upload`), then answers in three short lines; the answer goes out
+   * a line per message. Returns the answer's messages.
+   */
+  async function videoTurn(): Promise<{ id: string; body: Record<string, any> }[]> {
+    h.adapter.gated = true;
+    h.adapter.plan = (i): StreamChunk[] =>
+      i === 0
+        ? [
+            { type: "text_delta", delta: "ffmpeg's here; yt-dlp needs installing." },
+            { type: "tool_call_done", id: "call-1", name: "bash", arguments: { command: "echo render", title: "Render the clip" } },
+            { type: "done", stopReason: "toolUse" },
+          ]
+        : text("Done — the video's up in the channel.\nMs Puff on screen for the full `10s` clip.\nAnything else?");
+    const before = h.posted.length;
+    const m = h.message();
+    h.fake.dispatch("MESSAGE_CREATE", m);
+    await until(() => h.adapter.calls.length > 0, "the turn to start");
+    await upload("puff.mp4", VIDEO, "video/mp4");
+    h.adapter.release();
+    await until(() => h.posted.slice(before).some((p) => JSON.stringify(p.body).includes("Anything else?")), "answer");
+    await h.server.discord.idle();
+    return h.posted.slice(before).filter((p) => p.body.content && !p.body.attachments && p.channel === "C1");
+  }
+
+  test("Share on a middle line of a multi-part answer, then /paste: the response as posted, with the video the turn posted", async () => {
+    await h.configured({ now: () => clock });
+    const answer = await videoTurn();
+    expect(answer.map((p) => p.body.content)).toEqual([
+      "ffmpeg's here; yt-dlp needs installing.",
+      "Done — the video's up in the channel.",
+      "Ms Puff on screen for the full `10s` clip.",
+      "Anything else?",
+    ]);
+    await h.callback(share(answer[1]!.id));
+    expect(h.server.discord.store!.clipboard(OWNER.id)!.sectionIds).toEqual(["response-00001", "response-00002"]);
+
+    // Anywhere: a server with the bot, one without it, a DM and a group DM.
+    const places: Record<string, any>[] = [
+      { channel: { id: "C2", type: 0 } },
+      { absent: true, guild: "G9", channel: { id: "C9", type: 0 } },
+      { dm: true, channel: { id: "D9", type: 1 } },
+      { dm: true, channel: { id: "GD9", type: 3 } },
+    ];
+    for (const where of places) {
+      const cb = await h.callback(paste(undefined, where));
+      expect(cb.type).toBe(4);
+      // Just what the answer posted, with the video as a plain attachment (it plays there).
+      expect(cb.data.content).toBe(
+        [`-# shared by <@${OWNER.id}>`, "ffmpeg's here; yt-dlp needs installing.", "", ...answer.slice(1).map((p) => p.body.content)].join("\n"),
+      );
+      expect(cb.data.flags).toBeUndefined();
+      expect(cb.data.attachments).toEqual([{ id: 0, filename: "puff.mp4" }]);
+      expect(cb.files).toEqual(["files[0]"]);
+    }
+    // Never through the channel: the paste is the interaction's own response.
+    expect(h.fake.callsTo("POST", "/channels/C9/messages")).toHaveLength(0);
+    expect(h.fake.callsTo("POST", "/channels/C2/messages")).toHaveLength(0);
+  }, 30_000);
+
+  test("a file past what a paste carries is a link; a deleted message's files don't come along", async () => {
+    await h.configured({ now: () => clock });
+    const answer = await videoTurn();
+    await h.callback(share(answer[1]!.id));
+    reportedSize.set("puff.mp4", MAX_PASTE_BYTES + 1);
+    const cb = await h.callback(paste());
+    expect(cb.files ?? []).toHaveLength(0);
+    expect(cb.data.content).toMatch(/\n-# \[puff\.mp4\]\(http:\/\/127\.0\.0\.1:\d+\/cdn\/\d+\/puff\.mp4\?ex=1\) is too big to paste here$/);
+
+    // The agent's message is gone: so is its file.
+    for (const [id, msg] of held) if (msg.attachments.length) held.delete(id);
+    const after = await h.callback(paste());
+    expect(after.files ?? []).toHaveLength(0);
+    expect(after.data.content).not.toContain("puff.mp4");
+  }, 30_000);
+
+  test("a long answer's preview carries the turn's files; View Response still pages", async () => {
+    await h.configured({ now: () => clock });
+    h.adapter.gated = true;
+    h.adapter.plan = () => text(longAnswer(4));
+    const before = h.posted.length;
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    await until(() => h.adapter.calls.length > 0, "the turn to start");
+    await upload("puff.mp4", VIDEO, "video/mp4");
+    h.adapter.release();
+    const first = await until(() => h.posted.slice(before).find((p) => JSON.stringify(p.body).includes("Paragraph 1.")), "answer");
+    await h.server.discord.idle();
+    await h.callback(share(first.id));
+    const cb = await h.callback(paste());
+    expect(json(cb.data.components)).toContain('"label":"View Response"');
+    expect(cb.data.attachments).toEqual([{ id: 0, filename: "puff.mp4" }]);
+    const [view] = customIds(cb.data.components);
+    const page1 = await h.callback(h.press(view!, OWNER));
+    expect(json(page1.data.components)).toContain("Paragraph 1.");
+  }, 30_000);
 });

@@ -13,11 +13,18 @@
 //  - A paste is a copy, recorded as role `paste`: replying to it starts nothing.
 //  - Pictures go along as they do in answers (prepareRendered): local images the
 //    answer linked, and its SVGs and mermaid diagrams as WebP gallery items.
+//  - So do the files the turn's agent posted beside its answer, in the answer's
+//    channel, with `tc discord` (recorded by the proxy: store.turnFiles): fetched
+//    afresh from Discord and uploaded with the paste. What doesn't fit (Discord's
+//    25 MiB a message, 10 files) is a link to the original instead.
+//  - The paste is always this interaction's own response, bot or not: it works
+//    in servers with or without the bot, DMs and group DMs alike.
 
 import { randomUUID } from "node:crypto";
 import {
   ButtonStyle,
   ComponentType,
+  type APIMessage,
   InteractionResponseType,
   MessageFlags,
   Routes,
@@ -26,11 +33,13 @@ import {
   type APIMessageTopLevelComponent,
 } from "discord-api-types/v10";
 import type { EmojiSet } from "../emoji/sync.ts";
-import { prepareRendered, renderAnswer, type PreparedMessage } from "../answer.ts";
+import { prepareRendered, renderAnswer, withoutAttachment, type PreparedMessage } from "../answer.ts";
 import { catalogKey } from "../glyphs.ts";
 import { actionRow, componentChars, componentCost, LIMITS, textDisplay } from "../render/components.ts";
 import { IS_COMPONENTS_V2 } from "../render/markdown-v2.ts";
-import { messageBody } from "../render/plain.ts";
+import { escapeText } from "../render/inline.ts";
+import { asPlain, messageBody } from "../render/plain.ts";
+import type { TurnFileRow } from "../store.ts";
 import { multipart, type UploadFile } from "../rest.ts";
 import type { CommandHost } from "./host.ts";
 import type { Responder, Where } from "./interaction.ts";
@@ -42,6 +51,17 @@ const MAX_PAGES = 3;
 /** A preview keeps its leading blocks up to about this many characters. */
 const PREVIEW_CHARS = 1_200;
 export const VIEW_PREFIX = "tc:pv:";
+/** What one paste uploads at most, in all: Discord's request limit for bots and interaction responses. */
+export const MAX_PASTE_BYTES = 25 * 1024 * 1024;
+/** Files one Discord message may carry. */
+const MAX_FILES = 10;
+const MEDIA_EXT = /\.(png|jpe?g|gif|webp|avif|mp4|webm|mov|m4v)$/i;
+
+/** Files a turn posted itself, ready to go up with a paste, and links to those that can't. */
+interface Carried {
+  files: UploadFile[];
+  links: string[];
+}
 
 const NOT_AN_ANSWER = "-# Only teacode's answers can be shared";
 
@@ -91,17 +111,55 @@ export class ShareCommands {
     return md || null;
   }
 
-  /** The response rendered as an answer is, with its pictures to upload. */
+  /** The response rendered as an answer is, with its pictures to upload (a sandboxed session's from its own folders only, as its answer's). */
   private async render(sessionId: string, md: string, maxMessages: number): Promise<{ pages: PreparedMessage[]; overflow: boolean }> {
     const host = this.deps.host;
     const emoji = this.deps.emoji();
     const meta = await host.engine.store.loadMeta(sessionId).catch(() => null);
+    const allowRoots = await host.engine.sandboxRoots(sessionId).catch(() => []);
     const rendered = renderAnswer(
       md,
-      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], emoji: (k) => emoji.get(catalogKey(k)) },
+      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
       { maxMessages },
     );
     return { pages: await prepareRendered(rendered, (m) => host.log(m)), overflow: Boolean(rendered.overflow) };
+  }
+
+  /**
+   * The files the turn posted itself in its answer's channel, fetched afresh (a
+   * message's attachment urls expire; one deleted since takes its files with it),
+   * within `budget` bytes and `room` files; the rest become links.
+   */
+  private async carried(list: TurnFileRow[], taken: Set<string>, budget: number, room: number): Promise<Carried> {
+    const host = this.deps.host;
+    const out: Carried = { files: [], links: [] };
+    const messages = new Map<string, APIMessage | null | "unknown">();
+    for (const f of list) {
+      let msg = messages.get(f.messageId);
+      if (msg === undefined) {
+        msg = await host.rest.message(f.channelId, f.messageId).catch((err: unknown) => ((err as { status?: number }).status === 404 ? null : "unknown"));
+        messages.set(f.messageId, msg);
+      }
+      // Deleted, or edited without it: it isn't part of the response anymore.
+      if (msg === null) continue;
+      const fresh = msg === "unknown" ? undefined : msg.attachments.find((a) => a.id === f.attachmentId);
+      if (msg !== "unknown" && !fresh) continue;
+      const url = fresh?.url ?? f.url;
+      const size = fresh?.size ?? f.size;
+      const link = `-# [${escapeText(f.filename).replace(/[[\]]/g, "")}](${url}) is too big to paste here`;
+      const data = out.files.length < room && size <= budget ? await host.download(url, budget) : null;
+      if (!data) {
+        out.links.push(link);
+        continue;
+      }
+      const stem = f.filename.replace(/[^\w.-]+/g, "_").slice(0, 80) || "file";
+      let name = stem;
+      for (let i = 2; taken.has(name); i++) name = stem.replace(/(\.[^.]*)?$/, (ext) => `-${i}${ext}`);
+      taken.add(name);
+      budget -= data.byteLength;
+      out.files.push({ name, data, ...(f.contentType ? { contentType: f.contentType } : {}) });
+    }
+    return out;
   }
 
   /** `/paste [comment]`: the clipboard's response, here. */
@@ -120,23 +178,46 @@ export class ShareCommands {
       ...(comment ? [textDisplay(comment.length > 1000 ? `${comment.slice(0, 999)}…` : comment)] : []),
     ];
     const rendered = await this.render(clip.sessionId, md, 1);
-    const whole = rendered.pages.length === 1 && !rendered.overflow ? [...head, ...rendered.pages[0]!.components] : null;
+    let own = rendered.pages.length === 1 && !rendered.overflow ? keepWithin(rendered.pages[0]!) : null;
+    // The files the turn posted beside its answer, where the answer is.
+    const answer = clip.turnId ? store.message(clip.messageId) : null;
+    const posted = answer && clip.turnId ? store.turnFiles(clip.sessionId, clip.turnId, answer.channelId) : [];
+    const carriedFor = (alongside: UploadFile[]) =>
+      this.carried(
+        posted,
+        new Set(alongside.map((f) => f.name)),
+        MAX_PASTE_BYTES - alongside.reduce((n, f) => n + f.data.byteLength, 0),
+        MAX_FILES - alongside.length,
+      );
+    let extra: Carried = { files: [], links: [] };
+    let whole: APIMessageTopLevelComponent[] | null = null;
+    if (own) {
+      extra = await carriedFor(own.files);
+      whole = withFiles([...head, ...own.components], extra);
+      if (!fits(whole)) {
+        whole = null;
+        own = null;
+      }
+    }
     let components: APIMessageTopLevelComponent[];
     let files: UploadFile[] = [];
     let pasteId: string | null = null;
-    if (whole && fits(whole)) {
+    if (whole && own) {
       components = whole;
-      files = rendered.pages[0]!.files;
+      files = [...own.files, ...extra.files];
     } else {
+      // A preview carries none of the answer's own pictures (View Response does): the turn's files may have all the room.
+      if (posted.length && (extra.links.length > 0 || extra.files.length === 0)) extra = await carriedFor([]);
       pasteId = randomUUID().replace(/-/g, "").slice(0, 16);
       const button = actionRow([
         { type: ComponentType.Button, style: ButtonStyle.Secondary, label: "View Response", custom_id: `${VIEW_PREFIX}${pasteId}:0` },
       ]);
       const preview: APIMessageTopLevelComponent[] = [];
+      const tail = (cs: APIMessageTopLevelComponent[]) => [...withFiles(cs, extra), button];
       for (const c of rendered.pages[0]?.components ?? []) {
         // Leading prose only, and only so much of it.
         if (c.type !== ComponentType.TextDisplay && preview.length > 0) break;
-        const next = [...head, ...preview, c, button];
+        const next = tail([...head, ...preview, c]);
         if (!fits(next) || (preview.length > 0 && chars([...preview, c]) > PREVIEW_CHARS)) break;
         preview.push(c);
       }
@@ -145,7 +226,8 @@ export class ShareCommands {
         const text = first && first.type === ComponentType.TextDisplay ? first.content : "";
         if (text) preview.push(textDisplay(text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text));
       }
-      components = [...head, ...preview, button];
+      components = tail([...head, ...preview]);
+      files = extra.files;
       store.addPaste({ pasteId, sessionId: clip.sessionId, sectionIds: clip.sectionIds, userId: where.user.id });
     }
     // Never edited (View Response opens its own pager): standard when it can be.
@@ -217,4 +299,36 @@ export class ShareCommands {
     const files = (pages[page]?.files ?? []).filter((f) => shown.includes(`attachment://${f.name}`));
     await respond({ flags: IS_COMPONENTS_V2, components, allowed_mentions: { parse: [] } }, files);
   }
+}
+
+/** A page's own uploads within what one paste may carry; a picture past that is named instead. */
+function keepWithin(page: PreparedMessage): PreparedMessage {
+  let components = page.components;
+  const files = [...page.files];
+  let total = files.reduce((n, f) => n + f.data.byteLength, 0);
+  while (total > MAX_PASTE_BYTES && files.length) {
+    const biggest = files.reduce((a, b) => (b.data.byteLength > a.data.byteLength ? b : a));
+    files.splice(files.indexOf(biggest), 1);
+    total -= biggest.data.byteLength;
+    components = withoutAttachment(components, biggest.name, `-# ${biggest.name} is too big to paste here`);
+  }
+  return { components, files };
+}
+
+/**
+ * The turn's own files after the response: links to those that didn't fit, then
+ * the files. A standard message shows them as its attachments (videos play
+ * there); one that needs Components V2 shows pictures and videos in a gallery.
+ */
+function withFiles(components: APIMessageTopLevelComponent[], extra: Carried): APIMessageTopLevelComponent[] {
+  if (!extra.files.length && !extra.links.length) return components;
+  const out: APIMessageTopLevelComponent[] = [...components, ...extra.links.map((l) => textDisplay(l))];
+  const asFiles = extra.files.map((f): APIMessageTopLevelComponent => ({ type: ComponentType.File, file: { url: `attachment://${f.name}` } }));
+  if (asPlain([...out, ...asFiles])) return [...out, ...asFiles];
+  const media = extra.files.filter((f) => /^(image|video)\//.test(f.contentType ?? "") || MEDIA_EXT.test(f.name));
+  if (media.length) {
+    out.push({ type: ComponentType.MediaGallery, items: media.map((f) => ({ media: { url: `attachment://${f.name}` } })) });
+  }
+  for (const f of extra.files) if (!media.includes(f)) out.push({ type: ComponentType.File, file: { url: `attachment://${f.name}` } });
+  return out;
 }

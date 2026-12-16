@@ -1,0 +1,160 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { StreamChunk } from "../models/types.ts";
+import { SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
+import { discordHarness, EPHEMERAL, OWNER, text, until, type Harness } from "./support/discord-harness.ts";
+import { sleep } from "./support/rpc-client.ts";
+
+// A long turn's progress line (discord/progress.ts): after a while, one silent
+// message beside the prompt with the latest tool's label and an icon-only
+// Details button; edited as labels come, deleted when the turn ends.
+
+let h: Harness;
+/** Webhook messages deleted (answer-only follow-ups). */
+let hookDeletes: string[];
+beforeEach(async () => {
+  h = await discordHarness();
+  hookDeletes = [];
+  h.fake.route("DELETE", "/webhooks/:app/:token/messages/:message", (c) => {
+    hookDeletes.push(c.params.message!);
+    return undefined;
+  });
+});
+afterEach(async () => {
+  h.adapter.release();
+  await h.close();
+});
+
+const AFTER_MS = 250;
+const GAP_MS = 150;
+const configured = () => h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS });
+
+const tool = (id: string, title: string): StreamChunk => ({
+  type: "tool_call_done",
+  id,
+  name: "bash",
+  arguments: { command: `echo ${id}`, title },
+});
+/** One step's tool calls, then the turn holds (the next model call waits) until released. */
+const toolsThenHold = (...calls: StreamChunk[]): StreamChunk[] => {
+  h.adapter.gated = true;
+  return [...calls, { type: "done", stopReason: "toolUse" }];
+};
+
+const isProgress = (p: { body: Record<string, any> }) =>
+  (p.body.flags & SUPPRESS_NOTIFICATIONS) !== 0 && /"custom_id":"tc:d:/.test(JSON.stringify(p.body.components ?? [])) && !p.body.content?.startsWith("Done");
+
+describe("the progress line", () => {
+  test("after the wait: the latest label, silent, replying to the prompt, with Details; edits coalesce; gone at the end", async () => {
+    await configured();
+    h.adapter.plan = (i) =>
+      i === 0
+        ? toolsThenHold(tool("c1", "Get message attachments"))
+        : i === 1
+          ? toolsThenHold(tool("c2", "Download the clip"), tool("c3", "Render the clip"))
+          : text("Done, the clip is rendered.");
+    const m = h.message();
+    h.fake.dispatch("MESSAGE_CREATE", m);
+    await until(() => h.adapter.calls.length === 2, "the first tool to run");
+    // Not before the wait.
+    await sleep(AFTER_MS / 3);
+    expect(h.posted.filter(isProgress)).toHaveLength(0);
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    expect(line.body.content).toBe("🍵 Get message attachments");
+    expect(line.body.message_reference).toMatchObject({ message_id: m.id });
+    expect(line.body.allowed_mentions).toEqual({ parse: [], replied_user: false });
+    // An icon-only Details button.
+    const button = line.body.components[0].components[0];
+    expect(button.label).toBeUndefined();
+    expect(button.emoji).toEqual({ name: "📋" });
+
+    // Details mid-turn: the tools so far.
+    const press = h.press(button.custom_id, OWNER);
+    const details = await h.callback(press);
+    expect(details.data.flags & EPHEMERAL).toBe(EPHEMERAL);
+    expect(JSON.stringify(details.data)).toContain("Get message attachments");
+
+    // Two labels at once: one edit, to the latest.
+    h.adapter.release();
+    await until(() => h.adapter.calls.length === 3, "the next tools");
+    const edit = await until(() => h.edits.get(line.id)?.[0], "the edit");
+    expect(edit.content).toBe("🍵 Render the clip");
+    await sleep(GAP_MS * 2);
+    expect(h.edits.get(line.id)).toHaveLength(1);
+
+    h.adapter.release();
+    await until(() => h.posted.find((p) => p.body.content === "Done, the clip is rendered."), "the answer");
+    await h.server.discord.idle();
+    expect(h.deleted).toContain(line.id);
+    expect(h.posted.filter(isProgress)).toHaveLength(1);
+  }, 20_000);
+
+  test("none for a quick turn, nor for a long one that calls no tools", async () => {
+    await configured();
+    // Quick, with a tool.
+    h.adapter.plan = (i) => (i === 0 ? [tool("c1", "Say hi"), { type: "done", stopReason: "toolUse" }] : text("Hi."));
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    await until(() => h.posted.find((p) => p.body.content === "Hi."), "the quick answer");
+    await h.server.discord.idle();
+    // Long, without a tool.
+    h.adapter.gated = true;
+    h.adapter.plan = () => text("Thought about it.");
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    await until(() => h.adapter.calls.length >= 3, "the long turn");
+    await sleep(AFTER_MS * 2);
+    h.adapter.release();
+    await until(() => h.posted.find((p) => p.body.content === "Thought about it."), "the long answer");
+    await h.server.discord.idle();
+    await sleep(AFTER_MS);
+    expect(h.posted.filter(isProgress)).toHaveLength(0);
+  }, 20_000);
+
+  test("a turn started from the app in a bound channel shows one there too", async () => {
+    await configured();
+    h.adapter.plan = () => text("Bound.");
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    await until(() => h.posted.find((p) => p.body.content === "Bound."), "the first answer");
+    await h.server.discord.idle();
+    const sessionId = h.server.discord.store!.scope("C1")!.sessionId;
+    h.adapter.plan = (i) => (i === 1 ? toolsThenHold(tool("c1", "Get message attachments")) : text("From the app."));
+    const { done } = await h.engine.submitChat({ sessionId, text: "from the desktop", mentions: [] });
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    expect(line.channel).toBe("C1");
+    expect(line.body.content).toBe("🍵 Get message attachments");
+    h.adapter.release();
+    await done;
+    await h.server.discord.idle();
+    await until(() => h.deleted.includes(line.id), "the line deleted");
+  }, 20_000);
+
+  test("a stopped turn takes it down", async () => {
+    await configured();
+    h.adapter.plan = () => toolsThenHold(tool("c1", "Get message attachments"));
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    const sessionId = h.server.discord.store!.scope("C1")!.sessionId;
+    await h.engine.stopAllTurns(sessionId);
+    await until(() => h.deleted.includes(line.id), "the line deleted");
+  }, 20_000);
+
+  test("where the bot isn't: a follow-up of the interaction, deleted at the end; the answer still takes the response", async () => {
+    await configured();
+    h.adapter.plan = (i) => (i === 0 ? toolsThenHold(tool("c1", "Get message attachments")) : text("All done."));
+    const id = h.interaction(2, { id: "cmd", name: "prompt", type: 1, options: [{ name: "text", type: 3, value: "go" }] }, {
+      absent: true,
+      guild: "G9",
+      channel: { id: "C9", type: 0, name: "elsewhere" },
+    });
+    const followup = await until(() => h.followups.get(`tok-${id}`)?.find((b) => b.content?.includes("Get message attachments")), "the progress follow-up");
+    expect(followup.flags & SUPPRESS_NOTIFICATIONS).toBe(SUPPRESS_NOTIFICATIONS);
+    expect(followup.message_reference).toBeUndefined();
+    const followupCall = h.fake.calls.find((c) => c.method === "POST" && c.path === `/webhooks/555/tok-${id}`)!;
+    expect(followupCall).toBeDefined();
+    h.adapter.release();
+    await until(() => h.followups.get(`tok-${id}`)?.find((b) => b.content === "All done."), "the answer");
+    await h.server.discord.idle();
+    expect(hookDeletes).toHaveLength(1);
+    // The answer replaced the placeholder (a PATCH of @original), not another follow-up.
+    expect(h.fake.calls.filter((c) => c.method === "PATCH" && /messages\/(@|%40)original$/.test(c.path))).toHaveLength(1);
+    expect(h.fake.callsTo("POST", "/channels/C9/messages")).toHaveLength(0);
+  }, 20_000);
+});

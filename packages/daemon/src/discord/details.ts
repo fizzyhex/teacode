@@ -26,10 +26,18 @@ export interface TurnDetails {
   tools: ToolRunInfo[];
 }
 
-/** The turn's time and tool runs, from the session log (so it still works after a restart). */
-export async function turnTools(store: SessionStore, sessionId: string, turnId: string): Promise<TurnDetails | null> {
+/**
+ * The turn's time and tool runs, from the session log (so it still works after a restart).
+ * `running`: the turn is still under way (its progress line's Details), known from when it started.
+ */
+export async function turnTools(
+  store: SessionStore,
+  sessionId: string,
+  turnId: string,
+  running?: { startedAt: string },
+): Promise<TurnDetails | null> {
   const entries = await store.readLog(sessionId);
-  const turn = store.reconstructTurns(entries).find((t) => t.id === turnId);
+  const turn = store.reconstructTurns(entries).find((t) => t.id === turnId) ?? (running ? { startedAt: running.startedAt, finishedAt: undefined } : null);
   if (!turn) return null;
   const end = turn.finishedAt ?? new Date().toISOString();
   const tools = store

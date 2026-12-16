@@ -39,6 +39,7 @@ import { buildAllEmoji, type BuiltEmoji } from "./emoji/build.ts";
 import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
 import { StatusCards } from "./status.ts";
+import { ProgressLines, type ProgressPlace } from "./progress.ts";
 import { channelOutlet, InteractionOutlet, type Outlet } from "./outlet.ts";
 import { placeIdOf, whereOf } from "./commands/interaction.ts";
 import { Mirror } from "./mirror.ts";
@@ -86,6 +87,10 @@ export interface DiscordServiceOptions {
   dwellMs?: number;
   /** The background-task widget's least gap between edits. */
   statusThrottleMs?: number;
+  /** A turn shows its progress line after this long (default 10 s; tests: shorter). */
+  progressAfterMs?: number;
+  /** The progress line's least gap between edits (default 2.5 s; tests: shorter). */
+  progressEditGapMs?: number;
   /** The emoji images to sync (tests: a few); default the whole catalog, built once per process. */
   emojiBuild?: () => Promise<BuiltEmoji[]>;
   /** The clock Share's clipboard expires by, and an interaction token's life is counted on (tests). */
@@ -180,6 +185,8 @@ interface Running {
   mirror: Mirror;
   /** Thread start buttons (thread-choice.ts). */
   choices: ThreadChoices;
+  /** Long turns' progress lines (progress.ts). */
+  progress: ProgressLines;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -484,6 +491,14 @@ export class DiscordService {
       seen: new Set(),
       creating: new Map(),
       choices: new ThreadChoices(this.choiceHost(() => running)),
+      progress: new ProgressLines({
+        place: (sessionId) => this.progressPlace(running, sessionId),
+        emoji: () => running.emoji,
+        track: (p) => this.track(p),
+        log: this.log,
+        afterMs: this.opts.progressAfterMs,
+        editGapMs: this.opts.progressEditGapMs,
+      }),
       commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
       gateway: this.gatewayFor(() => running, settings.token, restClient, GATEWAY_INTENTS | (this.automations?.intents() ?? 0)),
     };
@@ -520,12 +535,26 @@ export class DiscordService {
     return place && !r.store.scopeBotAbsent(place) ? place.scopeId : null;
   }
 
+  /** Where a running turn's progress line goes: where its answer will (finishTurn), or nowhere. */
+  private progressPlace(r: Running, sessionId: string): ProgressPlace | null {
+    if (this.running !== r) return null;
+    const latest = r.presence.triggers(sessionId).at(-1);
+    if (latest) {
+      const { target } = planAnswer(r.store, sessionId, latest);
+      return { out: latest.answerOnly ?? channelOutlet(r.rest, target.channelId), target };
+    }
+    const scope = r.store.scopesOf(sessionId)[0];
+    if (!scope || r.store.scopeBotAbsent(scope)) return null;
+    return { out: channelOutlet(r.rest, scope.scopeId), target: { channelId: scope.scopeId } };
+  }
+
   private async stop(): Promise<void> {
     const r = this.running;
     if (!r) return;
     this.running = null;
     this.automations?.stopped();
     r.presence.stopAll();
+    r.progress.stopAll();
     this.sandbox()?.setNetworkAsker(null);
     r.status.stop();
     r.choices.stop();
@@ -928,7 +957,6 @@ export class DiscordService {
    */
   private async images(list: readonly APIAttachment[], skipped?: string[]): Promise<MediaAttachmentInput[]> {
     const out: MediaAttachmentInput[] = [];
-    const apiOrigin = new URL(this.api).origin;
     const skip = (a: APIAttachment, why: string) => {
       this.log(`discord: picture ${a.filename} left out: ${why}`);
       skipped?.push(a.filename);
@@ -952,7 +980,7 @@ export class DiscordService {
         continue;
       }
       // Discord's CDN only (or the fake Discord a test runs).
-      if (!(url.protocol === "https:" && DISCORD_MEDIA_HOSTS.has(url.hostname)) && url.origin !== apiOrigin) {
+      if (!this.onDiscordCdn(url)) {
         skip(a, `not on Discord's CDN (${url.hostname})`);
         continue;
       }
@@ -984,6 +1012,33 @@ export class DiscordService {
       }
     }
     return out;
+  }
+
+  /** Whether a url is on Discord's CDN (or the fake Discord a test runs). */
+  private onDiscordCdn(url: URL): boolean {
+    return (url.protocol === "https:" && DISCORD_MEDIA_HOSTS.has(url.hostname)) || url.origin === new URL(this.api).origin;
+  }
+
+  /** A file from Discord's CDN, at most `maxBytes`; null when it can't be had. */
+  private async download(raw: string, maxBytes: number): Promise<Uint8Array | null> {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (!this.onDiscordCdn(url)) return null;
+    try {
+      const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(60_000) });
+      if (!res.ok) return null;
+      const length = Number(res.headers.get("content-length") ?? 0);
+      if (length > maxBytes) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return bytes.byteLength > maxBytes ? null : bytes;
+    } catch (err) {
+      this.log(`discord: download failed: ${describe(err)}`);
+      return null;
+    }
   }
 
   /** What the thread start buttons act through. */
@@ -1070,6 +1125,7 @@ export class DiscordService {
         }),
       submit: (opts) => this.submit(running(), opts),
       images: (list, skipped) => this.images(list, skipped),
+      download: (url, maxBytes) => this.download(url, maxBytes),
       fineTune: () => this.deps?.fineTune?.() ?? null,
       log: (msg) => this.log(msg),
     };
@@ -1103,7 +1159,11 @@ export class DiscordService {
       await reply({ flags: MessageFlags.Ephemeral, content: "You don't have access to this session." });
       return;
     }
-    const details = this.engine ? await turnTools(this.engine.store, ref.sessionId, ref.turnId).catch(() => null) : null;
+    // A turn still under way (its progress line's Details): the tools so far.
+    const running = this.turns.get(ref.sessionId);
+    const details = this.engine
+      ? await turnTools(this.engine.store, ref.sessionId, ref.turnId, running?.turnId === ref.turnId ? running : undefined).catch(() => null)
+      : null;
     await reply(messageBody(details ? renderToolDetails(details) : [renderNote("That turn's details are gone.")], MessageFlags.Ephemeral));
   }
 
@@ -1122,11 +1182,15 @@ export class DiscordService {
         if (!e.subagentId) r.presence.activity(e.sessionId, "thinking");
         return;
       case "tool.started":
-        if (!e.subagentId) r.presence.activity(e.sessionId, "working");
+        if (!e.subagentId) {
+          r.presence.activity(e.sessionId, "working");
+          r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
+        }
         return;
       case "turn.started": {
         if (e.subagentId) return;
         this.latestTurn.set(e.sessionId, e.turnId);
+        r.progress.started(e.sessionId, e.turnId);
         const t: TurnTrack = { turnId: e.turnId, startedAt: e.startedAt ?? new Date().toISOString(), sectionIds: new Set(), dropped: new Set(), tools: new Set() };
         this.turns.set(e.sessionId, t);
         void this.engine?.store
@@ -1160,6 +1224,7 @@ export class DiscordService {
         if (e.subagentId) return;
         const t = this.turns.get(e.sessionId);
         if (t?.turnId === e.turnId) this.turns.delete(e.sessionId);
+        r.progress.finished(e.sessionId, e.turnId);
         const failed = Boolean(e.error) && !e.stopped;
         const answer = (): Promise<void> => this.finishTurn(r, e, t, r.presence.finish(e.sessionId, failed));
         // A message mirrored from another client is this turn's trigger: the answer waits until it's posted.
@@ -1170,6 +1235,7 @@ export class DiscordService {
         return;
       }
       case "session.deleted":
+        r.progress.finished(e.sessionId, this.latestTurn.get(e.sessionId) ?? "");
         r.store.dropSession(e.sessionId);
         this.latestTurn.delete(e.sessionId);
         return;

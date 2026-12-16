@@ -67,6 +67,21 @@ export interface ClipboardRow {
   createdAt: number;
 }
 
+/** A file a turn's agent posted to Discord itself (`tc discord send` / `upload`), so a paste of its answer carries it. */
+export interface TurnFileRow {
+  sessionId: string;
+  turnId: string;
+  channelId: string;
+  guildId: string | null;
+  messageId: string;
+  attachmentId: string;
+  filename: string;
+  /** The CDN url when it was posted (signed: it expires; the message gives a fresh one). */
+  url: string;
+  size: number;
+  contentType: string | null;
+}
+
 /** A `/paste` whose full response opens from its View Response button. */
 export interface PasteRow {
   pasteId: string;
@@ -223,6 +238,22 @@ const MIGRATIONS: string[] = [
      record_id     TEXT,
      PRIMARY KEY (session_id, turn_id)
    );`,
+  // Share → /paste carries the files a turn's agent posted with \`tc discord\` beside its answer.
+  `CREATE TABLE IF NOT EXISTS turn_files (
+     session_id    TEXT NOT NULL,
+     turn_id       TEXT NOT NULL,
+     channel_id    TEXT NOT NULL,
+     guild_id      TEXT,
+     message_id    TEXT NOT NULL,
+     attachment_id TEXT NOT NULL,
+     filename      TEXT NOT NULL,
+     url           TEXT NOT NULL,
+     size          INTEGER NOT NULL,
+     content_type  TEXT,
+     created_at    INTEGER NOT NULL,
+     PRIMARY KEY (message_id, attachment_id)
+   );
+   CREATE INDEX IF NOT EXISTS turn_files_turn ON turn_files (session_id, turn_id);`,
 ];
 
 const parseIds = (raw: string): string[] => {
@@ -354,6 +385,7 @@ export class DiscordStore {
     this.db.query("DELETE FROM session_prefs WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM answer_sections WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM finetune_shown WHERE session_id = ?").run(sessionId);
+    this.db.query("DELETE FROM turn_files WHERE session_id = ?").run(sessionId);
   }
 
   /** The scope talks to no session (its next message makes a new one). */
@@ -619,6 +651,55 @@ export class DiscordStore {
 
   clearClipboard(userId: string): void {
     this.db.query("DELETE FROM clipboard WHERE user_id = ?").run(userId);
+  }
+
+  // --- files a turn posted itself ------------------------------------------------------
+
+  addTurnFile(row: TurnFileRow): void {
+    this.db
+      .query(
+        `INSERT OR REPLACE INTO turn_files (session_id, turn_id, channel_id, guild_id, message_id, attachment_id, filename, url, size, content_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(row.sessionId, row.turnId, row.channelId, row.guildId, row.messageId, row.attachmentId, row.filename, row.url, row.size, row.contentType, Date.now());
+  }
+
+  /** The files a turn posted in a channel, in the order it posted them. */
+  turnFiles(sessionId: string, turnId: string, channelId: string): TurnFileRow[] {
+    const rows = this.db
+      .query(
+        `SELECT session_id, turn_id, channel_id, guild_id, message_id, attachment_id, filename, url, size, content_type FROM turn_files
+         WHERE session_id = ? AND turn_id = ? AND channel_id = ? ORDER BY rowid`,
+      )
+      .all(sessionId, turnId, channelId) as {
+      session_id: string;
+      turn_id: string;
+      channel_id: string;
+      guild_id: string | null;
+      message_id: string;
+      attachment_id: string;
+      filename: string;
+      url: string;
+      size: number;
+      content_type: string | null;
+    }[];
+    return rows.map((r) => ({
+      sessionId: r.session_id,
+      turnId: r.turn_id,
+      channelId: r.channel_id,
+      guildId: r.guild_id,
+      messageId: r.message_id,
+      attachmentId: r.attachment_id,
+      filename: r.filename,
+      url: r.url,
+      size: r.size,
+      contentType: r.content_type,
+    }));
+  }
+
+  /** A message the agent deleted takes its files with it. */
+  dropTurnFiles(messageId: string): void {
+    this.db.query("DELETE FROM turn_files WHERE message_id = ?").run(messageId);
   }
 
   addPaste(row: PasteRow): void {
