@@ -21,7 +21,7 @@ describe.skipIf(!live)("srt live", () => {
     { sessionsRoot: () => join(root, "sessions") },
   );
   const asks: NetworkAsk[] = [];
-  const engine = new SessionEngine({ store, sandbox: { python: null, dbPath: join(root, "home", "sandbox.db"), home: join(root, "home") } });
+  const engine = new SessionEngine({ store, sandbox: { python: null, tools: null, dbPath: join(root, "home", "sandbox.db"), home: join(root, "home") } });
   engine.sandbox.setNetworkAsker(async (ask) => {
     asks.push(ask);
     return "deny";

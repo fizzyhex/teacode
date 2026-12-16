@@ -31,6 +31,7 @@ import { SandboxGrantsStore, grantFolderKey, type NetworkGrant } from "./grants-
 import { processTransport, SandboxHost, type SandboxedProc, type WorkerTransport } from "./host.ts";
 import type { WorkerPolicy } from "./protocol.ts";
 import { pythonPathDirs, SharedPython, SHARED_PYTHON_PACKAGES, PYTHON_VERSION } from "./python.ts";
+import { SandboxToolchain } from "./toolchain.ts";
 import {
   prepareSandboxRoot,
   sandboxRoot,
@@ -86,7 +87,7 @@ export function sandboxReadPolicy(input: {
   own: string[];
   /** The session's write roots (its folder, extra folders, sandbox folder). */
   writable: string[];
-  /** Other folders commands must read (the shared Python). */
+  /** Other folders commands must read (the shared Python, the toolchain). */
   required: string[];
   /** The PATH commands get. */
   path: string;
@@ -123,7 +124,8 @@ export function sandboxReadPolicy(input: {
   // A tool folder is re-opened only when it neither lies in nor holds anything sensitive.
   const safeTool = (d: string) =>
     !samePath(d, home) && isInside(d, home) && !sensitive.some((x) => isInside(d, x) || isInside(x, d)) && exists(d);
-  const allowRead = unique([...input.writable, ...input.required, ...tools.filter(safeTool)]);
+  // One inside a required folder is open already (and listing it would change the policy as tools get ready).
+  const allowRead = unique([...input.writable, ...input.required, ...tools.filter(safeTool).filter((d) => !input.required.some((r) => isInside(d, r)))]);
   return { denyRead, allowRead };
 }
 
@@ -173,6 +175,8 @@ export interface SandboxServiceDeps {
   stage?: () => Promise<{ srtWin: string | null; runtime: StagedRuntime | null }>;
   forgetRoots?: (roots: string[]) => Promise<void>;
   python?: SharedPython | null;
+  /** pandoc, ImageMagick, ripgrep and the system's ffmpeg (toolchain.ts). Null: none. */
+  tools?: SandboxToolchain | null;
   now?: () => number;
   /** The sandbox root (staging, session folders). Default: sandboxRoot(). */
   root?: string;
@@ -211,6 +215,7 @@ export class SandboxService implements SandboxControl {
   /** Asks waiting on a person, by "session|host|port" (one card per destination at a time). */
   private readonly pendingAsks = new Map<string, { sessionId: string; inTurn: boolean; promise: Promise<NetworkAnswer>; cancel: (reason: string) => void }>();
   private readonly python: SharedPython | null;
+  private readonly tools: SandboxToolchain | null;
   private readonly now: () => number;
   private readonly root: string;
   private readonly log: (msg: string) => void;
@@ -219,6 +224,7 @@ export class SandboxService implements SandboxControl {
     this.now = deps.now ?? Date.now;
     this.root = deps.root ?? sandboxRoot();
     this.python = deps.python === undefined ? new SharedPython(this.root) : deps.python;
+    this.tools = deps.tools === undefined ? new SandboxToolchain(this.root) : deps.tools;
     this.log = deps.log ?? ((msg) => console.warn(`[sandbox] ${msg}`));
     // The daemon's own git (branch switcher, Discord /branch) stays hardened in these folders.
     this.dropGitRoots = addUntrustedGitRoots(() => this.writableRoots());
@@ -413,7 +419,7 @@ export class SandboxService implements SandboxControl {
     const runner: SandboxRunner = {
       scriptDir,
       cwd,
-      // Read per command: the shared Python joins PATH once it is set up.
+      // Read per command: the shared Python and the tools join PATH once they are set up.
       get env() {
         return env();
       },
@@ -432,6 +438,8 @@ export class SandboxService implements SandboxControl {
     void this.python?.ensure().then((s) => {
       if (s.state === "failed") this.log(`shared Python: ${s.reason}`);
     });
+    // Likewise pandoc, ImageMagick, ripgrep (pinned downloads) and the system's ffmpeg.
+    void this.tools?.ensure((msg) => this.log(`tools: ${msg}`));
     return { ok: true, runner };
   }
 
@@ -502,7 +510,7 @@ export class SandboxService implements SandboxControl {
       home: homedir(),
       own: [this.deps.home, paths.chatRoot, paths.tmpRoot],
       writable,
-      required: this.python ? [this.python.installDir] : [],
+      required: [...(this.python ? [this.python.installDir] : []), ...(this.tools ? [this.tools.toolsDir] : [])],
       path,
       execPath: process.execPath,
       profileGrant,
@@ -515,6 +523,7 @@ export class SandboxService implements SandboxControl {
     if (runtime) pathDirs.push(runtime.binDir);
     const py = this.python?.state;
     if (py?.state === "ready") pathDirs.push(...pythonPathDirs(py.python));
+    if (this.tools) pathDirs.push(...this.tools.pathDirs());
     if (process.platform === "win32") {
       const git = /^(.*\\Git)\\(?:usr\\)?bin\\bash\.exe$/i.exec(shell);
       if (git) pathDirs.push(`${git[1]}\\usr\\bin`, `${git[1]}\\bin`, `${git[1]}\\mingw64\\bin`);
@@ -808,11 +817,15 @@ export class SandboxService implements SandboxControl {
         : py.state === "failed"
           ? "- The shared Python couldn't be set up on this device."
           : `- Python ${PYTHON_VERSION} is on PATH with ${SHARED_PYTHON_PACKAGES.join(", ")}. For more: \`uv venv --system-site-packages .venv\`, then \`uv pip install --python .venv <package>\`.`;
+    // Only what is ready now (the note is read once per context window).
+    const ready = [...(this.tools?.readyLabels() ?? []), ...(py?.state === "ready" ? ["yt-dlp"] : [])];
+    const tools = ready.length ? [`- Also on PATH: ${ready.join(", ")}.`] : [];
     return [
       "This session runs in a sandbox: your shell commands run with restricted access to this computer.",
       `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,
       `- Network: ${DEFAULT_NETWORK_SUMMARY}, and teacode itself, are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
       python,
+      ...tools,
       "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only), `tc browser` is off (use web fetch), MCP servers are off, and so is teacode memory (`tc memory`). Subagents and `tc switch` take only models that run on teacode's tools.",
       ...(process.platform === "win32"
         ? ["- Tools on Windows' own TLS stack (System32 curl.exe, Invoke-WebRequest, .NET) can't make HTTPS requests here: use Python, Node or Git Bash's curl."]

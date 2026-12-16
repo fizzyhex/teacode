@@ -10,6 +10,7 @@
 //   <root>\cli-<hash>\tc.js                         from source: the bundled tc CLI
 //   <root>\cli-<hash>\uv.exe                        a copy of the uv on PATH, when there is one
 //   <root>\python\                                  the shared Python (python.ts)
+//   <root>\tools\                                   pandoc, ImageMagick, ripgrep, a copied ffmpeg (toolchain.ts)
 //   <root>\sessions\<id>\                           each sandboxed session's own folder (tmp, home, caches; on macOS/Linux too, under ~/.teacode/sandbox)
 //   <root>\work\<name>\                             the working folder a sandboxed session gets when it has none
 //
@@ -79,6 +80,24 @@ async function copyInto(src: string, dest: string): Promise<void> {
 }
 
 /**
+ * Windows: a folder whose files were just written can't be renamed while an
+ * antivirus or the indexer still has one open (EPERM/EACCES/EBUSY), so the
+ * rename is retried for a few seconds.
+ */
+export async function renameSettled(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 20 || !(code === "EPERM" || code === "EACCES" || code === "EBUSY")) throw err;
+      await Bun.sleep(Math.min(50 * (attempt + 1), 500));
+    }
+  }
+}
+
+/**
  * Makes `<root>/<name>` with `fill` unless it is there and complete; returns
  * its path. Concurrent stagers race harmlessly: the loser's copy is dropped.
  */
@@ -91,7 +110,7 @@ export async function stageDir(root: string, name: string, fill: (dir: string) =
     await fill(tmp);
     writeFileSync(join(tmp, ".complete"), new Date().toISOString());
     if (existsSync(final)) rmSync(final, { recursive: true, force: true });
-    renameSync(tmp, final);
+    await renameSettled(tmp, final);
   } catch (err) {
     rmSync(tmp, { recursive: true, force: true });
     if (existsSync(join(final, ".complete"))) return final;

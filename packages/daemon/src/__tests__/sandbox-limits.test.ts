@@ -116,6 +116,7 @@ beforeAll(async () => {
       stage: async () => ({ srtWin: process.platform === "win32" ? "C:\\fake\\srt-win.exe" : null, runtime: { binDir: join(root, "bin"), uv: null } }),
       forgetRoots: async () => {},
       python: null,
+      tools: null,
       root: join(root, "sbx-root"),
       dbPath: join(root, "home", "sandbox.db"),
       home: join(root, "home"),

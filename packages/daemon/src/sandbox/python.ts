@@ -27,6 +27,8 @@ export const SHARED_PYTHON_PACKAGES = [
   "scipy",
   "openpyxl",
   "pyyaml",
+  // Its console script lands beside the interpreter (Scripts\ on Windows), which pythonPathDirs puts on PATH.
+  "yt-dlp",
 ] as const;
 
 export type PythonState =
