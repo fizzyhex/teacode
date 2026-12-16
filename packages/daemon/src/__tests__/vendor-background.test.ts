@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import type { DaemonEvent, ModelInfo } from "@teacode/protocol";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { ModelRegistry } from "../models/registry.ts";
-import { ClaudeCodeAdapter, claudeIdle } from "../models/native/claude-code.ts";
+import { ClaudeCodeAdapter, claudeBackgroundWait, claudeIdle } from "../models/native/claude-code.ts";
 import { NativeSessionBindings } from "../models/native/common.ts";
 import { PermissionBroker } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest, VendorEvent } from "../models/types.ts";
@@ -95,6 +95,7 @@ afterEach(async () => {
   for (const e of engines.splice(0)) await e.shutdown();
   adapter.shutdown();
   claudeIdle.ms = 20 * 60_000;
+  claudeBackgroundWait.ms = 20_000;
   await sleep(30);
   await rm(root, { recursive: true, force: true }).catch(() => {});
 });
@@ -308,6 +309,66 @@ describe("Claude's own subagents as teacode subagents", () => {
     expect(detail.subagents[0]!.status).toBe("stopped");
     expect(events.filter((e) => e.type === "subagent.finished" && e.subagentId === sub.id).length).toBe(1);
   }, 60_000);
+});
+
+describe("moving Claude's foreground task to the background (its card's menu)", () => {
+  const cardOf = async (engine: SessionEngine, sessionId: string, id: string) =>
+    (await engine.getSession(sessionId))!.tools.find((t) => t.id === id);
+
+  test("a command: asked before Claude registered it, it is moved once it has; its end is Claude's own turn", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc FG_BASH:800" });
+    await until(async () => (await cardOf(engine, sessionId, "toolu_fg_bash"))?.status === "running", "the command's card");
+    expect((await cardOf(engine, sessionId, "toolu_fg_bash"))!.canBackground).toBe(true);
+
+    // Claude refuses an unregistered task: teacode waits for its task_started, then asks.
+    const askedAt = Date.now();
+    expect(await engine.backgroundTool(sessionId, "toolu_fg_bash")).toEqual({ moved: true });
+    expect(Date.now() - askedAt).toBeGreaterThanOrEqual(600);
+    await until(() => finished() >= 1, "the turn, cut short by the move");
+    expect(events.some((e) => e.type === "tool.backgrounded" && e.toolId === "toolu_fg_bash")).toBe(true);
+    expect((await cardOf(engine, sessionId, "toolu_fg_bash"))!.status).toBe("backgrounded");
+    expect(await mainTexts(engine, sessionId)).toEqual(["MOVED"]);
+
+    await until(() => finished() >= 2, "Claude's own turn when it ends");
+    const card = (await cardOf(engine, sessionId, "toolu_fg_bash"))!;
+    expect(card.status).toBe("completed");
+    expect(card.exitCode).toBe(0);
+    expect(await mainTexts(engine, sessionId)).toEqual(["MOVED", "GOT fg-done"]);
+  }, 30_000);
+
+  test("a command Claude never registers in time stays in the foreground", async () => {
+    claudeBackgroundWait.ms = 300;
+    const { engine, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc FG_BASH:5000" });
+    await until(async () => (await cardOf(engine, sessionId, "toolu_fg_bash"))?.status === "running", "the command's card");
+    expect(await engine.backgroundTool(sessionId, "toolu_fg_bash")).toEqual({ moved: false });
+    expect((await cardOf(engine, sessionId, "toolu_fg_bash"))!.status).toBe("running");
+    engine.stopChat(sessionId);
+    await until(() => finished() >= 1, "the stopped turn");
+  }, 30_000);
+
+  test("a subagent: moved at once, its card no longer offers it; its report comes with Claude's own turn", async () => {
+    const { engine, events, sessionId, finished } = await startSession();
+    await engine.submitChat({ sessionId, text: "@Cc FG_AGENT_MOVE" });
+    await until(async () => (await cardOf(engine, sessionId, "toolu_agent_mv"))?.canBackground === true, "the subagent's card");
+    expect(await engine.backgroundTool(sessionId, "toolu_agent_mv")).toEqual({ moved: true });
+    await until(() => finished() >= 1, "the turn, cut short by the move");
+    expect(await mainTexts(engine, sessionId)).toEqual(["MOVED"]);
+    // Still running (its subagent works on), but there's nothing left to move.
+    const card = (await cardOf(engine, sessionId, "toolu_agent_mv"))!;
+    expect(card.status).toBe("running");
+    expect(card.canBackground).toBeUndefined();
+    expect(await engine.backgroundTool(sessionId, "toolu_agent_mv")).toEqual({ moved: false });
+
+    const sub = (await engine.getSession(sessionId))!.subagents[0]!;
+    await until(() => events.some((e) => e.type === "subagent.finished" && e.subagentId === sub.id), "the subagent's report");
+    await until(() => finished() >= 2, "Claude's own turn after it");
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.subagents[0]!.status).toBe("completed");
+    expect(detail.tools.find((t) => t.id === "toolu_agent_mv")!.status).toBe("completed");
+    expect(await mainTexts(engine, sessionId)).toEqual(["MOVED", "GOT the answer"]);
+  }, 30_000);
 });
 
 describe("steering Claude mid-turn", () => {

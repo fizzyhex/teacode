@@ -9,6 +9,7 @@ import type { SessionStore } from "../storage/session-store.ts";
 import {
   backgroundCapNote,
   longToolResultNote,
+  movedToBackgroundByUserNote,
   movedToBackgroundNote,
   shellAlreadyRunningNote,
   shellSleepStoppedNote,
@@ -363,8 +364,8 @@ interface ActiveProcess {
   quiet?: boolean;
   /** Set while an agent waits for this shell: ends the wait early, leaving it running in the background. */
   stopWaiting?: () => void;
-  /** The user moved it to the background (message.sendNow) rather than the yield running out. */
-  movedByUser?: boolean;
+  /** The user moved it to the background rather than the yield running out: to send a message (message.sendNow), or from its card (tool.background). */
+  movedByUser?: "message" | "card";
   /** Blocking `tc` commands in it (an unanswered `tc ask`, `tc wait`, `tc delegate`): never auto-backgrounded meanwhile. */
   holds: number;
   /** Set when the wait ran out during a hold: what to do once the last hold ends. */
@@ -875,6 +876,8 @@ export class ShellManager {
       command: opts.command,
       logPath: logDisplayPath,
       startedAt,
+      // An agent waits on it: the user may move it to the background (see moveShellToBackground).
+      ...(opts.background || opts.ungated ? {} : { canBackground: true }),
     };
 
     // Never started: the MCP client gave up on the call already, or the same
@@ -1293,9 +1296,11 @@ export class ShellManager {
     // Still running after its yield: it carries on in the background.
     await toBackground();
     const partial = formatOutputForAgent(entry.output.toString(), logDisplayPath, undefined, limits);
-    const note = entry.movedByUser
-      ? movedToBackgroundNote()
-      : shellYieldRanOutNote(id, waitedSeconds, logDisplayPath, others());
+    const note = entry.movedByUser === "card"
+      ? movedToBackgroundByUserNote()
+      : entry.movedByUser
+        ? movedToBackgroundNote()
+        : shellYieldRanOutNote(id, waitedSeconds, logDisplayPath, others());
     return {
       tool: entry.info,
       backgrounded: true,
@@ -1575,11 +1580,26 @@ export class ShellManager {
     const moved: BackgroundedShell[] = [];
     for (const entry of this.active.values()) {
       if (entry.sessionId !== sessionId || entry.subagentId !== subagentId || !entry.stopWaiting) continue;
-      entry.movedByUser = true;
+      entry.movedByUser = "message";
       entry.stopWaiting();
       moved.push({ id: entry.id, title: entry.info.title, logDisplayPath: entry.logDisplayPath });
     }
     return moved;
+  }
+
+  /**
+   * `tool.background`: end the wait an agent has on this one shell of the
+   * session (or of one of its subagents). It runs on in the background, its
+   * agent's call returns at once, and the agent is told when it ends. False
+   * when nothing waits on it (not running, already in the background, or an
+   * interactive terminal).
+   */
+  moveShellToBackground(sessionId: string, shellId: string): boolean {
+    const entry = this.active.get(shellId);
+    if (!entry || entry.sessionId !== sessionId || entry.isInteractive || !entry.stopWaiting) return false;
+    entry.movedByUser = "card";
+    entry.stopWaiting();
+    return true;
   }
 
   /**

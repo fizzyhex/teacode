@@ -127,6 +127,8 @@ export type StreamChunk =
       review?: ToolReview;
       /** Moved to the background: it keeps running after its turn ends (a vendor agent's background command). */
       backgrounded?: boolean;
+      /** While it runs, the user can move it to the background (ModelProviderAdapter.backgroundTask). */
+      canBackground?: boolean;
     }
   | {
       type: "usage";
@@ -290,4 +292,11 @@ export interface ModelProviderAdapter {
    * or subagent (`toolUseId`), else every one still running. True if anything was asked to stop.
    */
   stopTasks?(sessionKey: string, toolUseId?: string): Promise<boolean>;
+  /**
+   * Move the foreground tool call `toolUseId` of `sessionKey`'s running turn to
+   * the background (the user asked, from its card): the agent's call returns at
+   * once and the work runs on, ending as the agent's own background work does.
+   * True once it was moved.
+   */
+  backgroundTask?(sessionKey: string, toolUseId: string): Promise<boolean>;
 }

@@ -5094,6 +5094,30 @@ export class SessionEngine {
   }
 
   /**
+   * `tool.background`: the user moved a running tool its agent waits on to the
+   * background (from its card). A teacode shell (the built-in loop's, a vendor
+   * agent's MCP `bash`, a `tc delegate` in one): its wait ends at once with a
+   * "moved to the background by the user" result, and its end is reported as
+   * any background shell's is. A vendor agent's own command or subagent: its
+   * agent moves it (Claude Code), and it ends as its own background work does.
+   * Codex and ACP agents' own commands can't be moved (their cards don't
+   * offer it): `moved` is false.
+   */
+  async backgroundTool(sessionId: string, toolId: string): Promise<{ moved: boolean }> {
+    if (this.shells.moveShellToBackground(sessionId, toolId)) {
+      void this.emitSessionUpdated(sessionId);
+      return { moved: true };
+    }
+    for (const [key, tools] of this.turnTools) {
+      if (key !== sessionId && !key.startsWith(`${sessionId}:`)) continue;
+      const run = tools.get(toolId);
+      if (!run || run.finished || run.info.status !== "running" || !run.info.canBackground) continue;
+      return { moved: await this.registry.backgroundVendorTask(key, toolId) };
+    }
+    return { moved: false };
+  }
+
+  /**
    * Stop a subagent (closing its tab, or the running-tasks stop): its turn,
    * its shells, and every subagent it started, deepest first.
    */

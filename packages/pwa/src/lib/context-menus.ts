@@ -213,9 +213,23 @@ export function imageMenu(f: { path: string; canView: boolean }): MenuEntry[] {
   ]);
 }
 
-/** A tool call's row (desktop: the tool row, less "Open in terminal tab"). */
-export function toolRowMenu(t: { command?: string | null; logPath?: string | null }): MenuEntry[] {
+/**
+ * A tool call's row (desktop: the tool row, less "Open in terminal tab").
+ * A running command or subagent its agent waits on can be moved to the
+ * background by whoever may drive (`tool.background`); tools no request can
+ * move (a Codex or ACP agent's own commands) don't offer it.
+ */
+export function toolRowMenu(t: {
+  id?: string;
+  status?: string;
+  canBackground?: boolean;
+  command?: string | null;
+  logPath?: string | null;
+  canDrive?: boolean;
+}): MenuEntry[] {
+  const movable = Boolean(t.id && t.status === "running" && t.canBackground && t.canDrive);
   return tidy([
+    ...(movable ? [item("Move to background", { type: "backgroundTool", toolId: t.id! }, { icon: "stack" }), SEPARATOR] : []),
     ...(t.command ? [item("Copy command", { type: "copy", text: t.command, what: "Command" }, { icon: "copy" })] : []),
     ...(t.logPath ? [item("Copy log path", { type: "copy", text: t.logPath, what: "Log path" }, { icon: "copy" })] : []),
   ]);

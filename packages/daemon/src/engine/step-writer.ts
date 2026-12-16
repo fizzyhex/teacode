@@ -182,6 +182,7 @@ export class StepWriter {
         detail: chunk.detail,
         startedAt: new Date().toISOString(),
         ...(chunk.review ? { review: chunk.review } : {}),
+        ...(chunk.canBackground ? { canBackground: true } : {}),
       };
       ext = { info, logPath, emittedOutputLen: 0, finished: false };
       this.tools.set(chunk.id, ext);
@@ -201,6 +202,12 @@ export class StepWriter {
       if (chunk.detail) ext.info.detail = chunk.detail;
       if (chunk.review) ext.info.review = chunk.review;
       if (chunk.name && chunk.name !== ext.info.tool) ext.info.tool = chunk.name;
+      // No longer movable to the background (it was moved, as a subagent's card stays "running"): clients drop the item.
+      if (ext.info.canBackground && !chunk.canBackground && chunk.status === "running" && !chunk.backgrounded && !ext.finished) {
+        delete ext.info.canBackground;
+        await store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, subagentId);
+        this.deps.emit({ type: "tool.started", sessionId, tool: ext.info, subagentId });
+      }
     }
 
     if (chunk.output && chunk.output.length > ext.emittedOutputLen) {

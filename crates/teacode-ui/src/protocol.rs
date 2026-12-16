@@ -702,6 +702,10 @@ pub struct ToolRunInfo {
     /// A `tc memory` save or delete the owner can undo from its row (`memory.undo`).
     #[serde(default)]
     pub memory_undo: Option<MemoryUndo>,
+    /// While it runs, the user can move it to the background (`tool.background`):
+    /// absent on tools no request can move (a Codex or ACP agent's own commands).
+    #[serde(default)]
+    pub can_background: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2198,6 +2202,20 @@ mod tests {
         assert_eq!(v["ephemeral"], json!(false));
         let back: BrowserTabInfo = serde_json::from_value(v).unwrap();
         assert_eq!(back.width, None);
+    }
+
+    #[test]
+    fn a_running_tool_says_whether_it_can_move_to_the_background() {
+        let base = json!({
+            "id": "sh-1", "sessionId": "s1", "tool": "bash", "title": "Build", "status": "running",
+            "startedAt": "2026-12-16T00:00:00Z",
+        });
+        let plain: ToolRunInfo = serde_json::from_value(base.clone()).unwrap();
+        assert!(!plain.can_background);
+        let mut movable = base;
+        movable["canBackground"] = json!(true);
+        let movable: ToolRunInfo = serde_json::from_value(movable).unwrap();
+        assert!(movable.can_background);
     }
 
     #[test]

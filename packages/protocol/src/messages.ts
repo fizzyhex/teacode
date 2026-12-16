@@ -622,6 +622,13 @@ export const ToolRunInfoSchema = z.object({
    * `undone`: it was, and the row says so.
    */
   memoryUndo: z.object({ id: z.string(), undone: z.boolean().optional() }).optional(),
+  /**
+   * While it runs (status "running"), the user can move it to the background
+   * (`tool.background`): its agent's call returns at once and the agent is
+   * told when it ends. Absent on tools no request can move (a Codex or ACP
+   * agent's own commands, a teacode shell started in the background).
+   */
+  canBackground: z.boolean().optional(),
 });
 export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
 
@@ -1944,6 +1951,16 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     toolId: z.string().min(1),
   }),
+  /**
+   * Whoever may drive the session (like `tool.stop`). Move a running tool that
+   * its agent waits on (`ToolRunInfo.canBackground`) to the background: the
+   * agent's call returns at once, the tool runs on, and the agent is told when
+   * it ends. Result: { moved } (false: it can't be moved, or already ended).
+   */
+  "tool.background": z.object({
+    sessionId: SessionRefSchema,
+    toolId: z.string().min(1),
+  }),
   "section.pin": z.object({
     sessionId: SessionRefSchema,
     sectionPath: z.string(),
@@ -2492,6 +2509,7 @@ export const SESSION_REF_PARAMS = {
   "chat.stop": "sessionId",
   "subagent.close": "sessionId",
   "tool.stop": "sessionId",
+  "tool.background": "sessionId",
   "message.sendNow": "sessionId",
   "message.edit": "sessionId",
   "message.retract": "sessionId",

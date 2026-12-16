@@ -805,6 +805,11 @@ export function movedToBackgroundNote(): string {
   return formatNote("The user moved this to the background to send you a message. It is still running; you'll be notified when it is done.");
 }
 
+/** Tool result for a task the user moved to the background from its card. */
+export function movedToBackgroundByUserNote(): string {
+  return formatNote("The user moved this to the background. It is still running; you'll be notified when it is done.");
+}
+
 /** In front of a message the user sent now: one line per task they moved to the background. */
 export function backgroundedTaskLine(id: string, title: string, logDisplayPath: string): string {
   return `The user moved task ${id} (${title}) to the background to send this. It is still running; you'll be notified when it finishes, and its output so far is in \`${logDisplayPath}\`.`;

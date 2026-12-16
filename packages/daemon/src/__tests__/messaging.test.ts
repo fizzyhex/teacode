@@ -467,6 +467,80 @@ describe("send now", () => {
   });
 });
 
+describe("move to background (a running card's menu)", () => {
+  test("built-in loop: the shell's call returns at once with the user's note; its end wakes the agent", async () => {
+    await setup({
+      plan: (i) =>
+        i === 0 ? toolStep("bash", { command: "sleep 1.5; echo built-it", yield: 60, title: "Long build" }) : textStep(),
+    });
+    await engine.submitChat({ sessionId, text: "Build" });
+    await adapter.waitForCall(1);
+    adapter.release();
+    await until(() => events.some((e) => e.type === "tool.started"), "the shell to start");
+    const started = events.find((e): e is Extract<DaemonEvent, { type: "tool.started" }> => e.type === "tool.started")!;
+    expect(started.tool.canBackground).toBe(true);
+
+    const movedAt = Date.now();
+    expect(await engine.backgroundTool(sessionId, started.tool.id)).toEqual({ moved: true });
+    await adapter.waitForCall(2);
+    expect(Date.now() - movedAt).toBeLessThan(1_000);
+    const toolResult = adapter.calls[1]!.messages.find((m) => m.role === "toolResult");
+    expect(toolResult?.role === "toolResult" && toolResult.content).toContain("The user moved this to the background. It is still running");
+    expect(events.some((e) => e.type === "tool.backgrounded" && e.toolId === started.tool.id)).toBe(true);
+    // Once moved, there's nothing left to move.
+    expect(await engine.backgroundTool(sessionId, started.tool.id)).toEqual({ moved: false });
+    adapter.release();
+    await turnsFinished(1);
+
+    // Its end reaches the agent as any background shell's does: a note, and a turn.
+    await adapter.waitForCall(3);
+    expect(lastUser(adapter.calls[2])).toContain('Background shell "Long build" finished (exit 0)');
+    expect(lastUser(adapter.calls[2])).toContain("built-it");
+    adapter.release();
+    await turnsFinished(2);
+  });
+
+  test("a vendor's own command its agent can't move (Codex, ACP): refused; one it can is passed to its adapter", async () => {
+    const asked: Array<[string, string]> = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const vendor: ModelProviderAdapter = {
+      async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: "external_tool_update", id: "codex-cmd", name: "bash", title: "sleep 100", status: "running", command: "sleep 100" };
+        yield { type: "external_tool_update", id: "cc-cmd", name: "bash", title: "sleep 100", status: "running", command: "sleep 100", canBackground: true };
+        await gate;
+        yield { type: "external_tool_update", id: "codex-cmd", name: "bash", title: "sleep 100", status: "completed" };
+        yield { type: "external_tool_update", id: "cc-cmd", name: "bash", title: "sleep 100", status: "completed" };
+        yield { type: "done", stopReason: "stop" };
+      },
+      async backgroundTask(sessionKey: string, toolUseId: string) {
+        asked.push([sessionKey, toolUseId]);
+        return true;
+      },
+    };
+    engine = makeEngine(vendor, [CLAUDE_CODE_MODEL]);
+    const own: DaemonEvent[] = [];
+    events = own;
+    engine.onEvent((e) => own.push(e));
+    sessionId = (await engine.createSession({ cwd: root })).id;
+    await engine.submitChat({ sessionId, text: "@Cc start" });
+    await until(() => own.filter((e) => e.type === "tool.started").length >= 2, "both cards");
+    const cards = own.filter((e): e is Extract<DaemonEvent, { type: "tool.started" }> => e.type === "tool.started");
+    expect(cards.find((e) => e.tool.id === "codex-cmd")!.tool.canBackground).toBeUndefined();
+    expect(cards.find((e) => e.tool.id === "cc-cmd")!.tool.canBackground).toBe(true);
+
+    expect(await engine.backgroundTool(sessionId, "codex-cmd")).toEqual({ moved: false });
+    expect(await engine.backgroundTool(sessionId, "no-such-tool")).toEqual({ moved: false });
+    expect(asked).toEqual([]);
+    expect(await engine.backgroundTool(sessionId, "cc-cmd")).toEqual({ moved: true });
+    expect(asked).toEqual([[sessionId, "cc-cmd"]]);
+    release();
+    await turnsFinished(1);
+    // Ended: nothing to move.
+    expect(await engine.backgroundTool(sessionId, "cc-cmd")).toEqual({ moved: false });
+  });
+});
+
 describe("scheduled messages", () => {
   const turnEnd = { kind: "turnEnd" } as const;
 

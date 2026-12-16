@@ -12,6 +12,7 @@ import {
   activeSubagentId,
   createSession,
   deleteSessionWithUndo,
+  moveToolToBackground,
   openDevicesSheet,
   peers,
   retractUnreadMessage,
@@ -62,6 +63,9 @@ export function runMenuAction(action: MenuAction, req: MenuRequest): void {
       return;
     case "retractUnread":
       void retractUnreadMessage(action.messageId);
+      return;
+    case "backgroundTool":
+      void moveToolToBackground(sessionId, action.toolId);
       return;
     case "editUnread":
       // Editing happens in the message itself (its surface handles this).

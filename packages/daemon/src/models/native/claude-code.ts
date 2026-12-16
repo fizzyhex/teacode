@@ -42,6 +42,16 @@ export const claudeIdle = { ms: 20 * 60_000 };
 export const claudeWake = { ms: 60_000 };
 
 /**
+ * How long "Move to background" waits for Claude Code to take on a foreground
+ * task: it registers a command only some seconds after it starts (a subagent at
+ * once), and refuses to background one it hasn't registered yet.
+ */
+export const claudeBackgroundWait = { ms: 20_000, retryMs: 500 };
+
+/** Claude Code's tools whose foreground call can be moved to the background (`background_tasks`). */
+const BACKGROUNDABLE_TOOLS = new Set(["Bash", "PowerShell", "Agent", "Task"]);
+
+/**
  * The newest user message's attached images as Anthropic `image` blocks
  * (stream-json user messages take the Messages API content shape).
  */
@@ -233,6 +243,8 @@ interface ToolCard {
   status: "running" | "completed" | "failed" | "interrupted";
   /** Moved to the background (a background command): it runs on after its turn. */
   backgrounded?: boolean;
+  /** A foreground command or subagent of the main thread: the user can move it to the background. */
+  canBackground?: boolean;
 }
 
 function s(v: unknown): string | undefined {
@@ -363,6 +375,7 @@ function cardChunk(id: string, card: ToolCard): ExternalToolChunk {
     addedLines: card.diff?.addedLines,
     removedLines: card.diff?.removedLines,
     ...(card.backgrounded && card.status === "running" ? { backgrounded: true } : {}),
+    ...(card.canBackground && card.status === "running" && !card.backgrounded ? { canBackground: true } : {}),
   };
 }
 
@@ -575,6 +588,8 @@ class ClaudeCodeSession {
   private readonly carried = new Map<string, ToolCard>();
   /** Claude's own subagents, by their Agent call's id. */
   private readonly agents = new Map<string, AgentMirror>();
+  /** "Move to background" calls waiting for their tool call's task to register, by tool call id. */
+  private readonly taskWaiters = new Map<string, Array<() => void>>();
   /** The teacode agent this process works for, for what it does outside a turn. */
   private readonly owner: { sessionId: string; subagentId?: string; sessionKey: string } | null;
   private readonly onVendorEvent?: (event: VendorEvent) => void;
@@ -933,6 +948,54 @@ class ClaudeCodeSession {
     return ids.size > 0;
   }
 
+  /**
+   * Moves the main thread's foreground command or subagent `toolUseId` to the
+   * background (`background_tasks`, Ctrl+B for one task). Claude refuses a task
+   * it hasn't registered yet (a command, for its first seconds): this waits
+   * for its task_started and asks again until it's moved, it ends, or
+   * claudeBackgroundWait runs out.
+   */
+  async backgroundTask(toolUseId: string): Promise<boolean> {
+    const deadline = Date.now() + claudeBackgroundWait.ms;
+    const waiting = () => {
+      const card = this.turn?.tools.get(toolUseId);
+      return Boolean(card?.canBackground && card.status === "running" && !this.isBackground(toolUseId));
+    };
+    while (waiting() && this.proc.isAlive) {
+      if (!this.hasTask(toolUseId)) {
+        await this.taskRegistered(toolUseId, deadline - Date.now());
+        if (!this.hasTask(toolUseId) || !waiting()) return false;
+      }
+      const res = await this.controlResponse({ subtype: "background_tasks", tool_use_id: toolUseId }, 10_000);
+      if (res?.backgrounded === true) return true;
+      if (Date.now() + claudeBackgroundWait.retryMs > deadline) return false;
+      await new Promise((r) => setTimeout(r, claudeBackgroundWait.retryMs));
+    }
+    return false;
+  }
+
+  private hasTask(toolUseId: string): boolean {
+    for (const tool of this.toolByTask.values()) if (tool === toolUseId) return true;
+    return false;
+  }
+
+  /** Settles once tool call `toolUseId`'s task_started came, or after `ms`. */
+  private taskRegistered(toolUseId: string, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const list = this.taskWaiters.get(toolUseId) ?? [];
+      const done = () => {
+        clearTimeout(timer);
+        const left = (this.taskWaiters.get(toolUseId) ?? []).filter((w) => w !== done);
+        if (left.length > 0) this.taskWaiters.set(toolUseId, left);
+        else this.taskWaiters.delete(toolUseId);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, ms));
+      list.push(done);
+      this.taskWaiters.set(toolUseId, list);
+    });
+  }
+
   /** The process ended: its subagents and background cards end with it. */
   private endBackgroundWork(): void {
     for (const a of this.agents.values()) if (!a.finished) this.finishAgent(a, "failed", undefined, "Claude Code stopped before the subagent finished.");
@@ -1066,7 +1129,9 @@ class ClaudeCodeSession {
         const id = String(block.id ?? "");
         const name = String(block.name ?? "tool");
         if (!id || isTeacodeBashTool(name)) continue;
-        const card = claudeToolCard(name, (block.input ?? {}) as Record<string, unknown>, turn.cwd);
+        const input = (block.input ?? {}) as Record<string, unknown>;
+        const card = claudeToolCard(name, input, turn.cwd);
+        if (BACKGROUNDABLE_TOOLS.has(name) && input.run_in_background !== true) card.canBackground = true;
         turn.tools.set(id, card);
         this.emitCard(turn, id, card);
       }
@@ -1080,10 +1145,14 @@ class ClaudeCodeSession {
         if (!card) continue;
         // Launched into the background (`run_in_background`): it runs on after
         // this turn, and its task's end finishes the card.
+        // A foreground command the user moved (`background_tasks`): its task_updated
+        // usually came first; the result's text says so either way.
         const launched =
-          result && (result.isAsync === true || result.status === "async_launched" || typeof result.backgroundTaskId === "string");
+          (result && (result.isAsync === true || result.status === "async_launched" || typeof result.backgroundTaskId === "string")) ||
+          (card.name !== "delegate" && (this.backgroundTools.has(id) || /^Command was manually backgrounded\b/.test(toolResultParts(block.content).text)));
         if (launched && !block.is_error) {
           this.backgroundTools.add(id);
+          card.canBackground = false;
           // A foreground subagent moved to the background (its task_updated may come after): it ends on its task's notification.
           const moved = this.agents.get(id);
           if (moved) moved.background = true;
@@ -1261,6 +1330,7 @@ class ClaudeCodeSession {
     const toolUseId = s(msg.tool_use_id);
     if (!taskId || !toolUseId) return;
     this.toolByTask.set(taskId, toolUseId);
+    for (const wake of [...(this.taskWaiters.get(toolUseId) ?? [])]) wake();
     if (msg.task_type === "local_agent") {
       const known = this.agents.get(toolUseId);
       if (known) {
@@ -1294,6 +1364,7 @@ class ClaudeCodeSession {
     const card = this.turn?.tools.get(toolUseId);
     if (card && card.status === "running" && this.turn) {
       card.backgrounded = true;
+      card.canBackground = false;
       this.emitCard(this.turn, toolUseId, card);
     }
   }
@@ -1658,6 +1729,12 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     let any = false;
     for (const session of this.sessionsOf(sessionKey)) if (session.stopTasks(toolUseId)) any = true;
     return any;
+  }
+
+  /** "Move to background" on a running Claude command or subagent card (see ClaudeCodeSession.backgroundTask). */
+  async backgroundTask(sessionKey: string, toolUseId: string): Promise<boolean> {
+    for (const session of this.sessionsOf(sessionKey)) if (await session.backgroundTask(toolUseId)) return true;
+    return false;
   }
 
   /** Prompt suggestions for teacode main chats. */

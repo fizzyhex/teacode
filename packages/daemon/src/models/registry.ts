@@ -788,6 +788,14 @@ export class ModelRegistry {
     return any;
   }
 
+  /** Moves a vendor agent's foreground tool call to the background (see ModelProviderAdapter.backgroundTask). */
+  async backgroundVendorTask(sessionKey: string, toolUseId: string): Promise<boolean> {
+    for (const adapter of this.vendorAdapters()) {
+      if (await adapter.backgroundTask?.(sessionKey, toolUseId).catch(() => false)) return true;
+    }
+    return false;
+  }
+
   /**
    * The agent's own compaction for `req.model`, or null when its transport has
    * none (see ModelProviderAdapter.compact).

@@ -1687,6 +1687,8 @@ export class DaemonRpcServer implements UiCommandRouter {
           params.sessionId as string,
           params.toolId as string,
         );
+      case "tool.background":
+        return this.engine.backgroundTool(params.sessionId as string, params.toolId as string);
       case "section.pin":
         await this.engine.pinSection(params.sessionId as string, params.sectionPath as string);
         return { ok: true };

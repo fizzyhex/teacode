@@ -469,7 +469,7 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
     rowRef,
     (origin) => {
       if (!origin.closest(".tool-summary")) return null;
-      const entries = toolRowMenu(tool);
+      const entries = toolRowMenu({ ...tool, canDrive: canDrive.value });
       return {
         label: "Tool",
         ...(reviewLine ? { title: reviewLine } : {}),

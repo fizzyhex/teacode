@@ -47,6 +47,18 @@ describe("running tasks backend", () => {
     expect(authorize(guestChat, "tool.stop", stop, none).ok).toBe(false);
   });
 
+  test("tool.background follows tool.stop: whoever may drive, within their own session", () => {
+    const ownerPrincipal: Principal = { id: "d1", kind: "owner", name: "PC", deviceId: "d1" };
+    const guestDrive: Principal = { id: "inv1", kind: "guest", name: "Guest", sessionId: "s1", level: "drive" };
+    const guestChat: Principal = { id: "inv2", kind: "guest", name: "Chatter", sessionId: "s1", level: "chat" };
+    const none = () => undefined;
+    const move = { sessionId: "s1", toolId: "t1" };
+    expect(authorize(ownerPrincipal, "tool.background", move, none)).toEqual({ ok: true, ownItemsOnly: false });
+    expect(authorize(guestDrive, "tool.background", move, none).ok).toBe(true);
+    expect(authorize(guestDrive, "tool.background", { sessionId: "s2", toolId: "t1" }, none).ok).toBe(false);
+    expect(authorize(guestChat, "tool.background", move, none).ok).toBe(false);
+  });
+
   test("SubagentMeta persists parentSubagentId and exposes it in SessionDetail", async () => {
     const { store } = await makeEngine();
     const session = await store.createSession({ title: "Nested test" });

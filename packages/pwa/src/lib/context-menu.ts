@@ -25,6 +25,8 @@ export type MenuAction =
   | { type: "sendUnreadNow"; messageId: string }
   | { type: "editUnread"; messageId: string }
   | { type: "retractUnread"; messageId: string }
+  // Running tools
+  | { type: "backgroundTool"; toolId: string }
   // Files and sections
   | { type: "openFileTab"; path: string }
   | { type: "openFileApp"; path: string }

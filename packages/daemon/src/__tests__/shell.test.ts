@@ -562,6 +562,64 @@ describe("ShellManager", () => {
       manager.killAll();
     });
 
+    test("tool.background moves just that shell (held or not): its call returns at once, the others keep waiting", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const finished: Array<{ id: string; notify: boolean }> = [];
+      const started: string[] = [];
+      const manager: ShellManager = new ShellManager(
+        store,
+        {
+          onStarted: (_sid, tool) => {
+            started.push(tool.id);
+            // The first one is held, as a `tc delegate` inside it would hold it.
+            if (started.length === 1) void holdOnceRunning(manager, tool.id);
+          },
+          onFinished: (_s, tool, _p, _l, notify) => finished.push({ id: tool.id, notify }),
+        },
+        { yieldFloorSeconds: 0.2 },
+      );
+      const a = manager.runShell({ sessionId: meta.id, command: "sleep 1; echo a-done", yieldSeconds: 30, title: "A", cwd: root });
+      for (let i = 0; i < 100 && started.length === 0; i++) await Bun.sleep(10);
+      const b = manager.runShell({ sessionId: meta.id, command: "sleep 2; echo b-done", yieldSeconds: 30, title: "B", cwd: root });
+      for (let i = 0; i < 100 && started.length < 2; i++) await Bun.sleep(10);
+      const [aId, bId] = started as [string, string];
+      // Not this session's, or not one an agent waits on: nothing moves.
+      expect(manager.moveShellToBackground("other-session", aId)).toBe(false);
+      expect(manager.moveShellToBackground(meta.id, "sh-missing")).toBe(false);
+
+      const movedAt = Date.now();
+      expect(manager.moveShellToBackground(meta.id, aId)).toBe(true);
+      const resA = await a;
+      expect(Date.now() - movedAt).toBeLessThan(500);
+      expect(resA.backgrounded).toBe(true);
+      expect(resA.tool.canBackground).toBe(true);
+      expect(resA.outputForAgent).toContain("The user moved this to the background. It is still running");
+      expect(resA.outputForAgent).not.toContain("to send you a message");
+      // Already in the background: a second move does nothing.
+      expect(manager.moveShellToBackground(meta.id, aId)).toBe(false);
+
+      // B was never moved: it ran to its end in the foreground.
+      const resB = await b;
+      expect(resB.backgrounded).toBe(false);
+      expect(resB.outputForAgent).toContain("b-done");
+      // A's end is reported to its agent (a note), B's was its result.
+      expect(finished).toEqual([
+        { id: aId, notify: true },
+        { id: bId, notify: false },
+      ]);
+      manager.killAll();
+    });
+
+    test("a shell started in the background, or by the user, offers no move", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, { backgroundPeekMs: 50 });
+      const bg = await manager.runShell({ sessionId: meta.id, command: "sleep 0.3", background: true, title: "bg", cwd: root });
+      expect(bg.tool.canBackground).toBeUndefined();
+      const own = await manager.runShell({ sessionId: meta.id, command: "echo hi", title: "script", cwd: root, ungated: true });
+      expect(own.tool.canBackground).toBeUndefined();
+      manager.killAll();
+    });
+
     test("waitForShell hands over a background shell's result, and its finish needs no note", async () => {
       const meta = await store.createSession({ cwd: root });
       const finished: boolean[] = [];

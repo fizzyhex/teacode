@@ -667,6 +667,8 @@ enum MenuAction {
     CloseBrowserTab(String),
     LinkTabInChat(String),
     OpenToolTerminal(String),
+    /// "Move to background" on a running tool's card (`tool.background`).
+    BackgroundTool(String),
     ClearTerminal(String),
     CloseTerminal(String),
     RunCodeBlock {
@@ -2328,6 +2330,11 @@ impl TeaCodeApp {
                     self.toast(err.to_string(), true, cx);
                 }
             }
+            RpcInbox::Response { tag, result } if tag == "tool.background" => match result {
+                Ok(val) if val.get("moved").and_then(Value::as_bool) == Some(true) => {}
+                Ok(_) => self.toast("It couldn't be moved to the background (it may have just finished).", true, cx),
+                Err(err) => self.toast(err.to_string(), true, cx),
+            },
             RpcInbox::Response { tag, result } if tag.starts_with("approvals.") => {
                 self.handle_approvals_response(&tag, result, cx);
             }
@@ -4930,6 +4937,11 @@ impl TeaCodeApp {
             MenuAction::OpenToolTerminal(tool_id) => {
                 if let Some(sid) = &self.active_session_id {
                     self.client.call("terminal.open.tab", "terminal.open", json!({ "sessionId": sid, "shellId": tool_id }));
+                }
+            }
+            MenuAction::BackgroundTool(tool_id) => {
+                if let Some(sid) = &self.active_session_id {
+                    self.client.call("tool.background", "tool.background", json!({ "sessionId": sid, "toolId": tool_id }));
                 }
             }
             MenuAction::ClearTerminal(id) => {
@@ -9460,6 +9472,8 @@ impl TeaCodeApp {
             if line.is_empty() { t.tool.clone() } else { line.to_string() }
         };
         let (menu_id, menu_cmd, menu_log) = (t.id.clone(), t.command.clone(), t.log_path.clone());
+        // A running command or subagent its agent waits on: whoever may drive can move it to the background.
+        let menu_movable = t.status == ToolRunStatus::Running && t.can_background && self.can_drive_principal();
         // A memory save or delete: Undo on its line; struck through once undone.
         let memory_undo = t.memory_undo.clone();
         let undone = memory_undo.as_ref().is_some_and(|m| m.undone);
@@ -9529,12 +9543,17 @@ impl TeaCodeApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                    let mut entries = vec![icon_item(
+                    let mut entries = Vec::new();
+                    if menu_movable {
+                        entries.push(icon_item(Icon::Stack, "Move to background", None, MenuAction::BackgroundTool(menu_id.clone())));
+                        entries.push(MenuEntry::Separator);
+                    }
+                    entries.push(icon_item(
                         Icon::Terminal,
                         "Open in terminal tab",
                         None,
                         MenuAction::OpenToolTerminal(menu_id.clone()),
-                    )];
+                    ));
                     if let Some(c) = &menu_cmd {
                         entries.push(icon_item(Icon::Copy, "Copy command", None, MenuAction::CopyText(c.clone(), "command")));
                     }
@@ -16065,6 +16084,7 @@ mod tests {
             finished_at: None,
             review: None,
             memory_undo: None,
+            can_background: false,
         };
         let resolved = resolve_tool_image_path(&tool_explicit, Some("/repo")).unwrap();
         assert_eq!(resolved, PathBuf::from("/repo").join("assets/diagram.png"));

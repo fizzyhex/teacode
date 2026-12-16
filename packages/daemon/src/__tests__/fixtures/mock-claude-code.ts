@@ -27,6 +27,13 @@
 // SLOW_MCP: an MCP tool call running past 30 s gets Claude Code's heartbeat, a
 // `tool_progress` whose parent_tool_use_id is the call's own id (probe capture
 // slow-mcp-progress2), then a foreground subagent whose own long tool gets one too.
+// Moving a foreground task to the background (`background_tasks`, as probed on
+// Claude Code 2.1.348): FG_BASH[:ms] runs a foreground command that registers
+// its task only after `ms` (default 300; Claude takes ~4.5 s) and refuses to be
+// moved before; FG_AGENT_MOVE a foreground subagent (registered at once). Once
+// moved, the call's result comes at once, the turn ends ("MOVED"), and the task
+// ends a moment later with a turn of Claude's own. Not moved, each ends by
+// itself after 8 s ("NOT MOVED").
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -335,6 +342,101 @@ function slowMcp(): void {
   result();
 }
 
+/** The foreground task a `background_tasks` request can move (FG_BASH, FG_AGENT_MOVE). */
+let foreground: { toolUseId: string; taskId: string; registered: boolean; moved: () => void; end: ReturnType<typeof setTimeout> } | null = null;
+
+function fgBash(registerMs: number): void {
+  const id = "toolu_fg_bash";
+  const task = "b_fg_1";
+  const description = "Long build";
+  const out = join(tmpdir(), `mock-claude-${process.pid}-fg.output`);
+  message("msg_fg1", [{ type: "tool_use", id, name: "Bash", input: { command: "sleep 30 && echo fg-done", description } }]);
+  const fg = {
+    toolUseId: id,
+    taskId: task,
+    registered: false,
+    moved: () => {
+      send({ type: "system", subtype: "task_updated", task_id: task, patch: { is_backgrounded: true } });
+      tasksChanged();
+      toolResult(id, `Command was manually backgrounded by user with ID: ${task}. Output is being written to: ${out}`, {
+        tool_use_result: { stdout: "", stderr: "", interrupted: false },
+      });
+      message("msg_fg2", [{ type: "text", text: "MOVED" }]);
+      result();
+      setTimeout(() => {
+        writeFileSync(out, "fg-done\n");
+        finishTask(task, id, "completed", description, out);
+        selfTurn("GOT fg-done");
+      }, 300);
+    },
+    end: setTimeout(() => {
+      foreground = null;
+      pending.delete(task);
+      toolResult(id, "fg-done", { tool_use_result: { stdout: "fg-done", stderr: "", interrupted: false } });
+      message("msg_fg3", [{ type: "text", text: "NOT MOVED" }]);
+      result();
+    }, 8_000),
+  };
+  foreground = fg;
+  setTimeout(() => {
+    if (foreground !== fg) return;
+    fg.registered = true;
+    pending.set(task, id);
+    send({ type: "system", subtype: "task_started", task_id: task, tool_use_id: id, description, is_backgrounded: false, task_type: "local_bash" });
+  }, registerMs);
+}
+
+function fgAgentMove(): void {
+  const ptu = "toolu_agent_mv";
+  const taskId = "a_mv_1";
+  const description = "Research slowly";
+  const prompt = "Find the answer, slowly";
+  message("msg_mv1", [{ type: "tool_use", id: ptu, name: "Agent", input: { description, prompt, subagent_type: "general-purpose" } }]);
+  pending.set(taskId, ptu);
+  send({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: ptu, description, subagent_type: "general-purpose", is_backgrounded: false, task_type: "local_agent", prompt, accepts_messages: true });
+  sub(ptu, taskId, description, { type: "user", message: { role: "user", content: [{ type: "text", text: prompt }] } });
+  subAssistant(ptu, taskId, description, [{ type: "text", text: "Working on it." }]);
+  foreground = {
+    toolUseId: ptu,
+    taskId,
+    registered: true,
+    moved: () => {
+      send({ type: "system", subtype: "task_updated", task_id: taskId, patch: { is_backgrounded: true } });
+      tasksChanged();
+      toolResult(ptu, [{ type: "text", text: `Async agent launched successfully.\nagentId: ${taskId} (internal ID)` }], {
+        tool_use_result: { isAsync: true, status: "async_launched", agentId: taskId, description, outputFile: "x" },
+      });
+      message("msg_mv2", [{ type: "text", text: "MOVED" }]);
+      result();
+      setTimeout(() => {
+        subAssistant(ptu, taskId, description, [{ type: "text", text: "The answer is 42." }]);
+        finishTask(taskId, ptu, "completed", "The answer is 42.", "x");
+        selfTurn("GOT the answer");
+      }, 300);
+    },
+    end: setTimeout(() => {
+      foreground = null;
+      pending.delete(taskId);
+      subAssistant(ptu, taskId, description, [{ type: "text", text: "The answer is 42." }]);
+      send({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: ptu, status: "completed", output_file: "x", summary: "The answer is 42." });
+      toolResult(ptu, [{ type: "text", text: "The answer is 42." }], {
+        tool_use_result: { status: "completed", agentId: taskId, content: [{ type: "text", text: "The answer is 42." }], resolvedModel: "claude-haiku-mock", totalToolUseCount: 0 },
+      });
+      message("msg_mv3", [{ type: "text", text: "NOT MOVED" }]);
+      result();
+    }, 8_000),
+  };
+}
+
+/** `background_tasks`: moves the foreground task of `toolUseId` once its task is registered. */
+function backgroundTasks(toolUseId: string): { backgrounded: boolean; then?: () => void } {
+  const fg = foreground;
+  if (!fg || fg.toolUseId !== toolUseId || !fg.registered) return { backgrounded: false };
+  foreground = null;
+  clearTimeout(fg.end);
+  return { backgrounded: true, then: fg.moved };
+}
+
 function multiStep(): void {
   const picture = join(process.cwd(), "red.png");
   writeFileSync(picture, new Uint8Array(Buffer.from(PNG, "base64")));
@@ -394,6 +496,14 @@ function onUser(text: string): void {
   }
   if (text.includes("BG_AGENT")) {
     bgAgent(text.includes("WAIT_MSG"));
+    return;
+  }
+  if (text.includes("FG_AGENT_MOVE")) {
+    fgAgentMove();
+    return;
+  }
+  if (text.includes("FG_BASH")) {
+    fgBash(Number(/FG_BASH:(\d+)/.exec(text)?.[1] ?? 300));
     return;
   }
   if (text.includes("FG_AGENT")) {
@@ -551,12 +661,26 @@ function rl(): void {
       onUser(text);
     } else if (msg.type === "control_request") {
       if (msg.request?.subtype === "interrupt") interrupts++;
+      if (msg.request?.subtype === "background_tasks") {
+        const { backgrounded, then } = backgroundTasks(String(msg.request.tool_use_id ?? ""));
+        send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { backgrounded } } });
+        then?.();
+        return;
+      }
       send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: controlResponse(msg.request) } });
       if (msg.request?.subtype === "interrupt") {
         cancelSteers(msg.request.cancel_queued === true);
         steerWaiter?.("interrupt");
       }
       if (msg.request?.subtype === "stop_task") stopTask(String(msg.request.task_id ?? ""));
+      if (msg.request?.subtype === "interrupt" && foreground) {
+        const fg = foreground;
+        foreground = null;
+        clearTimeout(fg.end);
+        pending.delete(fg.taskId);
+        send({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: fg.toolUseId, is_error: true, content: REJECTION }] } });
+        result();
+      }
       if (msg.request?.subtype === "interrupt" && waitingTool) {
         const id = waitingTool;
         waitingTool = null;

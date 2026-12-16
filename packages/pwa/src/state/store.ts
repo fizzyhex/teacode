@@ -1744,6 +1744,21 @@ export async function stopCurrentTurn(): Promise<void> {
   }
 }
 
+/**
+ * "Move to background" on a running tool's card: its agent's call returns at
+ * once and the tool runs on (a Claude Code command may take a few seconds:
+ * Claude registers it a moment after it starts).
+ */
+export async function moveToolToBackground(sessionId: string, toolId: string): Promise<void> {
+  if (!sessionId) return;
+  try {
+    const res = await rpc.call<{ moved?: boolean }>("tool.background", { sessionId, toolId });
+    if (!res?.moved) showToast("It couldn't be moved to the background (it may have just finished).");
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not move it to the background.");
+  }
+}
+
 export async function sendUnreadNow(messageId: string): Promise<void> {
   const session = activeSession.value;
   if (!session) return;

@@ -155,6 +155,14 @@ describe("menus match the desktop's", () => {
     expect(shape(imageMenu({ path: "a.svg", canView: false }))[0]).toBe("Copy image");
     expect(shape(toolRowMenu({ command: "ls", logPath: "/tmp/l" }))).toEqual(["Copy command", "Copy log path"]);
     expect(toolRowMenu({})).toEqual([]);
+    // A running tool its agent waits on: whoever may drive can move it to the background.
+    const running = { id: "sh-1", status: "running", canBackground: true, command: "ls", canDrive: true };
+    expect(shape(toolRowMenu(running))).toEqual(["Move to background", "—", "Copy command"]);
+    expect(toolRowMenu(running)[0]).toMatchObject({ action: { type: "backgroundTool", toolId: "sh-1" } });
+    expect(shape(toolRowMenu({ ...running, canDrive: false }))).toEqual(["Copy command"]);
+    expect(shape(toolRowMenu({ ...running, status: "backgrounded" }))).toEqual(["Copy command"]);
+    // A Codex or ACP agent's own command: no request moves it.
+    expect(shape(toolRowMenu({ ...running, canBackground: undefined }))).toEqual(["Copy command"]);
     expect(shape(viewerMenu({ path: "a.ts", full: "C:/a.ts" }))).toEqual(["Copy path", "Open in default app", "—", "Close tab"]);
   });
 
