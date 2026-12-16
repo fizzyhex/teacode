@@ -85,7 +85,7 @@ describe("srt-win argv env overlay", () => {
 
 describe("default allowlist", () => {
   test("bare domains, subdomains and short links match; lookalikes and IPs don't", () => {
-    for (const h of ["pypi.org", "www.google.com", "g.co", "html.duckduckgo.com", "en.wikipedia.org", "en.m.wikipedia.org", "upload.wikimedia.org", "w.wiki", "youtu.be", "www.youtube.com", "i.ytimg.com", "rr3---sn-abc.googlevideo.com", "player.vimeo.com", "i.vimeocdn.com", "cdn.discordapp.com", "media.discordapp.net", "x.com", "twitter.com", "pbs.twimg.com", "video.twimg.com", "t.co", "EN.Wikipedia.org."]) {
+    for (const h of ["pypi.org", "www.google.com", "g.co", "html.duckduckgo.com", "en.wikipedia.org", "en.m.wikipedia.org", "upload.wikimedia.org", "w.wiki", "youtu.be", "www.youtube.com", "i.ytimg.com", "rr3---sn-abc.googlevideo.com", "player.vimeo.com", "i.vimeocdn.com", "cdn.discordapp.com", "media.discordapp.net", "x.com", "twitter.com", "pbs.twimg.com", "video.twimg.com", "t.co", "media.tenor.com", "tenor.com", "static.klipy.com", "ezgif.com", "s1.ezgif.com", "EN.Wikipedia.org."]) {
       expect(onDefaultAllowlist(h)).toBe(true);
     }
     for (const h of ["evilwikipedia.org", "wikipedia.org.evil.com", "mail.google.com", "discord.com", "github.com", "nottwitter.com", "1.2.3.4", "example.com"]) {
