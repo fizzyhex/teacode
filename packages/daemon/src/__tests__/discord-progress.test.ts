@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { StreamChunk } from "../models/types.ts";
+import { labelTail } from "../discord/progress.ts";
 import { SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
 import { discordHarness, EPHEMERAL, OWNER, text, until, type Harness } from "./support/discord-harness.ts";
 import { sleep } from "./support/rpc-client.ts";
@@ -59,7 +60,7 @@ describe("the progress line", () => {
     await sleep(AFTER_MS / 3);
     expect(h.posted.filter(isProgress)).toHaveLength(0);
     const line = await until(() => h.posted.find(isProgress), "the progress line");
-    expect(line.body.content).toBe("🍵 Get message attachments");
+    expect(line.body.content).toBe(`🍵 Get message attachments${labelTail("Get message attachments")}`);
     expect(line.body.message_reference).toMatchObject({ message_id: m.id });
     expect(line.body.allowed_mentions).toEqual({ parse: [], replied_user: false });
     // An icon-only Details button.
@@ -77,7 +78,7 @@ describe("the progress line", () => {
     h.adapter.release();
     await until(() => h.adapter.calls.length === 3, "the next tools");
     const edit = await until(() => h.edits.get(line.id)?.[0], "the edit");
-    expect(edit.content).toBe("🍵 Render the clip");
+    expect(edit.content).toBe(`🍵 Render the clip${labelTail("Render the clip")}`);
     await sleep(GAP_MS * 2);
     expect(h.edits.get(line.id)).toHaveLength(1);
 
@@ -119,7 +120,7 @@ describe("the progress line", () => {
     const { done } = await h.engine.submitChat({ sessionId, text: "from the desktop", mentions: [] });
     const line = await until(() => h.posted.find(isProgress), "the progress line");
     expect(line.channel).toBe("C1");
-    expect(line.body.content).toBe("🍵 Get message attachments");
+    expect(line.body.content).toBe(`🍵 Get message attachments${labelTail("Get message attachments")}`);
     h.adapter.release();
     await done;
     await h.server.discord.idle();
@@ -157,4 +158,19 @@ describe("the progress line", () => {
     expect(h.fake.calls.filter((c) => c.method === "PATCH" && /messages\/(@|%40)original$/.test(c.path))).toHaveLength(1);
     expect(h.fake.callsTo("POST", "/channels/C9/messages")).toHaveLength(0);
   }, 20_000);
+});
+
+describe("progress line endings", () => {
+  test("mostly \"...\", sometimes :p or ;3, rarely both; none after punctuation; the same label always ends the same", () => {
+    const tails = new Map<string, number>();
+    for (let i = 0; i < 2000; i++) {
+      const t = labelTail(`Run step ${i}`);
+      tails.set(t, (tails.get(t) ?? 0) + 1);
+    }
+    expect([...tails.keys()].sort()).toEqual([" ;3", " :p", "...", "... ;3", "... :p"].sort());
+    expect(tails.get("...")!).toBeGreaterThan(1400);
+    for (const t of [" :p", " ;3", "... :p", "... ;3"]) expect(tails.get(t)!).toBeGreaterThan(20);
+    expect(labelTail("Render the clip")).toBe(labelTail("Render the clip"));
+    for (const l of ["Done.", "Why?", "Go!", "Clipped…", "Wait,", "(aside)"]) expect(labelTail(l)).toBe("");
+  });
 });

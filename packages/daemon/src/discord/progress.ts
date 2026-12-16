@@ -61,11 +61,28 @@ interface Line {
   editing?: Promise<unknown>;
 }
 
+/**
+ * How a label ends (user, 2026-12-16): mostly "...", now and then ":p" or ";3"
+ * instead, rarely both. Picked from the label itself, so an edit never swaps
+ * one label's ending for another. A label already ending in punctuation keeps it.
+ */
+export function labelTail(label: string): string {
+  if (/[.!?…,:;)\]}>"'*~-]$/.test(label)) return "";
+  let h = 2166136261;
+  for (let i = 0; i < label.length; i++) h = Math.imul(h ^ label.charCodeAt(i), 16777619);
+  const roll = (h >>> 0) % 100;
+  if (roll < 6) return " :p";
+  if (roll < 12) return " ;3";
+  if (roll < 15) return "... :p";
+  if (roll < 18) return "... ;3";
+  return "...";
+}
+
 /** The text of a progress line: the bubbles and the label, on one line. */
 export function progressText(emoji: EmojiSet, label: string): string {
   const one = label.replace(/\s+/g, " ").trim();
   const clipped = one.length > MAX_LABEL_CHARS ? `${one.slice(0, MAX_LABEL_CHARS - 1)}…` : one;
-  return `${glyph(emoji, "thinking")} ${escapeText(clipped)}`.trim();
+  return `${glyph(emoji, "thinking")} ${escapeText(clipped)}${labelTail(clipped)}`.trim();
 }
 
 /** An icon-only Details button. */
