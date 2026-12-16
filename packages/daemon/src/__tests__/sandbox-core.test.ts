@@ -14,6 +14,7 @@ import { GRANT_IDLE_MS, grantFolderKey, SandboxGrantsStore } from "../sandbox/gr
 import type { WorkerTransport } from "../sandbox/host.ts";
 import type { DaemonToWorker, WorkerPolicy, WorkerToDaemon } from "../sandbox/protocol.ts";
 import { SandboxService, type SandboxServiceDeps } from "../sandbox/service.ts";
+import { DEFAULT_NETWORK_ALLOWLIST, onDefaultAllowlist } from "../sandbox/allowlist.ts";
 import type { NetworkAnswer, NetworkAsk, SandboxAvailability } from "../sandbox/types.ts";
 import { SandboxWorkerCore } from "../sandbox/worker-core.ts";
 import { SharedPython, SHARED_PYTHON_PACKAGES } from "../sandbox/python.ts";
@@ -79,6 +80,17 @@ describe("srt-win argv env overlay", () => {
       "srt-win.exe", "exec", "--env", "PATH=C:\\new", "--env", "X=1", "--env", "TEACODE_SESSION_ID=abc", "--", "bash.exe", "-c", "echo",
     ]);
     expect(() => overlaySrtWinEnv(["srt-win.exe", "bash"], { A: "b" })).toThrow();
+  });
+});
+
+describe("default allowlist", () => {
+  test("bare domains, subdomains and short links match; lookalikes and IPs don't", () => {
+    for (const h of ["pypi.org", "www.google.com", "g.co", "html.duckduckgo.com", "en.wikipedia.org", "en.m.wikipedia.org", "upload.wikimedia.org", "w.wiki", "youtu.be", "www.youtube.com", "i.ytimg.com", "rr3---sn-abc.googlevideo.com", "player.vimeo.com", "i.vimeocdn.com", "cdn.discordapp.com", "media.discordapp.net", "EN.Wikipedia.org."]) {
+      expect(onDefaultAllowlist(h)).toBe(true);
+    }
+    for (const h of ["evilwikipedia.org", "wikipedia.org.evil.com", "mail.google.com", "discord.com", "github.com", "1.2.3.4", "example.com"]) {
+      expect(onDefaultAllowlist(h)).toBe(false);
+    }
   });
 });
 
@@ -261,7 +273,7 @@ describe("network asks", () => {
     const prepared = await h.svc.prepare(meta.id);
     expect(prepared?.ok).toBe(true);
     const policy = h.backend.policies[0]!;
-    expect(policy.network.allowedDomains).toEqual(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "127.0.0.1:45678"]);
+    expect(policy.network.allowedDomains).toEqual([...DEFAULT_NETWORK_ALLOWLIST, "127.0.0.1:45678"]);
     expect(policy.filesystem.allowWrite.map(grantFolderKey)).toContain(grantFolderKey(join(h.dir, "proj")));
     // The daemon's secrets go in as sentinels, swapped back for its own port only.
     expect(policy.loopbackSecrets).toEqual({ targets: ["127.0.0.1:45678"] });

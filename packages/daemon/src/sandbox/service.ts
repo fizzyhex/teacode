@@ -25,6 +25,7 @@ import { addUntrustedGitRoots } from "../git/git.ts";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/paths.ts";
 import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
+import { DEFAULT_NETWORK_ALLOWLIST, DEFAULT_NETWORK_SUMMARY, onDefaultAllowlist } from "./allowlist.ts";
 import { probeAvailability } from "./availability.ts";
 import { SandboxGrantsStore, grantFolderKey, type NetworkGrant } from "./grants-store.ts";
 import { processTransport, SandboxHost, type SandboxedProc, type WorkerTransport } from "./host.ts";
@@ -127,15 +128,7 @@ export function sandboxReadPolicy(input: {
 }
 
 /** Hosts every sandboxed session may reach without asking. */
-export const DEFAULT_NETWORK_ALLOWLIST = [
-  // Python packages (pip and uv), the shared env's extras.
-  "pypi.org",
-  "files.pythonhosted.org",
-  // npm packages.
-  "registry.npmjs.org",
-  // Not GitHub, where uv fetches Python builds: the shared Python is set up
-  // by the daemon outside the sandbox, and sandboxed uv never downloads one.
-] as const;
+export { DEFAULT_NETWORK_ALLOWLIST } from "./allowlist.ts";
 
 const AVAILABILITY_TTL_MS = 15_000;
 /** A worker with nothing running for this long is stopped (it restarts in about a second when needed). */
@@ -652,7 +645,7 @@ export class SandboxService implements SandboxControl {
    */
   async checkNetwork(sessionId: string, host: string, port: number): Promise<{ allow: true } | { allow: false; reason: string }> {
     const h = host.toLowerCase().replace(/\.$/, "");
-    if ((DEFAULT_NETWORK_ALLOWLIST as readonly string[]).includes(h)) return { allow: true };
+    if (onDefaultAllowlist(h)) return { allow: true };
     const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
     if (!meta?.cwd || meta.cwd.trim() === "~") return { allow: false, reason: `this sandboxed session has no folder yet, so ${h} can't be approved for it` };
     return this.handleAsk(sessionId, resolve(resolveCwd(meta.cwd)), h, port);
@@ -818,7 +811,7 @@ export class SandboxService implements SandboxControl {
     return [
       "This session runs in a sandbox: your shell commands run with restricted access to this computer.",
       `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,
-      `- Network: ${DEFAULT_NETWORK_ALLOWLIST.join(", ")} and teacode itself are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
+      `- Network: ${DEFAULT_NETWORK_SUMMARY}, and teacode itself, are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
       python,
       "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only), `tc browser` is off (use web fetch), MCP servers are off, and so is teacode memory (`tc memory`). Subagents and `tc switch` take only models that run on teacode's tools.",
       ...(process.platform === "win32"
