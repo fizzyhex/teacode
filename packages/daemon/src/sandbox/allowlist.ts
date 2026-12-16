@@ -48,6 +48,8 @@ const GROUPS = {
   ],
   // Vimeo: pages, the player and its CDN.
   vimeo: ["vimeo.com", "*.vimeo.com", "vimeocdn.com", "*.vimeocdn.com"],
+  // Twitter / X: pages (twitter.com redirects to x.com), media (pbs. and video.twimg.com) and t.co short links.
+  twitter: ["twitter.com", "*.twitter.com", "x.com", "*.x.com", "twimg.com", "*.twimg.com", "t.co"],
   // Discord's CDN: attachments (cdn.discordapp.com) and its media and image proxies (*.discordapp.net).
   discordCdn: ["cdn.discordapp.com", "discordapp.net", "*.discordapp.net"],
 } as const;
@@ -56,7 +58,7 @@ export const DEFAULT_NETWORK_ALLOWLIST: readonly string[] = Object.values(GROUPS
 
 /** What's open, in a line, for the agent's sandbox note. */
 export const DEFAULT_NETWORK_SUMMARY =
-  "PyPI and npm, search engines (Google, Bing, DuckDuckGo, Brave, Yahoo, Ecosia, Startpage, Kagi), Wikipedia and Wikimedia Commons, YouTube, Vimeo and Discord's CDN";
+  "PyPI and npm, search engines (Google, Bing, DuckDuckGo, Brave, Yahoo, Ecosia, Startpage, Kagi), Wikipedia and Wikimedia Commons, YouTube, Vimeo, Twitter/X and Discord's CDN";
 
 /** Whether `host` is on the default allowlist, matched the way srt matches it. */
 export function onDefaultAllowlist(host: string): boolean {
