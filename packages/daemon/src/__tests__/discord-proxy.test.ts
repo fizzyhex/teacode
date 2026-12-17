@@ -766,6 +766,54 @@ describe("output and verbs", () => {
     expect(posted[0]!.body).toMatchObject({ content: "the notes", flags: SUPPRESS_NOTIFICATIONS });
   }, 30_000);
 
+  test("here in a personal session is its channel: sends and uploads go there, and posting there needs no card", async () => {
+    server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
+    const { sessionId, cap } = await startTurn(GUEST);
+    // The guest's own session in #general: bound by the personal table, not by a scope.
+    const store = server.discord.store!;
+    store.unbindScope(HERE);
+    store.setPersonal({ scopeId: HERE, userId: GUEST.id, guildId: GUILD, sessionId, sticky: true });
+    expect(store.scopesOf(sessionId)).toHaveLength(0);
+    posted.length = 0;
+    const mark = owner.events.length;
+    const sent = await tc(cap, "send", "here", "hi from my own session");
+    expect(sent.err).toBe("");
+    expect(sent.code).toBe(0);
+    const file = join(root, "dab.gif");
+    await writeFile(file, "GIF89a");
+    const up = await tc(cap, "upload", "here", file, "--caption", "the sticker");
+    expect(up.err).toBe("");
+    expect(up.code).toBe(0);
+    expect(posted.map((p) => p.channel)).toEqual([HERE, HERE]);
+    // It is the conversation's own channel: no consent card for posting there.
+    expect(owner.events.slice(mark).some((e) => e.type === "permission.requested")).toBe(false);
+    // Reading another channel is still elsewhere.
+    expect((await api(cap, "api", { method: "GET", route: `/channels/${OTHER}/messages`, waitMs: 50 })).status).toBe(202);
+  }, 30_000);
+
+  test("a personal session's channel is here for the owner's turns in it too", async () => {
+    const { sessionId, cap } = await startTurn();
+    const store = server.discord.store!;
+    store.unbindScope(HERE);
+    // Someone else's personal session: the owner still acts in its channel.
+    store.setPersonal({ scopeId: HERE, userId: GUEST.id, guildId: GUILD, sessionId, sticky: true });
+    posted.length = 0;
+    expect((await api(cap, "send", { channel: "here", markdown: "hi" })).status).toBe(200);
+    expect(posted.map((p) => p.channel)).toEqual([HERE]);
+  });
+
+  test("a session bound to several channels: here is the one its latest message came from", async () => {
+    const { sessionId, cap } = await startTurn();
+    const store = server.discord.store!;
+    store.bindScope({ scopeId: OTHER, kind: "channel", guildId: GUILD, sessionId });
+    store.recordMessage({ messageId: "89001", channelId: OTHER, sessionId, role: "trigger", turnId: null, userId: OWNER.id });
+    posted.length = 0;
+    expect((await api(cap, "send", { channel: "here", markdown: "one" })).status).toBe(200);
+    store.recordMessage({ messageId: "89002", channelId: HERE, sessionId, role: "trigger", turnId: null, userId: OWNER.id });
+    expect((await api(cap, "send", { channel: "here", markdown: "two" })).status).toBe(200);
+    expect(posted.map((p) => p.channel)).toEqual([OTHER, HERE]);
+  });
+
   test("tc discord --help works and is not in tc --help", async () => {
     const help = await tc("x", "--help");
     expect(help.out).toContain("Usage: tc discord <verb>");

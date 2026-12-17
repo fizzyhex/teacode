@@ -459,6 +459,14 @@ export class DiscordStore {
     return row ? personalRow(row) : null;
   }
 
+  /** Every personal row a session is (normally one: a user's own session in one channel). */
+  personalsOf(sessionId: string): PersonalRow[] {
+    const rows = this.db
+      .query("SELECT scope_id, user_id, guild_id, session_id, sticky, announced FROM personal WHERE session_id = ? ORDER BY created_at")
+      .all(sessionId) as PersonalDbRow[];
+    return rows.map(personalRow);
+  }
+
   setPersonal(row: Omit<PersonalRow, "announced">): void {
     this.db
       .query(
@@ -537,6 +545,14 @@ export class DiscordStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(row.messageId, row.channelId, row.sessionId, row.role, row.turnId, row.userId, row.ref ?? null, new Date().toISOString());
+  }
+
+  /** The channel the session's latest Discord message came from, if any was recorded. */
+  lastTriggerChannel(sessionId: string): string | null {
+    const row = this.db
+      .query("SELECT channel_id FROM messages WHERE session_id = ? AND role = 'trigger' ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(sessionId) as { channel_id: string } | null;
+    return row?.channel_id ?? null;
   }
 
   forgetMessage(messageId: string): void {

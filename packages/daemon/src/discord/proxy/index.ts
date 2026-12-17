@@ -398,13 +398,22 @@ export class DiscordProxy {
   }
 
   /**
-   * The conversation's own channels: those bound to the session. An automation
-   * run has none (everything it does is judged against its grant); `here` in
-   * its sends means the channel its event happened in (see hereTarget).
+   * The conversation's own channels: the channels, threads and DMs bound to the
+   * session (a fork or a thread's session is bound like any other), and the
+   * channel of a personal session, for its own user (or the owner: nobody
+   * else can prompt it). When there are several, the one its latest message
+   * came from comes first: that is what `here` names. An automation run has
+   * none (everything it does is judged against its grant); `here` in its
+   * sends means the channel its event happened in (see hereTarget).
    */
   private hereChannels(ctx: DiscordProxyContext, cap: Cap): string[] {
     if (cap.automation) return [];
-    return ctx.store.scopesOf(cap.sessionId).map((s) => s.scopeId);
+    const ids = ctx.store.scopesOf(cap.sessionId).map((s) => s.scopeId);
+    for (const p of ctx.store.personalsOf(cap.sessionId)) {
+      if ((p.userId === cap.prompter.discordId || cap.prompter.isOwner) && !ids.includes(p.scopeId)) ids.push(p.scopeId);
+    }
+    const latest = ids.length > 1 ? ctx.store.lastTriggerChannel(cap.sessionId) : null;
+    return latest && ids.includes(latest) ? [latest, ...ids.filter((id) => id !== latest)] : ids;
   }
 
   /** What `here` names in a verb: the session's channel, or an automation event's. */
@@ -417,7 +426,7 @@ export class DiscordProxy {
     return this.permissionResolver(ctx).channel(id).catch(() => null);
   }
 
-  /** The call's category and scope ("here" is a channel bound to the session, or the prompter's own DM with the bot). */
+  /** The call's category and scope ("here" is one of the session's own channels (hereChannels), or the prompter's own DM with the bot). */
   private async classifyFor(cap: Cap, ctx: DiscordProxyContext, method: Method, route: string, bodyObj: Json): Promise<Classified> {
     const here = new Set(this.hereChannels(ctx, cap));
     const probe = classify(method, route, { isHere: () => false, body: bodyObj });
@@ -968,7 +977,7 @@ export class DiscordProxy {
       if (cap.automation) return cap.automation.guildId;
       const id = this.hereChannels(ctx, cap)[0];
       const ch = id ? await this.channelOrNull(ctx, id) : null;
-      return ch?.guild_id ?? ctx.store.scopesOf(cap.sessionId)[0]?.guildId ?? null;
+      return ch?.guild_id ?? (ctx.store.scopesOf(cap.sessionId)[0] ?? ctx.store.personalOf(cap.sessionId))?.guildId ?? null;
     };
     const role = /^<@&(\d+)>$/.exec(t);
     if (role) {
