@@ -568,6 +568,7 @@ export class AgyAcpClient {
   async request(
     method: string,
     params: Record<string, unknown>,
+    /** 0: no limit (a turn runs as long as it must; Stop cancels it, and the process ending fails it). */
     timeoutMs = 15_000,
   ): Promise<Record<string, unknown>> {
     if (!this.proc) await this.start();
@@ -575,10 +576,13 @@ export class AgyAcpClient {
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`));
+            }, timeoutMs)
+          : undefined;
 
       this.pending.set(id, {
         resolve: (val) => {
@@ -976,7 +980,9 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
           // (`tc read`) to disk, so the model never sees them that way.
           prompt: await acpPromptBlocks(promptText, req.messages, activeClient.acceptsImages),
         },
-        300_000,
+        // No limit: a turn (a subagent's especially) can work for far longer than
+        // any fixed wait. Stop sends session/cancel; AGY exiting fails it.
+        0,
       )
       .then((res) => {
         const usage = (res.usage ?? {}) as Record<string, number>;
