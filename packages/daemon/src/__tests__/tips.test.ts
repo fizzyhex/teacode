@@ -82,6 +82,28 @@ describe("tips: the service", () => {
     expect(deviceTip(tips.list(), null)).toBeNull();
   });
 
+  test("an open tip follows its detector: a renamed server or moved task rewrites the card and its command", async () => {
+    let name = "strata";
+    let task = "strata-gsq";
+    const ran: string[][] = [];
+    const tips = service({
+      runner: async (run) => {
+        ran.push(run.argv);
+        return { exitCode: 0, output: "ok" };
+      },
+    });
+    tips.setDetectors([detector("d", () => [{ key: "d:srv", title: `Start ${name}?`, action: { label: "Go", command: `enable ${task}` }, run: { argv: ["enable", task] } }])]);
+    await tips.refresh();
+    const id = tips.list()[0]!.id;
+    name = "Qwen4";
+    task = "qwen4-server";
+    await tips.refresh();
+    expect(tips.list().map((t) => [t.id, t.title])).toEqual([[id, "Start Qwen4?"]]);
+    tips.accept(id);
+    await tips.settled(id);
+    expect(ran).toEqual([["enable", "qwen4-server"]]);
+  });
+
   test("Not now puts a key off; Don't show again mutes it for good; both survive a restart", async () => {
     let now = Date.parse("2026-12-09T10:00:00Z");
     const detectors = [raising("d", { key: "a", title: "A" }, { key: "b", title: "B" })];

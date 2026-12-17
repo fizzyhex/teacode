@@ -231,6 +231,24 @@ export class TipService {
     return this.data.tips.find((t) => t.key === key && t.state !== "done");
   }
 
+  /** Rewrite an open tip's text and command to `c`'s; true when anything differed. */
+  private refreshContent(tip: StoredTip, c: TipCandidate): boolean {
+    const same =
+      tip.title === c.title &&
+      tip.why === c.why &&
+      JSON.stringify(tip.action ?? null) === JSON.stringify(c.action ?? null) &&
+      JSON.stringify(tip.run ?? null) === JSON.stringify(c.run ?? null);
+    if (same) return false;
+    tip.title = c.title;
+    if (c.why) tip.why = c.why;
+    else delete tip.why;
+    if (c.action) tip.action = c.action;
+    else delete tip.action;
+    if (c.run) tip.run = c.run;
+    else delete tip.run;
+    return true;
+  }
+
   private freshId(): string {
     let id = newTipId();
     while (this.data.tips.some((t) => t.id === id)) id = newTipId();
@@ -373,7 +391,13 @@ export class TipService {
       );
       if (this.data.tips.length !== before) changed = true;
       for (const c of found) {
-        if (this.blocked(c.key) || this.live(c.key)) continue;
+        if (this.blocked(c.key)) continue;
+        const live = this.live(c.key);
+        if (live) {
+          // Still open: the card follows what the detector says now (a renamed server, a moved task).
+          if (live.state === "open" && this.refreshContent(live, c)) changed = true;
+          continue;
+        }
         // A run that just succeeded is still on the card.
         if (this.data.tips.some((t) => t.key === c.key && t.state === "done" && this.list().some((l) => l.id === t.id))) continue;
         this.data.tips.push({
