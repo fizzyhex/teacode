@@ -62,6 +62,7 @@ import { HostPolicy } from "../auth/host-policy.ts";
 import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
 import { ownerName } from "../auth/principal.ts";
 import { teacodeHome } from "../models/native/common.ts";
+import { LOCAL_OPENAI_SERVERS } from "../models/openai-compat.ts";
 import {
   daemonIdentity,
   healthResponse,
@@ -2152,6 +2153,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           patch.endpoints = mergeEndpointKeys(
             readSettings(this.home).endpoints,
             params.endpoints as Parameters<typeof mergeEndpointKeys>[1],
+            LOCAL_OPENAI_SERVERS.map((s) => s.providerId),
           );
         }
         // Save first: a setting that can't be kept shouldn't take effect.

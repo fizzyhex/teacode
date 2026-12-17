@@ -12,8 +12,10 @@ import {
   type ReviewerConfig,
   LicensingPreferenceSchema,
   MODEL_NICKNAME_MAX,
+  ENDPOINT_ID_PATTERN,
   OpenAICompatEndpointSchema,
   type DaemonSettingsInfo,
+  type OpenAICompatEndpointInput,
   type LicensingPreference,
   type OpenAICompatEndpoint,
 } from "@teacode/protocol";
@@ -127,15 +129,50 @@ function readRaw(home: string): Record<string, unknown> {
   }
 }
 
-/** Valid entries only, first of each name. */
+/**
+ * An id for an endpoint named `name`: its slug ("Strata Box" -> "strata-box"),
+ * with "-2", "-3"... when `taken` has it.
+ */
+export function endpointIdFromName(name: string, taken: ReadonlySet<string> = new Set()): string {
+  const slug =
+    name
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^[-.]+|[-.]+$/g, "")
+      .slice(0, 40)
+      .replace(/[-.]+$/, "") || "endpoint";
+  const lower = new Set([...taken].map((t) => t.toLowerCase()));
+  if (!lower.has(slug)) return slug;
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`;
+    const id = `${slug.slice(0, 40 - suffix.length)}${suffix}`;
+    if (!lower.has(id)) return id;
+  }
+}
+
+/**
+ * An entry as stored: one without `id` predates ids, when the name was the id
+ * (a name that couldn't be one gets its slug).
+ */
+function withId(item: unknown): unknown {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+  const r = item as Record<string, unknown>;
+  if (typeof r.id === "string" || typeof r.name !== "string") return item;
+  const id = ENDPOINT_ID_PATTERN.test(r.name) ? r.name : endpointIdFromName(r.name);
+  return { id, ...r };
+}
+
+/** Valid entries only, first of each id. */
 function parseEndpoints(raw: unknown): OpenAICompatEndpoint[] {
   if (!Array.isArray(raw)) return [];
   const out: OpenAICompatEndpoint[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    const parsed = OpenAICompatEndpointSchema.safeParse(item);
-    if (!parsed.success || seen.has(parsed.data.name)) continue;
-    seen.add(parsed.data.name);
+    const parsed = OpenAICompatEndpointSchema.safeParse(withId(item));
+    if (!parsed.success || seen.has(parsed.data.id)) continue;
+    seen.add(parsed.data.id);
     const { autostart, ...rest } = parsed.data;
     out.push(autostart ? { ...rest, autostart } : rest);
   }
@@ -260,27 +297,49 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
   if (patch.licensing === null) {
     delete next.licensing;
   }
+  // Endpoints saved before ids get theirs (the name they were known by) whenever the file is saved.
+  if (!patch.endpoints && Array.isArray(next.endpoints)) next.endpoints = next.endpoints.map(withId);
   // `defaultModel: undefined` in the patch clears it (JSON leaves undefined out).
   writePrivateFileAtomic(settingsPath(home), `${JSON.stringify(next, null, 2)}\n`);
   return readSettings(home);
 }
 
 /**
- * The new endpoint list for `settings.set`: an entry without `apiKey` keeps
- * the saved key of the endpoint with the same name; `apiKey: ""` clears it.
- * `autostart` likewise: left out keeps the saved one, `null` clears it.
+ * The new endpoint list for `settings.set`, matched to the saved endpoints by
+ * id: a changed `name` only renames. An entry without `id` is the saved
+ * endpoint of that name (clients from before ids), else a new one whose id is
+ * made from its name, unique among the endpoints and not one of `reserved`
+ * (the built-in servers' ids, which an endpoint would replace). An entry
+ * without `apiKey` keeps the saved key; `apiKey: ""` clears it. `autostart`
+ * likewise: left out keeps the saved one, `null` clears it.
  */
 export function mergeEndpointKeys(
   saved: readonly OpenAICompatEndpoint[],
-  incoming: readonly OpenAICompatEndpoint[],
+  incoming: readonly OpenAICompatEndpointInput[],
+  reserved: readonly string[] = [],
 ): OpenAICompatEndpoint[] {
-  const byName = new Map(saved.map((e) => [e.name, e]));
+  const byId = new Map(saved.map((e) => [e.id, e]));
+  const claimed = new Set(incoming.flatMap((e) => (e.id ? [e.id] : [])));
+  const taken = new Set([...saved.map((e) => e.id), ...claimed, ...reserved]);
+  const ids = incoming.map((e) => {
+    if (e.id) return e.id;
+    const name = e.name.trim();
+    const same = saved.find((s) => !claimed.has(s.id) && s.name === name);
+    if (same) {
+      claimed.add(same.id);
+      return same.id;
+    }
+    const id = endpointIdFromName(name, taken);
+    taken.add(id);
+    return id;
+  });
   return parseEndpoints(
-    incoming.map((e) => {
-      const prev = byName.get(e.name);
+    incoming.map((e, i) => {
+      const id = ids[i]!;
+      const prev = byId.get(id);
       const apiKey = e.apiKey === undefined ? prev?.apiKey : e.apiKey || undefined;
       const autostart = e.autostart === undefined ? prev?.autostart : e.autostart;
-      return { name: e.name, baseUrl: e.baseUrl, ...(apiKey ? { apiKey } : {}), ...(autostart ? { autostart } : {}) };
+      return { id, name: e.name, baseUrl: e.baseUrl, ...(apiKey ? { apiKey } : {}), ...(autostart ? { autostart } : {}) };
     }),
   );
 }
@@ -293,6 +352,7 @@ export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = 
     licensing: s.licensing,
     availableToDevices: s.availableToDevices,
     endpoints: s.endpoints.map((e) => ({
+      id: e.id,
       name: e.name,
       baseUrl: e.baseUrl,
       hasApiKey: Boolean(e.apiKey),

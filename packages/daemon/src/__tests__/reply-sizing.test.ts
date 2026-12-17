@@ -168,7 +168,7 @@ describe("requests to /v1 servers", () => {
     const discovery = new OpenAICompatDiscovery(pi.models, { probeLocal: false, timeoutMs: 1_000 });
     const registry = new ModelRegistry({ enableAgyProbe: false, enableNativeProviders: false, piAdapter: pi, openAICompat: discovery });
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "local", baseUrl: `http://127.0.0.1:${fake.server.port}/v1` }]);
+    await registry.setOpenAICompatEndpoints([{ id: "local", name: "local", baseUrl: `http://127.0.0.1:${fake.server.port}/v1` }]);
     const model = registry.list().find((m) => m.provider === "local")!;
     expect(model).toBeDefined();
     const ask = async (messages: CanonicalMessage[], systemPrompt = "s") => {

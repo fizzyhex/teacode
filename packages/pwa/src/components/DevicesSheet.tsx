@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { AppIconPicker } from "./AppIconPicker.tsx";
+import { checkEndpointName, endpointKey } from "../lib/endpoints.ts";
 import { formatRelativeTime } from "../lib/format.ts";
 import type { PeerInfo } from "../lib/protocol.ts";
 import {
@@ -17,6 +18,7 @@ import {
   peers,
   peersLoading,
   removeOpenAICompatEndpoint,
+  renameOpenAICompatEndpoint,
   revokePairedDevice,
   setAvailableToDevices,
   setMemory,
@@ -168,6 +170,10 @@ export function DevicesSheet() {
   const [epUrl, setEpUrl] = useState("");
   const [epKey, setEpKey] = useState("");
   const [epError, setEpError] = useState<string | null>(null);
+  /** The endpoint being renamed (by id), its name as typed, and what's wrong with it. */
+  const [renamingEp, setRenamingEp] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
 
   // Opened from a device pill: that device's card, marked and in view.
   const focus = devicesFocus.value;
@@ -196,13 +202,14 @@ export function DevicesSheet() {
   };
 
   const handleAddEndpoint = async () => {
-    const name = epName.trim();
+    const checked = checkEndpointName(epName);
     const baseUrl = epUrl.trim();
     const apiKey = epKey.trim();
-    if (!/^[A-Za-z0-9._-]{1,40}$/.test(name)) {
-      setEpError("Name may only use letters, digits, '.', '_' or '-'.");
+    if ("error" in checked) {
+      setEpError(checked.error);
       return;
     }
+    const { name } = checked;
     if (!/^https?:\/\//.test(baseUrl)) {
       setEpError("Enter a valid http:// or https:// URL.");
       return;
@@ -213,6 +220,22 @@ export function DevicesSheet() {
     setEpUrl("");
     setEpKey("");
     setAddingEndpoint(false);
+  };
+
+  const startRename = (id: string, name: string) => {
+    setRenamingEp(id);
+    setRenameValue(name);
+    setRenameError(null);
+  };
+
+  const handleRename = async (id: string, current: string) => {
+    const checked = checkEndpointName(renameValue);
+    if ("error" in checked) {
+      setRenameError(checked.error);
+      return;
+    }
+    setRenamingEp(null);
+    if (checked.name !== current) await renameOpenAICompatEndpoint(id, checked.name);
   };
 
   return (
@@ -566,7 +589,7 @@ export function DevicesSheet() {
                 <input
                   type="text"
                   class="mesh-input"
-                  placeholder="Name (e.g. vllm-local)"
+                  placeholder="Name (e.g. GPU box)"
                   value={epName}
                   onInput={(e) => setEpName((e.target as HTMLInputElement).value)}
                 />
@@ -600,28 +623,70 @@ export function DevicesSheet() {
               <p class="mesh-empty">Add a vLLM, Ollama, LM Studio, or OpenAI-compatible URL.</p>
             ) : (
               <div class="mesh-list">
-                {settings.endpoints.map((ep) => (
-                  <div key={ep.name} class="mesh-card">
-                    <div class="mesh-row">
-                      <Icon name="sparkle" class="icon-sm mesh-ep-icon" />
-                      <div class="mesh-row-copy">
-                        <div class="mesh-row-title-line">
-                          <span class="mesh-row-title">{ep.name}</span>
-                          {ep.hasApiKey && <span class="mesh-pill mesh-pill-green">API key</span>}
-                        </div>
+                {settings.endpoints.map((ep) => {
+                  const id = endpointKey(ep);
+                  if (renamingEp === id) {
+                    return (
+                      <div key={id || ep.name} class="mesh-card mesh-form">
+                        <input
+                          type="text"
+                          class="mesh-input"
+                          aria-label={`New name for ${ep.name}`}
+                          maxLength={40}
+                          value={renameValue}
+                          ref={(el) => el?.focus()}
+                          onInput={(e) => setRenameValue((e.target as HTMLInputElement).value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void handleRename(id, ep.name);
+                          }}
+                        />
                         <div class="mesh-row-sub mesh-mono">{ep.baseUrl}</div>
+                        {renameError && <p class="mesh-error-text">{renameError}</p>}
+                        <div class="mesh-inline-actions mesh-actions-end">
+                          <button type="button" class="mesh-btn mesh-btn-quiet" onClick={() => setRenamingEp(null)}>
+                            Cancel
+                          </button>
+                          <button type="button" class="mesh-btn mesh-btn-primary" onClick={() => void handleRename(id, ep.name)}>
+                            Rename
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        aria-label={`Remove ${ep.name}`}
-                        onClick={() => void removeOpenAICompatEndpoint(ep.name)}
-                      >
-                        <Icon name="trash" class="icon-xs" />
-                      </button>
+                    );
+                  }
+                  return (
+                    <div key={id || ep.name} class="mesh-card">
+                      <div class="mesh-row">
+                        <Icon name="sparkle" class="icon-sm mesh-ep-icon" />
+                        <div class="mesh-row-copy">
+                          <div class="mesh-row-title-line">
+                            <span class="mesh-row-title">{ep.name}</span>
+                            {ep.hasApiKey && <span class="mesh-pill mesh-pill-green">API key</span>}
+                          </div>
+                          <div class="mesh-row-sub mesh-mono">{ep.baseUrl}</div>
+                        </div>
+                        {id && (
+                          <button
+                            type="button"
+                            class="icon-btn"
+                            aria-label={`Rename ${ep.name}`}
+                            title="Rename"
+                            onClick={() => startRename(id, ep.name)}
+                          >
+                            <Icon name="pencil-simple" class="icon-xs" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          class="icon-btn"
+                          aria-label={`Remove ${ep.name}`}
+                          onClick={() => void removeOpenAICompatEndpoint(id)}
+                        >
+                          <Icon name="trash" class="icon-xs" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

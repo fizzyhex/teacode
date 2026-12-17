@@ -11,7 +11,9 @@ import { captureLaunchIcon, takeReinstallFragment } from "../lib/reinstall.ts";
 import { drafts } from "../lib/drafts.ts";
 import { deviceLookup, thisDeviceOf } from "../lib/devices.ts";
 import { setDeviceLabelSource } from "../lib/pills.ts";
+import { setProviderLabelSource } from "../lib/providers.ts";
 import { isEmptySession } from "../lib/empty-session.ts";
+import { endpointEntries, renameEndpoint, withoutEndpoint } from "../lib/endpoints.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
 import {
@@ -201,6 +203,7 @@ export function isSessionAcknowledged(summary: SessionSummary): boolean {
 }
 
 export const models = signal<ModelInfo[]>([]);
+setProviderLabelSource(() => models.value);
 /** Macros and skills for the open session (`$` in the composer). */
 export const macros = signal<MacroInfo[]>([]);
 export const permissions = signal<PermissionRequest[]>([]);
@@ -1373,45 +1376,43 @@ export async function setAvailableToDevices(enabled: boolean): Promise<void> {
   }
 }
 
-export async function addOpenAICompatEndpoint(ep: {
-  name: string;
-  baseUrl: string;
-  apiKey?: string;
-}): Promise<void> {
+/** Saves the endpoint list (`settings.set` replaces it whole); `shown` is what to show until the daemon answers. */
+async function saveEndpoints(
+  shown: DaemonSettingsInfo["endpoints"],
+  entries: ReturnType<typeof endpointEntries>,
+  failure: string,
+): Promise<boolean> {
   const before = daemonSettings.value;
-  const kept = before.endpoints.filter((e) => e.name !== ep.name);
-  const nextInfo = [...kept, { name: ep.name, baseUrl: ep.baseUrl, hasApiKey: Boolean(ep.apiKey) }];
-  daemonSettings.value = { ...before, endpoints: nextInfo };
-  if (isDemoMesh()) {
-    showToast(`Added ${ep.name}`);
-    return;
-  }
+  daemonSettings.value = { ...before, endpoints: shown };
+  if (isDemoMesh()) return true;
   try {
-    const payload = [
-      ...kept.map((e) => ({ name: e.name, baseUrl: e.baseUrl })),
-      { name: ep.name, baseUrl: ep.baseUrl, ...(ep.apiKey ? { apiKey: ep.apiKey } : {}) },
-    ];
-    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { endpoints: payload });
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { endpoints: entries });
     if (res) daemonSettings.value = res;
+    return true;
   } catch (err) {
     daemonSettings.value = before;
-    showToast(err instanceof Error ? err.message : "Could not save endpoint.");
+    showToast(err instanceof Error ? err.message : failure);
+    return false;
   }
 }
 
-export async function removeOpenAICompatEndpoint(name: string): Promise<void> {
-  const before = daemonSettings.value;
-  const kept = before.endpoints.filter((e) => e.name !== name);
-  daemonSettings.value = { ...before, endpoints: kept };
-  if (isDemoMesh()) return;
-  try {
-    const payload = kept.map((e) => ({ name: e.name, baseUrl: e.baseUrl }));
-    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { endpoints: payload });
-    if (res) daemonSettings.value = res;
-  } catch (err) {
-    daemonSettings.value = before;
-    showToast(err instanceof Error ? err.message : "Could not remove endpoint.");
-  }
+/** Adds an endpoint; the daemon gives it an id made from its name. */
+export async function addOpenAICompatEndpoint(ep: { name: string; baseUrl: string; apiKey?: string }): Promise<void> {
+  const list = daemonSettings.value.endpoints;
+  const shown = [...list, { id: "", name: ep.name, baseUrl: ep.baseUrl, hasApiKey: Boolean(ep.apiKey) }];
+  const entries = [...endpointEntries(list), { name: ep.name, baseUrl: ep.baseUrl, ...(ep.apiKey ? { apiKey: ep.apiKey } : {}) }];
+  if ((await saveEndpoints(shown, entries, "Could not save endpoint.")) && isDemoMesh()) showToast(`Added ${ep.name}`);
+}
+
+/** Renames an endpoint: only the name people see changes; its models and sessions stay as they are. */
+export async function renameOpenAICompatEndpoint(id: string, name: string): Promise<void> {
+  const next = renameEndpoint(daemonSettings.value.endpoints, id, name);
+  await saveEndpoints(next, endpointEntries(next), "Could not rename endpoint.");
+}
+
+export async function removeOpenAICompatEndpoint(id: string): Promise<void> {
+  const next = withoutEndpoint(daemonSettings.value.endpoints, id);
+  await saveEndpoints(next, endpointEntries(next), "Could not remove endpoint.");
 }
 
 export async function loadMcpServers(refresh = false): Promise<void> {

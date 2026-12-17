@@ -1199,7 +1199,7 @@ impl TeaCodeApp {
         let git_input = cx.new(|cx| TextInput::new("Filter branches, or name a new one…", false, cx));
         let rename_device_input = cx.new(|cx| TextInput::new("Device name", false, cx).with_field_height());
         let link_code_input = cx.new(|cx| TextInput::new("Pairing code (XXXX-XXXX)", false, cx).with_field_height());
-        let endpoint_name_input = cx.new(|cx| TextInput::new("Name (e.g. vllm-local)", false, cx).with_field_height());
+        let endpoint_name_input = cx.new(|cx| TextInput::new("Name (e.g. GPU box)", false, cx).with_field_height());
         let endpoint_url_input = cx.new(|cx| TextInput::new("Base URL (http://127.0.0.1:8000/v1)", false, cx).with_field_height());
         let endpoint_key_input = cx.new(|cx| TextInput::new("API key (optional)", false, cx).with_field_height());
         let mcp_name_input = cx.new(|cx| TextInput::new("Server name (e.g. blender)", false, cx).with_field_height());
@@ -1221,7 +1221,13 @@ impl TeaCodeApp {
         .detach();
 
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
-            TextInputEvent::Submit(_) => this.commit_rename_device(cx),
+            TextInputEvent::Submit(_) => {
+                if this.devices_ui.renaming_endpoint.is_some() {
+                    this.commit_rename_endpoint(cx)
+                } else {
+                    this.commit_rename_device(cx)
+                }
+            }
             _ => {}
         })
         .detach();
@@ -1739,6 +1745,8 @@ impl TeaCodeApp {
         if self.devices_ui.open && key == "escape" {
             if self.devices_ui.renaming_id.is_some() {
                 self.cancel_rename_device(cx);
+            } else if self.devices_ui.renaming_endpoint.is_some() {
+                self.cancel_rename_endpoint(cx);
             } else if self.devices_ui.confirm_revoke_id.is_some() {
                 self.devices_ui.confirm_revoke_id = None;
                 cx.notify();

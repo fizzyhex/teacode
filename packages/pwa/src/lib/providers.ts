@@ -1,6 +1,8 @@
 // Provider metadata (labels, logo asset keys, and brand CSS tokens), mirroring
 // `crates/teacode-ui/src/app/providers.rs` and `packages/daemon/src/providers/catalog.ts`.
 
+import type { ModelInfo } from "./protocol.ts";
+
 export interface ProviderMeta {
   /** Human-readable provider label (e.g. "Claude Code", "OpenAI"). */
   label: string;
@@ -99,8 +101,20 @@ function unwrapProviderKey(providerId: string): string {
   return inner;
 }
 
-/** Display label for a provider id, matching desktop `provider_label`. */
+/** The models the daemon listed, for the names servers give their sources (`ModelInfo.providerLabel`). */
+let modelSource: () => readonly Pick<ModelInfo, "provider" | "providerLabel">[] = () => [];
+
+export function setProviderLabelSource(source: () => readonly Pick<ModelInfo, "provider" | "providerLabel">[]): void {
+  modelSource = source;
+}
+
+/**
+ * Display label for a provider id, matching desktop `provider_label`: the name
+ * its server gives it (an owner's endpoint is named in Devices), else the catalog's.
+ */
 export function providerLabel(providerId: string): string {
+  const named = modelSource().find((m) => m.providerLabel && m.provider === providerId)?.providerLabel;
+  if (named) return named;
   const key = unwrapProviderKey(providerId);
   return CATALOG[key]?.label ?? capitalize(key);
 }

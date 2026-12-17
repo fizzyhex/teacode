@@ -196,8 +196,17 @@ impl TeaCodeApp {
         self.provider_ui.providers.iter().find(|p| p.id == id)
     }
 
-    /// Display name for a provider id (catalog name, else the id upper-cased).
+    /// Display name for a provider id: the name its server gives it (an owner's
+    /// endpoint is named in Devices), else the catalog's, else the id upper-cased.
     pub(super) fn provider_label(&self, id: &str) -> String {
+        if let Some(label) = self
+            .models
+            .iter()
+            .find(|m| m.provider == id && m.provider_label.is_some())
+            .and_then(|m| m.provider_label.clone())
+        {
+            return label;
+        }
         match self.provider_info(id) {
             Some(p) => p.display_name.clone(),
             None => match id.to_ascii_lowercase().as_str() {

@@ -83,11 +83,11 @@ async function modelChoices(ctx: AutocompleteContext, query: string, models: rea
   return ordered
     .filter((m) =>
       !q ||
-      [m.displayName, m.nickname ?? "", m.id, m.provider, m.agentAlias, m.device?.name ?? ""].some((s) => s.toLowerCase().includes(q)),
+      [m.displayName, m.nickname ?? "", m.id, m.provider, m.providerLabel ?? "", m.agentAlias, m.device?.name ?? ""].some((s) => s.toLowerCase().includes(q)),
     )
     .filter((m) => modelKey(m).length <= MAX_CHARS)
     .slice(0, MAX_CHOICES)
-    .map((m) => ({ name: clip(m.device ? `${modelName(m)} on ${m.device.name}` : `${modelName(m)} (${m.provider})`), value: modelKey(m) }));
+    .map((m) => ({ name: clip(m.device ? `${modelName(m)} on ${m.device.name}` : `${modelName(m)} (${m.providerLabel ?? m.provider})`), value: modelKey(m) }));
 }
 
 function effortChoices(ctx: AutocompleteContext, query: string): APIApplicationCommandOptionChoice[] {

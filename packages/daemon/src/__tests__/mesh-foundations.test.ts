@@ -349,7 +349,7 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
       endpoints: [{ name: "box-vllm", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-secret" }],
     });
     expect(set.availableToDevices).toBe(true);
-    expect(set.endpoints).toEqual([{ name: "box-vllm", baseUrl: "http://127.0.0.1:9/v1", hasApiKey: true }]);
+    expect(set.endpoints).toEqual([{ id: "box-vllm", name: "box-vllm", baseUrl: "http://127.0.0.1:9/v1", hasApiKey: true }]);
     expect(JSON.stringify(set)).not.toContain("sk-secret");
     const ev = await o.waitForEvent((e) => e.type === "settings.updated");
     expect(JSON.stringify(ev)).not.toContain("sk-secret");
@@ -366,7 +366,23 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
     expect(saved.endpoints[0].apiKey).toBeUndefined();
     expect(saved.availableToDevices).toBe(true);
 
-    expect(await rpcErrorCode(o.call("settings.set", { endpoints: [{ name: "bad name!", baseUrl: "x" }] }))).toBe(-32602);
+    // The name is only a label: renaming keeps the id; a new one gets an id made from its name.
+    const renamed = await o.call<DaemonSettingsInfo>("settings.set", {
+      endpoints: [
+        { id: "box-vllm", name: "Box (vLLM)", baseUrl: "http://127.0.0.1:9/v1" },
+        { name: "Lab Box", baseUrl: "http://127.0.0.1:10/v1" },
+      ],
+    });
+    expect(renamed.endpoints.map((e) => [e.id, e.name])).toEqual([
+      ["box-vllm", "Box (vLLM)"],
+      ["lab-box", "Lab Box"],
+    ]);
+
+    expect(await rpcErrorCode(o.call("settings.set", { endpoints: [{ name: "ok", baseUrl: "x" }] }))).toBe(-32602);
+    expect(await rpcErrorCode(o.call("settings.set", { endpoints: [{ name: "  ", baseUrl: "http://127.0.0.1:9/v1" }] }))).toBe(-32602);
+    expect(
+      await rpcErrorCode(o.call("settings.set", { endpoints: [{ id: "bad id!", name: "ok", baseUrl: "http://127.0.0.1:9/v1" }] })),
+    ).toBe(-32602);
   });
 });
 

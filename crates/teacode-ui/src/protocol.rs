@@ -212,7 +212,8 @@ pub struct McpServerInfo {
 // ---- Daemon settings ------------------------------------------------------------
 
 /// What starts a local model server at sign-in (settings.json), so the daemon
-/// can offer a tip to turn it on. `kind`: "scheduled-task" or "systemd-user".
+/// can offer a tip to turn it on. `kind`: "scheduled-task", "systemd-user",
+/// "startup-shortcut" or "run-key".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EndpointAutostart {
@@ -223,12 +224,28 @@ pub struct EndpointAutostart {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAICompatEndpointInfo {
+    /// The provider id of its models; it never changes. Empty from a daemon older than ids
+    /// (whose `name` is the id) and on a row just added, until the daemon answers.
+    #[serde(default)]
+    pub id: String,
+    /// What people see; renaming changes only this.
     pub name: String,
     pub base_url: String,
     #[serde(default)]
     pub has_api_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart: Option<EndpointAutostart>,
+}
+
+impl OpenAICompatEndpointInfo {
+    /// What identifies it: its id, or (from an older daemon) its name.
+    pub fn key(&self) -> &str {
+        if self.id.is_empty() {
+            &self.name
+        } else {
+            &self.id
+        }
+    }
 }
 
 // ---- Tips: decisions left for the owner (`tips.list`, `tips.updated`) -----------
@@ -481,6 +498,10 @@ pub struct ModelInfo {
     pub placeholder: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// The name an OpenAI-compatible server gives the model's source ("Ollama", or the
+    /// name the owner gave an endpoint), where the provider id has none of its own.
+    #[serde(default)]
+    pub provider_label: Option<String>,
     /// The linked device the model lives on; `None` for this daemon's own.
     #[serde(default)]
     pub device: Option<DeviceRef>,

@@ -541,7 +541,7 @@ export class DiscordCommands {
     const modelOptions: APISelectMenuOption[] = ordered.map((m) => ({
       label: modelName(m).slice(0, 100),
       value: modelKey(m),
-      description: (m.device ? m.device.name : m.provider).slice(0, 100),
+      description: (m.device ? m.device.name : (m.providerLabel ?? m.provider)).slice(0, 100),
       ...(form.model && modelKey(m) === modelKey(form.model) ? { default: true } : {}),
     }));
     const levels = form.model ? effortLevels(form.model) : [...EFFORT_LEVELS];

@@ -272,11 +272,24 @@ describe("registry integration", () => {
         if (e.type === "models.updated") resolve();
       }),
     );
-    await registry.setOpenAICompatEndpoints([{ name: "box", baseUrl: `http://127.0.0.1:${fake.server.port}` }]);
+    await registry.setOpenAICompatEndpoints([{ id: "box", name: "box", baseUrl: `http://127.0.0.1:${fake.server.port}` }]);
     await updated;
     const box = registry.list().filter((m) => m.provider === "box");
     expect(box.length).toBe(2);
     expect(box[0]!.agentAlias).toBe("Box");
+
+    // Renaming only changes what people see: same provider id, new alias and description.
+    const renamed = new Promise<void>((resolve) =>
+      registry.onEvent((e) => {
+        if (e.type === "models.updated") resolve();
+      }),
+    );
+    await registry.setOpenAICompatEndpoints([{ id: "box", name: "GPU box", baseUrl: `http://127.0.0.1:${fake.server.port}` }]);
+    await renamed;
+    const again = registry.list().filter((m) => m.provider === "box");
+    expect(again.length).toBe(2);
+    expect(again[0]!.agentAlias).toBe("GPUBox");
+    expect(again[0]!.description).toStartWith("GPU box at ");
 
     await registry.setOpenAICompatEndpoints([]);
     expect(registry.list().some((m) => m.provider === "box")).toBe(false);
@@ -807,7 +820,7 @@ describe("llama.cpp-style servers (/props)", () => {
     const discovery = new OpenAICompatDiscovery(pi.models, { probeLocal: false, timeoutMs: 1_000 });
     const registry = new ModelRegistry({ enableAgyProbe: false, enableNativeProviders: false, piAdapter: pi, openAICompat: discovery });
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: `http://127.0.0.1:${fakeProps.server.port}/v1` }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: `http://127.0.0.1:${fakeProps.server.port}/v1` }]);
     const model = registry.list().find((m) => m.provider === "strata" && m.id === id)!;
     return { registry, model, seen: fakeProps.seen };
   }

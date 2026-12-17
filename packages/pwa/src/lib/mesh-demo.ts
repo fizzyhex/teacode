@@ -40,12 +40,14 @@ export const DEMO_SETTINGS: DaemonSettingsInfo = {
   availableToDevices: true,
   endpoints: [
     {
-      name: "ollama-local",
+      id: "ollama-local",
+      name: "Ollama (local)",
       baseUrl: "http://127.0.0.1:11434/v1",
       hasApiKey: false,
     },
     {
-      name: "vllm-lab",
+      id: "vllm-lab",
+      name: "vLLM lab",
       baseUrl: "http://127.0.0.1:8000/v1",
       hasApiKey: true,
     },

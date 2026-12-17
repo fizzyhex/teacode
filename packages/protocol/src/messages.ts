@@ -179,6 +179,12 @@ export const ModelInfoSchema = z.object({
   placeholder: z.boolean().optional(),
   description: z.string().optional(),
   /**
+   * What to call the model's source where the provider id has no name of its own:
+   * an OpenAI-compatible server's ("Ollama", or the name the owner gave an endpoint).
+   * Absent: clients name the provider from its id.
+   */
+  providerLabel: z.string().optional(),
+  /**
    * The linked device the model lives on; absent for this daemon's own models.
    * Remote rows use `provider = "remote:<deviceId>:<peerProvider>"` and transport "remote".
    */
@@ -1438,19 +1444,41 @@ export type McpCallResult = z.infer<typeof McpCallResultSchema>;
 /**
  * What starts a local model server at sign-in, so teacode can offer to turn it
  * on (a tip) when the server answers but wouldn't come back after a restart.
- *  - scheduled-task: a Windows Task Scheduler task, `name` as schtasks takes it ("\strata-gsq")
- *  - systemd-user:   a systemd user unit ("llama-server.service")
+ *  - scheduled-task:   a Windows Task Scheduler task, `name` as schtasks takes it ("\strata-gsq")
+ *  - systemd-user:     a systemd user unit ("llama-server.service")
+ *  - startup-shortcut: a shortcut in the Windows Startup folder, by file name ("Ollama.lnk")
+ *  - run-key:          a value under HKCU\Software\Microsoft\Windows\CurrentVersion\Run, by name
+ * The last two are off when Task Manager's Startup apps has them disabled; turning them on
+ * clears that. The shortcut or value itself must exist.
  */
 export const EndpointAutostartSchema = z.object({
-  kind: z.enum(["scheduled-task", "systemd-user"]),
+  kind: z.enum(["scheduled-task", "systemd-user", "startup-shortcut", "run-key"]),
   name: z.string().regex(/^[\\/A-Za-z0-9 ._@-]{1,128}$/, "Use letters, digits, spaces and \\ / . _ @ -"),
 });
 export type EndpointAutostart = z.infer<typeof EndpointAutostartSchema>;
 
+/** An endpoint's id: letters, digits, `.`, `_`, `-`, up to 40. */
+export const ENDPOINT_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
+export const ENDPOINT_NAME_MAX = 40;
+
+/** An endpoint's display name: one trimmed line of 1-40 characters. */
+export const EndpointNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Enter a name")
+  .max(ENDPOINT_NAME_MAX, `At most ${ENDPOINT_NAME_MAX} characters`)
+  .regex(/^[^\p{Cc}]*$/u, "No control characters");
+
 /** An OpenAI-compatible endpoint the owner added by hand (vLLM, a proxy, a remote Ollama...). */
 export const OpenAICompatEndpointSchema = z.object({
-  /** Becomes the provider id of its models; letters, digits, `.`, `_`, `-`. */
-  name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/, "Use letters, digits, '.', '_' or '-'"),
+  /**
+   * The provider id of its models (sessions and model keys refer to it), so it never
+   * changes. Made from the name when the endpoint is added; an older entry without
+   * one uses its name (which was the id then).
+   */
+  id: z.string().regex(ENDPOINT_ID_PATTERN, "Use letters, digits, '.', '_' or '-'"),
+  /** What people see: the model picker's source, the @mention alias, tips, Discord. Renaming keeps the id. */
+  name: EndpointNameSchema,
   /** Base URL including `/v1`, e.g. "http://127.0.0.1:8000/v1" (a missing `/v1` is added). */
   baseUrl: z.string().url(),
   apiKey: z.string().optional(),
@@ -1461,6 +1489,15 @@ export const OpenAICompatEndpointSchema = z.object({
   autostart: EndpointAutostartSchema.nullish(),
 });
 export type OpenAICompatEndpoint = z.infer<typeof OpenAICompatEndpointSchema>;
+
+/**
+ * An endpoint in `settings.set`: without `id` it is the saved endpoint of that name,
+ * or a new one whose id the daemon makes from the name.
+ */
+export const OpenAICompatEndpointInputSchema = OpenAICompatEndpointSchema.extend({
+  id: OpenAICompatEndpointSchema.shape.id.optional(),
+});
+export type OpenAICompatEndpointInput = z.infer<typeof OpenAICompatEndpointInputSchema>;
 
 /** An endpoint as clients see it: the key never leaves the daemon. */
 export const OpenAICompatEndpointInfoSchema = OpenAICompatEndpointSchema.omit({ apiKey: true }).extend({
@@ -2277,13 +2314,15 @@ export const RpcMethods = {
   "settings.get": z.object({}),
   /**
    * Change some settings. Result: DaemonSettingsInfo (also broadcast as `settings.updated`).
-   * `endpoints` replaces the whole list; an entry without `apiKey` keeps the saved key of the
-   * endpoint with the same name, and `apiKey: ""` clears it.
+   * `endpoints` replaces the whole list, matched to the saved ones by `id` (a changed `name`
+   * renames; an entry without `id` is the saved one of that name, else a new endpoint whose id
+   * the daemon makes from its name). An entry without `apiKey` keeps the saved key, and
+   * `apiKey: ""` clears it.
    */
   "settings.set": z.object({
     availableToDevices: z.boolean().optional(),
     pushIdleMinutes: z.number().int().min(1).max(240).optional(),
-    endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
+    endpoints: z.array(OpenAICompatEndpointInputSchema).max(32).optional(),
     appIcon: AppIconSchema.optional(),
     memory: z.boolean().optional(),
   }),

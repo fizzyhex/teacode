@@ -72,6 +72,9 @@ pub(super) struct DevicesUiState {
     pub endpoint_url_input: Entity<TextInput>,
     pub endpoint_key_input: Entity<TextInput>,
     pub endpoint_error: Option<String>,
+    /// The endpoint being renamed (its id), in `rename_input`, and what's wrong with the name typed.
+    pub renaming_endpoint: Option<String>,
+    pub endpoint_rename_error: Option<String>,
     /// The App icon picker is expanded.
     pub app_icon_open: bool,
     /// The form its grid shows, once picked (else the icon's own): a form the icon lacks only shows the variants that have it.
@@ -123,6 +126,8 @@ impl DevicesUiState {
             endpoint_url_input,
             endpoint_key_input,
             endpoint_error: None,
+            renaming_endpoint: None,
+            endpoint_rename_error: None,
             app_icon_open: false,
             app_icon_view: None,
         }
@@ -144,6 +149,35 @@ pub(super) struct DevicesSheetSnapshot {
     pub endpoint_error: Option<String>,
     /// The App icon picker is expanded.
     pub app_icon_open: bool,
+}
+
+/// An endpoint's display name as the daemon keeps it: trimmed, 1-40 characters, no control characters.
+pub(super) fn check_endpoint_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Enter a name.");
+    }
+    if name.chars().count() > 40 {
+        return Err("Keep the name to 40 characters.");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("The name can't have control characters.");
+    }
+    Ok(name.to_string())
+}
+
+/// The endpoints as `settings.set` entries: by id (an older daemon's, by name), without keys,
+/// so each keeps its saved key and autostart. A row not saved yet goes without an id.
+pub(super) fn endpoint_entries(list: &[OpenAICompatEndpointInfo]) -> Vec<Value> {
+    list.iter()
+        .map(|e| {
+            let mut v = json!({ "name": e.name, "baseUrl": e.base_url });
+            if !e.id.is_empty() {
+                v["id"] = json!(e.id);
+            }
+            v
+        })
+        .collect()
 }
 
 fn device_icon(kind: ClientKind) -> Icon {
@@ -842,13 +876,7 @@ impl TeaCodeApp {
     }
 
     pub(super) fn submit_add_endpoint(&mut self, cx: &mut Context<Self>) {
-        let name = self
-            .devices_ui
-            .endpoint_name_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let raw_name = self.devices_ui.endpoint_name_input.read(cx).value().to_string();
         let base_url = self
             .devices_ui
             .endpoint_url_input
@@ -864,16 +892,14 @@ impl TeaCodeApp {
             .trim()
             .to_string();
 
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            self.devices_ui.endpoint_error =
-                Some("Name may only use letters, digits, '.', '_' or '-'.".into());
-            cx.notify();
-            return;
-        }
+        let name = match check_endpoint_name(&raw_name) {
+            Ok(name) => name,
+            Err(err) => {
+                self.devices_ui.endpoint_error = Some(err.into());
+                cx.notify();
+                return;
+            }
+        };
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             self.devices_ui.endpoint_error = Some("Enter a valid http:// or https:// URL.".into());
             cx.notify();
@@ -881,36 +907,22 @@ impl TeaCodeApp {
         }
         self.devices_ui.endpoint_error = None;
 
-        // Build full replacement list (omitting apiKey for existing entries keeps their saved key).
-        let mut payload: Vec<Value> = self
-            .devices_ui
-            .settings
-            .endpoints
-            .iter()
-            .filter(|e| e.name != name)
-            .map(|e| json!({ "name": e.name, "baseUrl": e.base_url }))
-            .collect();
+        // The whole list, the saved ones by id (their keys stay); the new one without an id: the daemon makes one from its name.
+        let mut payload = endpoint_entries(&self.devices_ui.settings.endpoints);
         let mut added = json!({ "name": name, "baseUrl": base_url });
         if !api_key.is_empty() {
             added["apiKey"] = json!(api_key);
         }
         payload.push(added);
 
-        self.devices_ui.settings.endpoints.retain(|e| e.name != name);
         self.devices_ui.settings.endpoints.push(OpenAICompatEndpointInfo {
+            id: String::new(),
             name,
             base_url,
             has_api_key: !api_key.is_empty(),
             autostart: None,
         });
-
-        if !mesh_demo::is_demo_mesh() {
-            self.client.call(
-                "settings.set",
-                "settings.set",
-                json!({ "endpoints": payload }),
-            );
-        }
+        self.save_endpoints(payload);
 
         self.devices_ui
             .endpoint_name_input
@@ -925,22 +937,76 @@ impl TeaCodeApp {
         cx.notify();
     }
 
-    pub(super) fn remove_endpoint(&mut self, name: String, cx: &mut Context<Self>) {
-        self.devices_ui.settings.endpoints.retain(|e| e.name != name);
+    /// `settings.set` replaces the whole list; the answer (and `settings.updated`) brings the saved one.
+    fn save_endpoints(&mut self, payload: Vec<Value>) {
         if !mesh_demo::is_demo_mesh() {
-            let payload: Vec<Value> = self
-                .devices_ui
-                .settings
-                .endpoints
-                .iter()
-                .map(|e| json!({ "name": e.name, "baseUrl": e.base_url }))
-                .collect();
             self.client.call(
                 "settings.set",
                 "settings.set",
                 json!({ "endpoints": payload }),
             );
         }
+    }
+
+    pub(super) fn remove_endpoint(&mut self, id: String, cx: &mut Context<Self>) {
+        self.devices_ui.settings.endpoints.retain(|e| e.key() != id);
+        let payload = endpoint_entries(&self.devices_ui.settings.endpoints);
+        self.save_endpoints(payload);
+        cx.notify();
+    }
+
+    pub(super) fn start_rename_endpoint(
+        &mut self,
+        id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One rename at a time: the device rename shares the input.
+        self.devices_ui.renaming_id = None;
+        self.devices_ui.confirm_revoke_id = None;
+        self.devices_ui.renaming_endpoint = Some(id);
+        self.devices_ui.endpoint_rename_error = None;
+        self.devices_ui.rename_input.update(cx, |i, cx| {
+            i.set_value(&current_name, cx);
+            i.select_all(cx);
+        });
+        let h = self.devices_ui.rename_input.read(cx).focus_handle.clone();
+        h.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Only the name people see changes: the id, and so its models and sessions, stay.
+    pub(super) fn commit_rename_endpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.devices_ui.renaming_endpoint.clone() else {
+            return;
+        };
+        let raw = self.devices_ui.rename_input.read(cx).value().to_string();
+        let name = match check_endpoint_name(&raw) {
+            Ok(name) => name,
+            Err(err) => {
+                self.devices_ui.endpoint_rename_error = Some(err.into());
+                cx.notify();
+                return;
+            }
+        };
+        self.devices_ui.renaming_endpoint = None;
+        self.devices_ui.endpoint_rename_error = None;
+        let Some(ep) = self.devices_ui.settings.endpoints.iter_mut().find(|e| e.key() == id) else {
+            cx.notify();
+            return;
+        };
+        if ep.name != name {
+            ep.name = name;
+            let payload = endpoint_entries(&self.devices_ui.settings.endpoints);
+            self.save_endpoints(payload);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename_endpoint(&mut self, cx: &mut Context<Self>) {
+        self.devices_ui.renaming_endpoint = None;
+        self.devices_ui.endpoint_rename_error = None;
         cx.notify();
     }
 
@@ -994,6 +1060,7 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) {
         self.devices_ui.confirm_revoke_id = None;
+        self.devices_ui.renaming_endpoint = None;
         self.devices_ui.renaming_id = Some(id);
         self.devices_ui.rename_input.update(cx, |i, cx| {
             i.set_value(&current_name, cx);
@@ -2511,9 +2578,120 @@ impl TeaCodeApp {
             .endpoints
             .iter()
             .map(|ep| {
-                let ep_name = ep.name.clone();
+                let ep_id = ep.key().to_string();
+                let is_renaming =
+                    live && self.devices_ui.renaming_endpoint.as_deref() == Some(ep_id.as_str());
+                let rename_id = ep_id.clone();
+                let rename_name = ep.name.clone();
+                let remove_id = ep_id.clone();
+                let title: AnyElement = if is_renaming {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(self.devices_ui.rename_input.clone())
+                        .when_some(self.devices_ui.endpoint_rename_error.clone(), |d, err| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(colors::ACCENT_RED())
+                                    .child(err),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(ep.name.clone()),
+                        )
+                        .when(ep.has_api_key, |d| {
+                            d.child(pill("API key".into(), colors::ACCENT_GREEN()))
+                        })
+                        .into_any_element()
+                };
+                let controls: AnyElement = if is_renaming {
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            inline_action(
+                                SharedString::from(format!("{id_pfx}-ep-rcancel-{ep_id}")),
+                                "Cancel",
+                                ActionTone::Quiet,
+                            )
+                            .on_click(
+                                cx.listener(|this, _ev, _w, cx| this.cancel_rename_endpoint(cx)),
+                            ),
+                        )
+                        .child(
+                            inline_action(
+                                SharedString::from(format!("{id_pfx}-ep-save-{ep_id}")),
+                                "Save",
+                                ActionTone::Primary,
+                            )
+                            .on_click(
+                                cx.listener(|this, _ev, _w, cx| this.commit_rename_endpoint(cx)),
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        // A row the daemon hasn't saved yet has no id to rename by.
+                        .when(live && !ep.id.is_empty(), |d| {
+                            d.child(
+                                row_icon_button(
+                                    SharedString::from(format!("{id_pfx}-ep-ren-{ep_id}")),
+                                    Icon::PencilSimple,
+                                    colors::TEXT_SECONDARY(),
+                                    false,
+                                )
+                                .tooltip(tooltip("Rename", None))
+                                .on_click(cx.listener(
+                                    move |this, _ev, window, cx| {
+                                        this.start_rename_endpoint(
+                                            rename_id.clone(),
+                                            rename_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            row_icon_button(
+                                SharedString::from(format!("{id_pfx}-ep-rm-{ep_id}")),
+                                Icon::Trash,
+                                colors::TEXT_MUTED(),
+                                true,
+                            )
+                            .when(live, |d| {
+                                d.tooltip(tooltip("Remove endpoint", None)).on_click(
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        this.remove_endpoint(remove_id.clone(), cx);
+                                    }),
+                                )
+                            }),
+                        )
+                        .into_any_element()
+                };
                 div()
-                    .id(SharedString::from(format!("{id_pfx}-ep-{}", ep.name)))
+                    .id(SharedString::from(format!("{id_pfx}-ep-{ep_id}")))
                     .w_full()
                     .px(px(10.0))
                     .py(px(7.0))
@@ -2532,22 +2710,7 @@ impl TeaCodeApp {
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .child(ep.name.clone()),
-                                    )
-                                    .when(ep.has_api_key, |d| {
-                                        d.child(pill("API key".into(), colors::ACCENT_GREEN()))
-                                    }),
-                            )
+                            .child(title)
                             .child(
                                 div()
                                     .min_w_0()
@@ -2558,21 +2721,7 @@ impl TeaCodeApp {
                                     .child(ep.base_url.clone()),
                             ),
                     )
-                    .child(
-                        row_icon_button(
-                            SharedString::from(format!("{id_pfx}-ep-rm-{}", ep.name)),
-                            Icon::Trash,
-                            colors::TEXT_MUTED(),
-                            true,
-                        )
-                        .when(live, |d| {
-                            d.tooltip(tooltip("Remove endpoint", None)).on_click(
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    this.remove_endpoint(ep_name.clone(), cx);
-                                }),
-                            )
-                        }),
-                    )
+                    .child(controls)
                     .into_any_element()
             })
             .collect();
@@ -2708,6 +2857,30 @@ impl TeaCodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoints_save_by_id_and_names_are_labels() {
+        let list: Vec<OpenAICompatEndpointInfo> = serde_json::from_value(json!([
+            { "id": "strata", "name": "Strata (GPU box)", "baseUrl": "http://127.0.0.1:8080/v1", "hasApiKey": true },
+            // From a daemon older than ids: the name is the id.
+            { "name": "lab", "baseUrl": "http://10.0.0.2:8000/v1" },
+        ]))
+        .unwrap();
+        assert_eq!(list[0].key(), "strata");
+        assert_eq!(list[1].key(), "lab");
+        assert_eq!(
+            endpoint_entries(&list),
+            vec![
+                json!({ "id": "strata", "name": "Strata (GPU box)", "baseUrl": "http://127.0.0.1:8080/v1" }),
+                json!({ "name": "lab", "baseUrl": "http://10.0.0.2:8000/v1" }),
+            ]
+        );
+        assert_eq!(check_endpoint_name("  My box (vLLM) "), Ok("My box (vLLM)".to_string()));
+        assert!(check_endpoint_name("   ").is_err());
+        assert!(check_endpoint_name(&"x".repeat(41)).is_err());
+        assert!(check_endpoint_name("a\tb").is_err());
+        assert!(check_endpoint_name(&"é".repeat(40)).is_ok());
+    }
 
     #[test]
     fn pairing_warning_matches_spec_verbatim() {

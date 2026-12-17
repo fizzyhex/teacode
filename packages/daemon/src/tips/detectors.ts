@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { EndpointAutostart, OpenAICompatEndpoint } from "@teacode/protocol";
-import { normalizeBaseUrl } from "../models/openai-compat.ts";
+import { LOCAL_OPENAI_SERVERS, normalizeBaseUrl, type LocalServerKind, type OpenAICompatSource } from "../models/openai-compat.ts";
 import { compareVersions, readVersion } from "../providers/platform.ts";
 import { shellQuote } from "./command.ts";
 import type { TipCandidate, TipDetector } from "./tip-service.ts";
@@ -7,18 +9,29 @@ import type { TipCandidate, TipDetector } from "./tip-service.ts";
 /**
  * Built-in tip detectors.
  *
- * autostart: a model server the owner added in settings.json answers now, but
- * what starts it at sign-in (the endpoint's `autostart`) is turned off. The
- * tip turns it on. Endpoints say what starts them, e.g.
- *   { "name": "strata", "baseUrl": "http://127.0.0.1:8080/v1",
+ * autostart: a model server answers now, but what starts it at sign-in is
+ * turned off. The tip turns it on. The owner's endpoints in settings.json say
+ * what starts them, e.g.
+ *   { "id": "strata", "name": "Strata", "baseUrl": "http://127.0.0.1:8080/v1",
  *     "autostart": { "kind": "scheduled-task", "name": "\\strata-gsq" } }
+ * The built-in local servers (LOCAL_OPENAI_SERVERS) are covered where the
+ * runtime itself installs a start-at-sign-in that can be turned off and on
+ * without admin rights (see builtinAutostart).
  */
+
+/** What an autostart check may look at. */
+export interface AutostartHost {
+  exec: Exec;
+  /** Whether a file exists. */
+  exists(path: string): boolean;
+  env: Record<string, string | undefined>;
+}
 
 /** How a kind of autostart is checked and turned on. */
 interface AutostartKind {
   platforms: readonly string[];
   /** true: on; false: off; null: can't tell (missing, no permission): no tip. */
-  enabled(name: string, exec: Exec): Promise<boolean | null>;
+  enabled(name: string, host: AutostartHost): Promise<boolean | null>;
   enable(name: string): string[];
 }
 
@@ -50,10 +63,61 @@ export function scheduledTaskEnabled(xml: string): boolean | null {
   return !(settings && /<Enabled>\s*false\s*<\/Enabled>/i.test(settings[1]!));
 }
 
+const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/** Where Task Manager's Startup apps keeps "Disabled" for the Startup folder's shortcuts and the Run values. */
+const APPROVED_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved";
+/** What Task Manager writes when an item is enabled. */
+const APPROVED_ON = "020000000000000000000000";
+
+/** The values `reg query` lists: name, type, data (fields are separated by four spaces). */
+export function parseRegValues(output: string): Array<{ name: string; type: string; data: string }> {
+  const out: Array<{ name: string; type: string; data: string }> = [];
+  for (const line of output.split(/\r?\n/)) {
+    const m = /^ {4}(.+?) {4}(REG_[A-Z_]+)(?: {4}(.*))?$/.exec(line);
+    if (m) out.push({ name: m[1]!, type: m[2]!, data: (m[3] ?? "").trim() });
+  }
+  return out;
+}
+
+/**
+ * Whether Task Manager lets a startup item run, from `reg query <StartupApproved\...> /v <name>`:
+ * an even first byte is enabled, an odd one disabled; no value is enabled.
+ */
+export function startupApproved(res: { exitCode: number | null; stdout: Uint8Array }, name: string): boolean | null {
+  if (res.exitCode === null) return null;
+  // reg exits 1 when the value isn't there: nothing has disabled it.
+  if (res.exitCode !== 0) return true;
+  const value = parseRegValues(decodeOutput(res.stdout)).find((v) => v.name.toLowerCase() === name.toLowerCase());
+  if (!value) return true;
+  const first = Number.parseInt(value.data.slice(0, 2), 16);
+  return Number.isNaN(first) ? null : first % 2 === 0;
+}
+
+/** A file or value name, not a path. */
+const plainName = (name: string) => !/[\\/]/.test(name);
+
+/** The Windows Startup folder of the signed-in user. */
+function startupFolder(env: AutostartHost["env"]): string | null {
+  return env.APPDATA ? join(env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs", "Startup") : null;
+}
+
+const approvedArgv = (subkey: "StartupFolder" | "Run", name: string) => [
+  "reg",
+  "add",
+  `${APPROVED_KEY}\\${subkey}`,
+  "/v",
+  name,
+  "/t",
+  "REG_BINARY",
+  "/d",
+  APPROVED_ON,
+  "/f",
+];
+
 export const AUTOSTART_KINDS: Record<EndpointAutostart["kind"], AutostartKind> = {
   "scheduled-task": {
     platforms: ["win32"],
-    async enabled(name, exec) {
+    async enabled(name, { exec }) {
       const res = await exec(["schtasks", "/Query", "/TN", name, "/XML"]);
       if (res.exitCode !== 0) return null;
       return scheduledTaskEnabled(decodeOutput(res.stdout));
@@ -62,7 +126,7 @@ export const AUTOSTART_KINDS: Record<EndpointAutostart["kind"], AutostartKind> =
   },
   "systemd-user": {
     platforms: ["linux"],
-    async enabled(name, exec) {
+    async enabled(name, { exec }) {
       const res = await exec(["systemctl", "--user", "is-enabled", name]);
       const state = decodeOutput(res.stdout).trim();
       if (state === "enabled" || state === "enabled-runtime" || state === "alias" || state === "static") return true;
@@ -71,7 +135,61 @@ export const AUTOSTART_KINDS: Record<EndpointAutostart["kind"], AutostartKind> =
     },
     enable: (name) => ["systemctl", "--user", "enable", name],
   },
+  "startup-shortcut": {
+    platforms: ["win32"],
+    async enabled(name, { exec, exists, env }) {
+      const folder = startupFolder(env);
+      // No shortcut: nothing to turn on (making one is the program's business).
+      if (!plainName(name) || !folder || !exists(join(folder, name))) return null;
+      return startupApproved(await exec(["reg", "query", `${APPROVED_KEY}\\StartupFolder`, "/v", name]), name);
+    },
+    enable: (name) => approvedArgv("StartupFolder", name),
+  },
+  "run-key": {
+    platforms: ["win32"],
+    async enabled(name, { exec }) {
+      if (!plainName(name)) return null;
+      const res = await exec(["reg", "query", RUN_KEY, "/v", name]);
+      if (res.exitCode !== 0) return null;
+      return startupApproved(await exec(["reg", "query", `${APPROVED_KEY}\\Run`, "/v", name]), name);
+    },
+    enable: (name) => approvedArgv("Run", name),
+  },
 };
+
+/**
+ * What a built-in local server's own installer sets up to start it at sign-in,
+ * on this platform, when that can be turned back on without admin rights.
+ * Null when there's nothing (vLLM, llama.cpp: no installer autostart), or
+ * nothing teacode can turn on:
+ *  - Ollama, Windows: the app copies `Ollama.lnk` into the Startup folder on its
+ *    first run; Ollama's FAQ has people turn it off in Task Manager.
+ *  - LM Studio, Windows: "Run LLM server on login" is an Electron login item, a
+ *    Run value that runs `LM Studio.exe`. With the setting off there's no value,
+ *    and a value written by hand wouldn't show in LM Studio, so only a value
+ *    Task Manager disabled counts.
+ *  - Ollama, macOS: the app registers its login item itself at each start; one
+ *    the user turned off can only be turned on in System Settings.
+ *  - Ollama, Linux: install.sh's `ollama.service` is a system unit (sudo).
+ *  - LM Studio, macOS/Linux: no way to tell from outside the app; llmster's unit is a system one.
+ */
+export async function builtinAutostart(
+  kind: LocalServerKind,
+  platform: string,
+  host: AutostartHost,
+): Promise<EndpointAutostart | null> {
+  if (platform !== "win32") return null;
+  if (kind === "ollama") return { kind: "startup-shortcut", name: "Ollama.lnk" };
+  if (kind === "lmstudio") {
+    const res = await host.exec(["reg", "query", RUN_KEY]);
+    if (res.exitCode !== 0) return null;
+    const value = parseRegValues(decodeOutput(res.stdout)).find(
+      (v) => /\\LM Studio\.exe"?(\s|$)/i.test(v.data) && plainName(v.name),
+    );
+    return value ? { kind: "run-key", name: value.name } : null;
+  }
+  return null;
+}
 
 /** host:port of a base URL, for the card. */
 function hostOf(baseUrl: string): string {
@@ -82,10 +200,20 @@ function hostOf(baseUrl: string): string {
   }
 }
 
-async function defaultReachable(endpoint: OpenAICompatEndpoint): Promise<boolean> {
+/** A server the autostart detector looks at: an owner's endpoint or a built-in local one. */
+export interface AutostartServer {
+  /** Provider id (the tip's key). */
+  id: string;
+  /** What people see, e.g. "Ollama" or the endpoint's name. */
+  label: string;
+  baseUrl: string;
+  apiKey?: string;
+}
+
+async function defaultReachable(server: AutostartServer): Promise<boolean> {
   try {
-    const res = await fetch(`${normalizeBaseUrl(endpoint.baseUrl)}/models`, {
-      headers: endpoint.apiKey ? { authorization: `Bearer ${endpoint.apiKey}` } : {},
+    const res = await fetch(`${normalizeBaseUrl(server.baseUrl)}/models`, {
+      headers: server.apiKey ? { authorization: `Bearer ${server.apiKey}` } : {},
       signal: AbortSignal.timeout(3_000),
     });
     return res.ok;
@@ -94,13 +222,13 @@ async function defaultReachable(endpoint: OpenAICompatEndpoint): Promise<boolean
   }
 }
 
-/** The tip for one endpoint whose autostart is off. */
-export function autostartTip(endpoint: OpenAICompatEndpoint, autostart: EndpointAutostart): TipCandidate {
+/** The tip for one server whose autostart is off. */
+export function autostartTip(server: AutostartServer, autostart: EndpointAutostart): TipCandidate {
   const argv = AUTOSTART_KINDS[autostart.kind].enable(autostart.name);
   return {
-    key: `autostart:${endpoint.name}`,
-    title: `Start ${endpoint.name} when you sign in?`,
-    why: `It's answering at ${hostOf(endpoint.baseUrl)}, but nothing starts it after a restart.`,
+    key: `autostart:${server.id}`,
+    title: `Start ${server.label} when you sign in?`,
+    why: `It's answering at ${hostOf(server.baseUrl)}, but nothing starts it after a restart.`,
     action: { label: "Start at sign-in", command: argv.map(shellQuote).join(" ") },
     run: { argv },
   };
@@ -155,25 +283,42 @@ export function claudeUpdateDetector(deps: {
 
 export function autostartDetector(deps: {
   endpoints: () => readonly OpenAICompatEndpoint[];
-  reachable?: (endpoint: OpenAICompatEndpoint) => Promise<boolean>;
+  reachable?: (server: AutostartServer) => Promise<boolean>;
   exec?: Exec;
+  exists?: (path: string) => boolean;
+  env?: Record<string, string | undefined>;
   platform?: string;
+  /** The built-in local servers (default LOCAL_OPENAI_SERVERS). */
+  localServers?: readonly OpenAICompatSource[];
 }): TipDetector {
   const reachable = deps.reachable ?? defaultReachable;
-  const exec = deps.exec ?? defaultExec;
+  const host: AutostartHost = { exec: deps.exec ?? defaultExec, exists: deps.exists ?? existsSync, env: deps.env ?? process.env };
   const platform = deps.platform ?? process.platform;
+  const check = async (server: AutostartServer, autostart: EndpointAutostart): Promise<TipCandidate | null> => {
+    const kind = AUTOSTART_KINDS[autostart.kind];
+    if (!kind.platforms.includes(platform)) return null;
+    if ((await kind.enabled(autostart.name, host)) !== false) return null;
+    if (!(await reachable(server))) return null;
+    return autostartTip(server, autostart);
+  };
   return {
     id: "autostart",
     async detect() {
       const tips: TipCandidate[] = [];
-      for (const endpoint of deps.endpoints()) {
-        const autostart = endpoint.autostart;
+      const endpoints = deps.endpoints();
+      for (const e of endpoints) {
+        if (!e.autostart) continue;
+        const tip = await check({ id: e.id, label: e.name, baseUrl: e.baseUrl, apiKey: e.apiKey }, e.autostart);
+        if (tip) tips.push(tip);
+      }
+      // An endpoint with a built-in server's id replaces it (OpenAICompatDiscovery.sources).
+      const taken = new Set(endpoints.map((e) => e.id));
+      for (const s of deps.localServers ?? LOCAL_OPENAI_SERVERS) {
+        if (taken.has(s.providerId) || s.kind === "custom") continue;
+        const autostart = await builtinAutostart(s.kind, platform, host);
         if (!autostart) continue;
-        const kind = AUTOSTART_KINDS[autostart.kind];
-        if (!kind.platforms.includes(platform)) continue;
-        if ((await kind.enabled(autostart.name, exec)) !== false) continue;
-        if (!(await reachable(endpoint))) continue;
-        tips.push(autostartTip(endpoint, autostart));
+        const tip = await check({ id: s.providerId, label: s.label, baseUrl: s.baseUrl }, autostart);
+        if (tip) tips.push(tip);
       }
       return tips;
     },

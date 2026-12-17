@@ -168,7 +168,8 @@ describe("tips: the service", () => {
 
 describe("tips: autostart detector", () => {
   const strata = {
-    name: "strata",
+    id: "strata",
+    name: "Strata",
     baseUrl: "http://127.0.0.1:8080/v1",
     autostart: { kind: "scheduled-task" as const, name: "\\strata-gsq" },
   };
@@ -180,6 +181,8 @@ describe("tips: autostart detector", () => {
     expect(argv.slice(0, 4)).toEqual(["schtasks", "/Query", "/TN", "\\strata-gsq"]);
     return xml === null ? { exitCode: 1, stdout: new Uint8Array() } : { exitCode: 0, stdout: new TextEncoder().encode(xml) };
   };
+  /** Only the owner's endpoints (no built-in servers). */
+  const endpointsOnly = (deps: Parameters<typeof autostartDetector>[0]) => autostartDetector({ localServers: [], ...deps });
 
   test("reads a task's own Enabled, not its triggers'", () => {
     expect(scheduledTaskEnabled(taskXml(true))).toBe(true);
@@ -187,13 +190,13 @@ describe("tips: autostart detector", () => {
     expect(scheduledTaskEnabled("ERROR")).toBeNull();
   });
 
-  test("reachable + disabled task: one tip whose command is exactly what it runs", async () => {
-    const d = autostartDetector({ endpoints: () => [strata], reachable: async () => true, exec: execFor(taskXml(false)), platform: "win32" });
+  test("reachable + disabled task: one tip, titled with the endpoint's name, whose command is exactly what it runs", async () => {
+    const d = endpointsOnly({ endpoints: () => [strata], reachable: async () => true, exec: execFor(taskXml(false)), platform: "win32" });
     const [tip, ...rest] = await d.detect();
     expect(rest).toEqual([]);
     expect(tip).toMatchObject({
       key: "autostart:strata",
-      title: "Start strata when you sign in?",
+      title: "Start Strata when you sign in?",
       why: "It's answering at 127.0.0.1:8080, but nothing starts it after a restart.",
       action: { label: "Start at sign-in", command: "schtasks /Change /TN \\strata-gsq /ENABLE" },
       run: { argv: ["schtasks", "/Change", "/TN", "\\strata-gsq", "/ENABLE"] },
@@ -202,18 +205,18 @@ describe("tips: autostart detector", () => {
 
   test("no tip when enabled, unreachable, missing, unconfigured or on another platform", async () => {
     const cases = [
-      autostartDetector({ endpoints: () => [strata], reachable: async () => true, exec: execFor(taskXml(true)), platform: "win32" }),
-      autostartDetector({ endpoints: () => [strata], reachable: async () => false, exec: execFor(taskXml(false)), platform: "win32" }),
-      autostartDetector({ endpoints: () => [strata], reachable: async () => true, exec: execFor(null), platform: "win32" }),
-      autostartDetector({ endpoints: () => [{ name: "plain", baseUrl: strata.baseUrl }], reachable: async () => true, platform: "win32" }),
-      autostartDetector({ endpoints: () => [strata], reachable: async () => true, exec: execFor(taskXml(false)), platform: "linux" }),
+      endpointsOnly({ endpoints: () => [strata], reachable: async () => true, exec: execFor(taskXml(true)), platform: "win32" }),
+      endpointsOnly({ endpoints: () => [strata], reachable: async () => false, exec: execFor(taskXml(false)), platform: "win32" }),
+      endpointsOnly({ endpoints: () => [strata], reachable: async () => true, exec: execFor(null), platform: "win32" }),
+      endpointsOnly({ endpoints: () => [{ id: "plain", name: "plain", baseUrl: strata.baseUrl }], reachable: async () => true, platform: "win32" }),
+      endpointsOnly({ endpoints: () => [strata], reachable: async () => true, exec: execFor(taskXml(false)), platform: "linux" }),
     ];
     for (const d of cases) expect(await d.detect()).toEqual([]);
   });
 
   test("systemd user units", async () => {
-    const d = autostartDetector({
-      endpoints: () => [{ name: "llama", baseUrl: "http://127.0.0.1:8081/v1", autostart: { kind: "systemd-user", name: "llama.service" } }],
+    const d = endpointsOnly({
+      endpoints: () => [{ id: "llama", name: "llama", baseUrl: "http://127.0.0.1:8081/v1", autostart: { kind: "systemd-user", name: "llama.service" } }],
       reachable: async () => true,
       exec: async () => ({ exitCode: 1, stdout: new TextEncoder().encode("disabled\n") }),
       platform: "linux",
@@ -221,18 +224,204 @@ describe("tips: autostart detector", () => {
     expect((await d.detect())[0]?.action?.command).toBe("systemctl --user enable llama.service");
   });
 
+  const APPDATA = "C:\\Users\\me\\AppData\\Roaming";
+  const STARTUP = join(APPDATA, "Microsoft", "Windows", "Start Menu", "Programs", "Startup");
+  const APPROVED = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved";
+  const RUN = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+  const regOut = (key: string, values: Array<[string, string, string]>) =>
+    new TextEncoder().encode(`\r\n${key}\r\n${values.map(([n, t, d]) => `    ${n}    ${t}    ${d}`).join("\r\n")}\r\n\r\n`);
+  /** A fake `reg query`: the Run values and Task Manager's StartupApproved entries. */
+  const regExec = (opts: { run?: Array<[string, string]>; approved?: Record<string, string> }): { exec: Exec; calls: string[][] } => {
+    const calls: string[][] = [];
+    const exec: Exec = async (argv) => {
+      calls.push(argv);
+      if (argv[0] !== "reg" || argv[1] !== "query") return { exitCode: null, stdout: new Uint8Array() };
+      const [, , key, flag, name] = argv;
+      if (key === RUN) {
+        const rows = (opts.run ?? []).filter(([n]) => flag !== "/v" || n === name);
+        if (rows.length === 0) return { exitCode: 1, stdout: new Uint8Array() };
+        return { exitCode: 0, stdout: regOut(RUN, rows.map(([n, d]) => [n, "REG_SZ", d])) };
+      }
+      const data = opts.approved?.[name!];
+      return data === undefined
+        ? { exitCode: 1, stdout: new Uint8Array() }
+        : { exitCode: 0, stdout: regOut(key!, [[name!, "REG_BINARY", data]]) };
+    };
+    return { exec, calls };
+  };
+  const OFF = "030000000A7FE8E7F5DADB01";
+  const ON = "020000000000000000000000";
+  const ollamaLnk = join(STARTUP, "Ollama.lnk");
+
+  test("built-in Ollama on Windows: its Startup shortcut, disabled in Task Manager", async () => {
+    const reached: string[] = [];
+    const d = autostartDetector({
+      endpoints: () => [],
+      reachable: async (s) => {
+        reached.push(s.baseUrl);
+        return s.id === "ollama";
+      },
+      ...regExec({ approved: { "Ollama.lnk": OFF } }),
+      exists: (p) => p === ollamaLnk,
+      env: { APPDATA },
+      platform: "win32",
+    });
+    const tips = await d.detect();
+    expect(tips).toHaveLength(1);
+    expect(tips[0]).toMatchObject({
+      key: "autostart:ollama",
+      title: "Start Ollama when you sign in?",
+      why: "It's answering at 127.0.0.1:11434, but nothing starts it after a restart.",
+      run: { argv: ["reg", "add", `${APPROVED}\\StartupFolder`, "/v", "Ollama.lnk", "/t", "REG_BINARY", "/d", ON, "/f"] },
+    });
+    // Only Ollama had something to check.
+    expect(reached).toEqual(["http://127.0.0.1:11434/v1"]);
+  });
+
+  test("built-in Ollama: no tip when its shortcut is on, missing, it isn't answering, or off Windows", async () => {
+    const base = { endpoints: () => [], env: { APPDATA }, platform: "win32" };
+    const cases = [
+      // Enabled in Task Manager, or never touched there.
+      autostartDetector({ ...base, reachable: async () => true, ...regExec({ approved: { "Ollama.lnk": ON } }), exists: (p) => p === ollamaLnk }),
+      autostartDetector({ ...base, reachable: async () => true, ...regExec({}), exists: (p) => p === ollamaLnk }),
+      // No shortcut (not installed, or the user deleted it): nothing teacode would turn on.
+      autostartDetector({ ...base, reachable: async () => true, ...regExec({ approved: { "Ollama.lnk": OFF } }), exists: () => false }),
+      autostartDetector({ ...base, reachable: async () => false, ...regExec({ approved: { "Ollama.lnk": OFF } }), exists: (p) => p === ollamaLnk }),
+      autostartDetector({
+        ...base,
+        platform: "darwin",
+        reachable: async () => true,
+        ...regExec({ approved: { "Ollama.lnk": OFF } }),
+        exists: () => true,
+      }),
+      // An endpoint the owner gave the id "ollama" replaces the built-in server.
+      autostartDetector({
+        ...base,
+        endpoints: () => [{ id: "ollama", name: "Box Ollama", baseUrl: "http://10.0.0.2:11434/v1" }],
+        reachable: async () => true,
+        ...regExec({ approved: { "Ollama.lnk": OFF } }),
+        exists: (p) => p === ollamaLnk,
+      }),
+    ];
+    for (const d of cases) expect(await d.detect()).toEqual([]);
+  });
+
+  test("built-in LM Studio on Windows: its login item (a Run value), disabled in Task Manager", async () => {
+    const lms = `"C:\\Users\\me\\AppData\\Local\\Programs\\LM Studio\\LM Studio.exe" --run-as-service`;
+    const run: Array<[string, string]> = [
+      ["OneDrive", `"C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe" /background`],
+      ["electron.app.LM Studio", lms],
+    ];
+    const d = autostartDetector({
+      endpoints: () => [],
+      reachable: async (s) => s.id === "lmstudio",
+      ...regExec({ run, approved: { "electron.app.LM Studio": OFF } }),
+      exists: () => false,
+      env: { APPDATA },
+      platform: "win32",
+    });
+    expect(await d.detect()).toMatchObject([
+      {
+        key: "autostart:lmstudio",
+        title: "Start LM Studio when you sign in?",
+        run: { argv: ["reg", "add", `${APPROVED}\\Run`, "/v", "electron.app.LM Studio", "/t", "REG_BINARY", "/d", ON, "/f"] },
+      },
+    ]);
+    // "Run LLM server on login" off (no Run value), or on: no tip.
+    for (const opts of [{ run: run.slice(0, 1) }, { run, approved: { "electron.app.LM Studio": ON } }]) {
+      const quiet = autostartDetector({ endpoints: () => [], reachable: async () => true, ...regExec(opts), exists: () => false, env: { APPDATA }, platform: "win32" });
+      expect(await quiet.detect()).toEqual([]);
+    }
+  });
+
+  test("an endpoint can name a Startup shortcut or Run value too", async () => {
+    const d = endpointsOnly({
+      endpoints: () => [
+        { id: "box", name: "Box", baseUrl: "http://127.0.0.1:9000/v1", autostart: { kind: "startup-shortcut", name: "box.lnk" } },
+        { id: "bad", name: "Bad", baseUrl: "http://127.0.0.1:9001/v1", autostart: { kind: "startup-shortcut", name: "..\\evil.lnk" } },
+        { id: "run", name: "Runner", baseUrl: "http://127.0.0.1:9002/v1", autostart: { kind: "run-key", name: "runner" } },
+      ],
+      reachable: async () => true,
+      ...regExec({ run: [["runner", "C:\\runner.exe"]], approved: { "box.lnk": "07000000", runner: OFF } }),
+      exists: () => true,
+      env: { APPDATA },
+      platform: "win32",
+    });
+    expect((await d.detect()).map((t) => [t.key, t.title])).toEqual([
+      ["autostart:box", "Start Box when you sign in?"],
+      ["autostart:run", "Start Runner when you sign in?"],
+    ]);
+  });
+
   test("settings.json keeps an endpoint's autostart across edits that don't mention it", () => {
     writeSettings(root, { endpoints: [strata] });
     expect(readSettings(root).endpoints[0]!.autostart).toEqual(strata.autostart);
-    const kept = mergeEndpointKeys(readSettings(root).endpoints, [{ name: "strata", baseUrl: "http://127.0.0.1:9090/v1" }]);
-    expect(kept[0]).toEqual({ name: "strata", baseUrl: "http://127.0.0.1:9090/v1", autostart: strata.autostart });
-    expect(mergeEndpointKeys(kept, [{ name: "strata", baseUrl: strata.baseUrl, autostart: null }])[0]!.autostart).toBeUndefined();
+    const kept = mergeEndpointKeys(readSettings(root).endpoints, [{ id: "strata", name: "Strata", baseUrl: "http://127.0.0.1:9090/v1" }]);
+    expect(kept[0]).toEqual({ id: "strata", name: "Strata", baseUrl: "http://127.0.0.1:9090/v1", autostart: strata.autostart });
+    expect(mergeEndpointKeys(kept, [{ id: "strata", name: "Strata", baseUrl: strata.baseUrl, autostart: null }])[0]!.autostart).toBeUndefined();
+    // Renaming keeps it (and the key): they go with the id.
+    const renamed = mergeEndpointKeys(kept, [{ id: "strata", name: "Strata (GPU box)", baseUrl: strata.baseUrl }]);
+    expect(renamed[0]).toEqual({ id: "strata", name: "Strata (GPU box)", baseUrl: strata.baseUrl, autostart: strata.autostart });
     expect(settingsInfo(readSettings(root)).endpoints[0]).toEqual({
-      name: "strata",
+      id: "strata",
+      name: "Strata",
       baseUrl: strata.baseUrl,
       hasApiKey: false,
       autostart: strata.autostart,
     });
+  });
+});
+
+describe("endpoints: the name is a label, the id stays", () => {
+  test("an entry saved before ids reads with its name as id, and gets it written on the next save", async () => {
+    await writeFile(
+      join(root, "settings.json"),
+      JSON.stringify({ endpoints: [{ name: "strata", baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k" }], memory: true }),
+    );
+    expect(readSettings(root).endpoints).toEqual([{ id: "strata", name: "strata", baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k" }]);
+    writeSettings(root, { pushIdleMinutes: 5 });
+    const raw = JSON.parse(await readFile(join(root, "settings.json"), "utf8"));
+    expect(raw.endpoints).toEqual([{ id: "strata", name: "strata", baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k" }]);
+    expect(raw.memory).toBe(true);
+  });
+
+  test("new endpoints get an id made from the name, unique and clear of the built-in servers", () => {
+    const saved = [{ id: "strata", name: "Strata", baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k" }];
+    const merged = mergeEndpointKeys(
+      saved,
+      [
+        // A client from before ids: the saved endpoint of that name (its key kept).
+        { name: "Strata", baseUrl: "http://127.0.0.1:8080/v1" },
+        { name: "strata", baseUrl: "http://127.0.0.1:8081/v1" },
+        { name: "Ollama", baseUrl: "http://10.0.0.2:11434/v1" },
+        { name: "  Café box #2 ", baseUrl: "http://10.0.0.3:8000/v1" },
+        { name: "!!!", baseUrl: "http://10.0.0.4:8000/v1" },
+      ],
+      ["ollama", "vllm"],
+    );
+    expect(merged.map((e) => [e.id, e.name])).toEqual([
+      ["strata", "Strata"],
+      ["strata-2", "strata"],
+      ["ollama-2", "Ollama"],
+      ["cafe-box-2", "Café box #2"],
+      ["endpoint", "!!!"],
+    ]);
+    expect(merged[0]!.apiKey).toBe("k");
+    // Removing is leaving the id out.
+    expect(mergeEndpointKeys(merged, merged.slice(1).map(({ id, name, baseUrl }) => ({ id, name, baseUrl }))).map((e) => e.id)).toEqual([
+      "strata-2",
+      "ollama-2",
+      "cafe-box-2",
+      "endpoint",
+    ]);
+  });
+
+  test("names: trimmed, 1-40 characters, no control characters", () => {
+    const one = (name: string) => mergeEndpointKeys([], [{ id: "x", name, baseUrl: "http://127.0.0.1:1/v1" }]);
+    expect(one("  GPU box  ")[0]!.name).toBe("GPU box");
+    expect(one("x".repeat(40))).toHaveLength(1);
+    expect(one("x".repeat(41))).toEqual([]);
+    expect(one("a\u0007b")).toEqual([]);
   });
 });
 

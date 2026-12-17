@@ -209,7 +209,7 @@ describe("a turn on a local server", () => {
     const discovery = new OpenAICompatDiscovery(pi.models, { probeLocal: false, timeoutMs: 1_000 });
     const registry = new ModelRegistry({ enableAgyProbe: false, enableNativeProviders: false, piAdapter: pi, openAICompat: discovery });
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "fakelocal", baseUrl: `http://127.0.0.1:${server.port}/v1` }]);
+    await registry.setOpenAICompatEndpoints([{ id: "fakelocal", name: "fakelocal", baseUrl: `http://127.0.0.1:${server.port}/v1` }]);
     const model = registry.list().find((m: ModelInfo) => m.provider === "fakelocal" && m.id === id)!;
     expect(model).toBeDefined();
 

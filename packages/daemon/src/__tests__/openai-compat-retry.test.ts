@@ -78,7 +78,7 @@ describe("an endpoint that is down at start", () => {
   test("a listing after the backoff re-probes it in the background, and its models appear", async () => {
     const { fake, clock, registry } = setup();
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: fake.baseUrl }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: fake.baseUrl }]);
     expect(hasStrata(registry)).toBe(false);
     expect(fake.state.probes).toBe(1);
 
@@ -103,7 +103,7 @@ describe("an endpoint that is down at start", () => {
   test("a dead endpoint is probed with growing gaps, not on every listing", async () => {
     const { fake, clock, registry } = setup();
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: fake.baseUrl }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: fake.baseUrl }]);
     expect(fake.state.probes).toBe(1);
     const list = async () => {
       await registry.detect();
@@ -126,7 +126,7 @@ describe("an endpoint that is down at start", () => {
   test("the owner's endpoint is retried by a timer, with no listing at all", async () => {
     const { fake, registry } = setup({ firstMs: 50, maxMs: 200, realClock: true });
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: fake.baseUrl }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: fake.baseUrl }]);
     expect(hasStrata(registry)).toBe(false);
     fake.state.up = true;
     const updated = nextModelsUpdated(registry);
@@ -138,7 +138,7 @@ describe("an endpoint that is down at start", () => {
     const { fake, clock, registry } = setup({ liveTtlMs: 60_000 });
     fake.state.up = true;
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: fake.baseUrl }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: fake.baseUrl }]);
     expect(hasStrata(registry)).toBe(true);
     const probes = fake.state.probes;
     await registry.detect();
@@ -158,8 +158,8 @@ describe("an endpoint that is down at start", () => {
     other.state.up = true;
     await registry.detect();
     await registry.setOpenAICompatEndpoints([
-      { name: "strata", baseUrl: fake.baseUrl },
-      { name: "other", baseUrl: other.baseUrl },
+      { id: "strata", name: "strata", baseUrl: fake.baseUrl },
+      { id: "other", name: "other", baseUrl: other.baseUrl },
     ]);
     expect(registry.list().some((m) => m.provider === "other")).toBe(true);
     expect(discovery.failed("strata")).toBe(true);

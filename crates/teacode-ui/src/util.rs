@@ -977,6 +977,7 @@ mod tests {
             usage_limits: None,
             placeholder: false,
             description: None,
+            provider_label: None,
             device: None,
             runs_on: None,
             nickname: None,

@@ -38,9 +38,9 @@ export { maxTokensFor };
 export type LocalServerKind = "ollama" | "vllm" | "lmstudio" | "llamacpp";
 
 export interface OpenAICompatSource {
-  /** pi-ai provider id and teacode `ModelInfo.provider`, e.g. "ollama" or an endpoint's name. */
+  /** pi-ai provider id and teacode `ModelInfo.provider`, e.g. "ollama" or an endpoint's id. */
   providerId: string;
-  /** Human name, e.g. "Ollama". */
+  /** Human name, e.g. "Ollama" or an endpoint's name. */
   label: string;
   /** Mention-safe agent alias (letters, digits, `.`, `_`, `-`), e.g. "Ollama". */
   alias: string;
@@ -95,7 +95,7 @@ export function aliasFromName(name: string): string {
 /** Sources for the owner's own endpoints (settings.json `endpoints`). */
 export function endpointSources(endpoints: readonly OpenAICompatEndpoint[]): OpenAICompatSource[] {
   return endpoints.map((e) => ({
-    providerId: e.name,
+    providerId: e.id,
     label: e.name,
     alias: aliasFromName(e.name),
     kind: "custom" as const,
@@ -900,7 +900,7 @@ export class OpenAICompatDiscovery {
     return this.registered.get(providerId);
   }
 
-  /** Every source that would be probed now; an endpoint whose name matches a local preset replaces it. */
+  /** Every source that would be probed now; an endpoint whose id matches a local preset's replaces it. */
   sources(): OpenAICompatSource[] {
     const custom = endpointSources(this.endpoints);
     const taken = new Set(custom.map((s) => s.providerId));
@@ -1077,7 +1077,7 @@ export class OpenAICompatDiscovery {
     return Boolean(source && source.kind !== "ollama");
   }
 
-  /** teacode's view of a model row from one of these servers: alias, description, prompt cache. */
+  /** teacode's view of a model row from one of these servers: alias, source name, description, prompt cache. */
   decorate(info: ModelInfo): ModelInfo {
     const source = this.registered.get(info.provider);
     if (!source) return info;
@@ -1093,6 +1093,7 @@ export class OpenAICompatDiscovery {
     return {
       ...info,
       agentAlias: source.alias,
+      providerLabel: source.label,
       // Ollama and llama.cpp-style servers reuse the longest matching prompt prefix by themselves; the others vary.
       supportsPromptCache: Boolean(row?.promptCache),
       description: `${source.label} at ${host}`,

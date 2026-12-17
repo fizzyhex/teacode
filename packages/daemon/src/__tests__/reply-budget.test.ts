@@ -132,7 +132,7 @@ describe("the reply budget in an image-heavy chat", () => {
     const discovery = new OpenAICompatDiscovery(pi.models, { probeLocal: false, timeoutMs: 1_000 });
     const registry = new ModelRegistry({ enableAgyProbe: false, enableNativeProviders: false, piAdapter: pi, openAICompat: discovery });
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: `http://127.0.0.1:${fake.server.port}/v1` }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: `http://127.0.0.1:${fake.server.port}/v1` }]);
     const model = registry.list().find((m) => m.provider === "strata")!;
     return { registry, model, bodies: fake.bodies };
   }
