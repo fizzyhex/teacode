@@ -92,12 +92,16 @@ interface Env {
 const LINKED_MEDIA = /\.(?:mp3|wav|ogg|oga|opus|flac|m4a|aac|mp4|webm|mov|mkv)$/i;
 export const isLinkedMedia = (path: string): boolean => LINKED_MEDIA.test(path);
 
-/** The local audio and video `kids` link to: queued to go up after the block. */
+/**
+ * The local files `kids` link to that go up with the answer (the context says
+ * which: audio and video, and in Discord any file in the session's folder),
+ * queued after the block. A link to lines (`#L12`) is a reference, not a file to send.
+ */
 function collectMedia(kids: Token[], env: Env): void {
   for (const t of kids) {
     if (t.type !== "link_open") continue;
     const r = resolveLink(t.attrGet("href") ?? "");
-    if (r.kind !== "file" || !isLinkedMedia(r.path!)) continue;
+    if (r.kind !== "file" || r.range) continue;
     const local = env.ctx.linkedFile?.(r.path!);
     if (!local || env.placed.has(local.name)) continue;
     env.placed.add(local.name);

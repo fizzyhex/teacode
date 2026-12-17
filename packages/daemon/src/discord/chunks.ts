@@ -11,7 +11,7 @@
 import { ComponentType, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
 import { detailsCustomId, type AnswerTarget, type TurnSummary } from "./answer.ts";
 import { actionRow } from "./render/components.ts";
-import { detailsButton, isLinkedMedia, renderMarkdown } from "./render/markdown-v2.ts";
+import { detailsButton, renderMarkdown } from "./render/markdown-v2.ts";
 import { channelOutlet, type Outlet } from "./outlet.ts";
 import type { DiscordRest } from "./rest.ts";
 
@@ -39,7 +39,8 @@ const PROBE = {
   replyButton: () => "x",
   fileButton: () => "x",
   localImage: () => ({ name: "x" }),
-  linkedFile: (p: string) => (isLinkedMedia(p) ? { name: "x", kind: "file" as const } : undefined),
+  // Any file link may go up (answer.ts decides), so a reply with one isn't plain prose.
+  linkedFile: () => ({ name: "x", kind: "file" as const }),
 };
 
 /**

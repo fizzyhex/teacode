@@ -2,7 +2,7 @@
 // (local media, local SVGs), and the working reaction moving to the latest trigger.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComponentType, type APIMessageTopLevelComponent } from "discord-api-types/v10";
@@ -148,15 +148,41 @@ describe("local files an answer embeds", () => {
   });
 });
 
-describe("local audio and video an answer links to", () => {
-  test("the files go up; the links keep their words; other files' links stay as they were", async () => {
+describe("local files an answer links to", () => {
+  test("the files go up; the links keep their words", async () => {
     writeFileSync(join(root, "song.mp3"), new Uint8Array([0x49, 0x44, 0x33, 3]));
     writeFileSync(join(root, "clip.mp4"), new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70]));
     writeFileSync(join(root, "notes.txt"), "hi");
     const [m] = await answer("Listen to [the song](./song.mp3) and watch [this clip](./clip.mp4); see [notes](./notes.txt).");
-    expect(m!.files.map((f) => f.name)).toEqual(["song.mp3", "clip.mp4"]);
+    expect(m!.files.map((f) => f.name)).toEqual(["song.mp3", "clip.mp4", "notes.txt"]);
     expect(m!.body.flags).toBeUndefined();
-    expect(m!.body.content).toBe("Listen to the song and watch this clip; see `notes`.");
+    expect(m!.body.content).toBe("Listen to the song and watch this clip; see notes.");
+  });
+
+  test("a short reply handing over a file in the session's folder attaches it (the link is the hand-over)", async () => {
+    mkdirSync(join(root, "sticker"), { recursive: true });
+    writeFileSync(join(root, "workspace.zip"), new Uint8Array([0x50, 0x4b, 3, 4]));
+    writeFileSync(join(root, "sticker", "dab2.gif.txt"), "frames");
+    const [m, ...more] = await answer("There you go:\n\n[workspace.zip](./workspace.zip)");
+    expect(more).toHaveLength(0);
+    expect(m!.files.map((f) => f.name)).toEqual(["workspace.zip"]);
+    const [n] = await answer("The frames: [frames](sticker/dab2.gif.txt)");
+    expect(n!.files.map((f) => f.name)).toEqual(["dab2.gif.txt"]);
+  });
+
+  test("not attached: a file outside the session's folder (audio and video aside), a link to lines, a file that isn't there", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "tc-discord-outside-"));
+    try {
+      const notes = join(outside, "notes.txt").replaceAll("\\", "/");
+      writeFileSync(notes, "secret");
+      writeFileSync(join(root, "code.ts"), "const x = 1;\n");
+      const [m] = await answer(`See [notes](${notes}), [the line](./code.ts#L1) and [gone](./gone.zip).`);
+      expect(m!.files).toHaveLength(0);
+      expect(m!.body.content).toContain("`notes`");
+      expect(m!.body.content).toContain("`gone`");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   test("in a list, the file goes up after it; one linked twice goes up once", async () => {

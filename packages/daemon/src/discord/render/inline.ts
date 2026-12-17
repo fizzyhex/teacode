@@ -132,8 +132,8 @@ function link(open: Token, inner: Token[], ctx: RenderContext): string {
   const r = resolveLink(href);
   const label = inlineToPlain(inner);
   if (r.kind === "file") {
-    // Linked audio or video that goes up with the message: just its words.
-    if (ctx.linkedFile?.(r.path!)) return inlineToDiscord(inner, ctx, true) || escapeText(fileBaseName(r.path!));
+    // A linked file that goes up with the message: just its words.
+    if (!r.range && ctx.linkedFile?.(r.path!)) return inlineToDiscord(inner, ctx, true) || escapeText(fileBaseName(r.path!));
     return codeSpan(label || fileBaseName(r.path!));
   }
   const url = r.kind === "web" ? httpUrl(r) : undefined;

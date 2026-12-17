@@ -152,6 +152,13 @@ export function uploadableFile(
   }
 }
 
+/** A linked path that resolves inside the session's folder (none set: nothing is). */
+function inCwd(path: string, cwd: string | undefined): boolean {
+  if (!cwd || path === "~" || path.startsWith("~/")) return false;
+  const root = resolveCwd(cwd);
+  return isInside(isAbsolute(path) ? resolve(path) : resolve(root, path), root);
+}
+
 function isInside(path: string, root: string): boolean {
   const rel = relative(resolve(root), path);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
@@ -176,7 +183,7 @@ export function renderAnswer(
       return undefined;
     },
     linkedFile: (p) => {
-      if (isLinkedMedia(p)) linked.add(p);
+      linked.add(p);
       return undefined;
     },
   });
@@ -225,9 +232,13 @@ export function renderAnswer(
     files.set(name, r.abs);
     embeds.set(p, { name, kind: "file" });
   }
-  // Linked audio and video: attached by the same rules as an embedded file.
+  // Linked files: audio and video wherever an embedded file may come from; anything
+  // else only from inside the session's folder (a link there is the agent handing
+  // the file over: it goes up, so "here it is" is never just a path). Both by the
+  // same rules as an embedded file.
   const links = new Map<string, Extract<LocalEmbed, { kind: "file" | "too-big" }>>();
   for (const p of linked) {
+    if (!isLinkedMedia(p) && !inCwd(p, opts.cwd)) continue;
     const known = embeds.get(p);
     if (known?.kind === "file" || known?.kind === "too-big") {
       links.set(p, known);
