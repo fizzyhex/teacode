@@ -764,6 +764,16 @@ describe("output and verbs", () => {
     const up = await tc(cap, "upload", "here", file, "--caption", "the notes");
     expect(up.code).toBe(0);
     expect(posted[0]!.body).toMatchObject({ content: "the notes", flags: SUPPRESS_NOTIFICATIONS });
+
+    // A file that isn't there is an error, never a silent exit 0 (a Bun file read once let tc end before it failed).
+    posted.length = 0;
+    const missing = await tc(cap, "upload", "here", join(root, "nope.gif"), "--caption", "the sticker");
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("no such file");
+    const missingMarkdown = await tc(cap, "send", "here", "--file", join(root, "nope.md"));
+    expect(missingMarkdown.code).toBe(1);
+    expect(missingMarkdown.err).toContain("no such file");
+    expect(posted).toHaveLength(0);
   }, 30_000);
 
   test("here in a personal session is its channel: sends and uploads go there, and posting there needs no card", async () => {

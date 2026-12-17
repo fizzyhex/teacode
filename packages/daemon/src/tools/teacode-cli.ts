@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { statSync } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
@@ -576,7 +576,7 @@ async function cmdAsk(args: string[]): Promise<void> {
   }
 
   let raw = positional.join(" ").trim();
-  if (file) raw = await Bun.file(file).text();
+  if (file) raw = await readFileOf(file, "utf8");
   else if (!raw) raw = ((await readStdinIfPiped()) ?? "").trim();
   if (!raw) throw new Error(`Missing questions JSON.\n\n${TOOL_HELP.ask}`);
   const parsed = parseAskQuestions(raw);
@@ -1475,19 +1475,33 @@ async function discordCall(verb: string, body: Record<string, unknown>): Promise
   }
 }
 
+/**
+ * A file the user named, or a clear error. Not `Bun.file(path).text()` or
+ * `.arrayBuffer()`: a missing file's read holds nothing open, so tc can end,
+ * exit 0 and silent, before its rejection arrives (seen on Bun 1.4.5).
+ */
+function readFileOf(path: string): Promise<Buffer>;
+function readFileOf(path: string, encoding: "utf8"): Promise<string>;
+async function readFileOf(path: string, encoding?: "utf8"): Promise<Buffer | string> {
+  try {
+    return encoding ? await readFile(path, encoding) : await readFile(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new Error(code === "ENOENT" ? `Can't read ${path}: no such file.` : `Can't read ${path}${code ? ` (${code})` : ""}.`);
+  }
+}
+
 /** Markdown from `--file <path>` / `-file <path>`, `-` (stdin), the words given, or piped stdin. */
 async function discordMarkdown(words: string[], file: string | undefined): Promise<string> {
-  if (file) return Bun.file(file).text();
+  if (file) return readFileOf(file, "utf8");
   if (words.length === 1 && words[0] === "-") return (await readStdinIfPiped()) ?? "";
   if (words.length > 0) return words.join(" ");
   return (await readStdinIfPiped()) ?? "";
 }
 
 async function fileForDiscord(path: string): Promise<{ name: string; base64: string }> {
-  const data = await Bun.file(path).arrayBuffer().catch(() => {
-    throw new Error(`Can't read ${path}.`);
-  });
-  return { name: basename(path), base64: Buffer.from(data).toString("base64") };
+  const data = await readFileOf(path);
+  return { name: basename(path), base64: data.toString("base64") };
 }
 
 /**
@@ -1522,9 +1536,7 @@ ${usage}`);
   const one = (k: string) => flags[k]?.[flags[k]!.length - 1];
   const scriptOf = async (path: string | undefined) => {
     if (!path) throw new Error(usage);
-    const source = await Bun.file(path).text().catch(() => {
-      throw new Error(`Can't read ${path}.`);
-    });
+    const source = await readFileOf(path, "utf8");
     return { name: basename(path), source };
   };
   let res: Record<string, unknown>;
@@ -1852,7 +1864,24 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+// tc always ends with its result or an error. Should the event loop empty
+// while a command is still waiting on something that held it open in no
+// way (a Bun file read that never settles), it would end with exit 0 and no
+// output, which reads as success: say so and fail instead.
+let settled = false;
+process.on("beforeExit", () => {
+  if (settled) return;
+  console.error("tc: ended before it finished (what it was waiting on never came back). Treat this as a failure: it may not have done what was asked.");
   process.exit(1);
 });
+
+main().then(
+  () => {
+    settled = true;
+  },
+  (err) => {
+    settled = true;
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  },
+);
