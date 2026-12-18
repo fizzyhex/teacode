@@ -1,0 +1,37 @@
+[
+  {
+    "id": "mi-red-kite",
+    "kind": "quick",
+    "turns": [
+      "what does a red kite look like"
+    ]
+  },
+  {
+    "id": "mi-kynance-cove",
+    "kind": "quick",
+    "turns": [
+      "tell me about Kynance Cove"
+    ]
+  },
+  {
+    "id": "mi-hornet-wasp",
+    "kind": "quick",
+    "turns": [
+      "how do I tell a hornet from a wasp"
+    ]
+  },
+  {
+    "id": "mi-coding",
+    "kind": "quick",
+    "turns": [
+      "how do I debounce a function in TypeScript without any libraries?"
+    ]
+  },
+  {
+    "id": "mi-toll",
+    "kind": "quick",
+    "turns": [
+      "how much is the tamar bridge toll at the moment"
+    ]
+  }
+]

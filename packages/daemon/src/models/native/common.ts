@@ -31,9 +31,9 @@ export const NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY = nativeAgentInstructions(new
  * guide is how Discord replies must read), while stock mode and memory still
  * apply. Static per surface and settings, so cacheable.
  */
-export function vendorInstructionsFor(req: Pick<StreamRequest, "role" | "surface" | "prose" | "memory"> & { model?: StreamRequest["model"] }): string {
+export function vendorInstructionsFor(req: Pick<StreamRequest, "role" | "surface" | "prose" | "memory" | "magicImages"> & { model?: StreamRequest["model"] }): string {
   if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
-  const opts = { memory: req.memory };
+  const opts = { memory: req.memory, magicImages: req.magicImages };
   if (req.surface !== "discord") {
     return req.model ? vendorInstructions(req.model, req.role, opts) : nativeAgentInstructions(new Set(), opts);
   }

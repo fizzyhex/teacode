@@ -19,8 +19,10 @@ import {
   peersLoading,
   removeOpenAICompatEndpoint,
   renameOpenAICompatEndpoint,
+  registerMagicImagesKey,
   revokePairedDevice,
   setAvailableToDevices,
+  setMagicImages,
   setMemory,
   setWebSearch,
   unlinkPeer,
@@ -171,6 +173,13 @@ export function DevicesSheet() {
   useEffect(() => {
     setSearxngDraft(settings.webSearch?.searxngUrl ?? "");
   }, [settings.webSearch?.searxngUrl]);
+  const [magicMode, setMagicMode] = useState<"none" | "enter" | "register">("none");
+  const [magicClientId, setMagicClientId] = useState("");
+  const [magicClientSecret, setMagicClientSecret] = useState("");
+  const [magicRegName, setMagicRegName] = useState(() => `teacode-${Math.random().toString(36).slice(2, 8)}`);
+  const [magicRegEmail, setMagicRegEmail] = useState("");
+  const [magicRegStatus, setMagicRegStatus] = useState<string | null>(null);
+  const [magicBusy, setMagicBusy] = useState(false);
   const [addingEndpoint, setAddingEndpoint] = useState(false);
   const [epName, setEpName] = useState("");
   const [epUrl, setEpUrl] = useState("");
@@ -297,6 +306,180 @@ export function DevicesSheet() {
                   <span class="switch-knob" />
                 </button>
               </label>
+              <div class="mesh-setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: "8px" }}>
+                <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }} title="Agents can illustrate replies with openly licensed Openverse photos using ![caption](✨words)">
+                  <span class="mesh-setting-label">Magic images</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.magicImages?.enabled === true}
+                    aria-label="Magic images"
+                    class={settings.magicImages?.enabled ? "switch switch-on" : "switch"}
+                    onClick={() => void setMagicImages({ enabled: !settings.magicImages?.enabled })}
+                  >
+                    <span class="switch-knob" />
+                  </button>
+                </label>
+                {settings.magicImages?.enabled && (
+                  <>
+                    <div class="mesh-row-sub">
+                      {settings.magicImages.hasKey
+                        ? settings.magicImages.verified
+                          ? "Openverse key active."
+                          : "Waiting for email confirmation — anonymous limit (10 searches/day) applies until confirmed."
+                        : "No Openverse key yet (anonymous limit is 10 searches/day)."}
+                    </div>
+                    <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => {
+                          setMagicRegStatus(null);
+                          setMagicMode(magicMode === "enter" ? "none" : "enter");
+                        }}
+                      >
+                        {settings.magicImages.hasKey ? "Replace key" : "I have a key"}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => {
+                          setMagicRegStatus(null);
+                          setMagicMode(magicMode === "register" ? "none" : "register");
+                        }}
+                      >
+                        Get a key
+                      </button>
+                      {settings.magicImages.hasKey && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => void setMagicImages({ clearKey: true })}
+                        >
+                          Remove key
+                        </button>
+                      )}
+                    </div>
+                    {magicMode === "enter" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                        <input
+                          type="text"
+                          aria-label="Openverse client ID"
+                          placeholder="Client ID"
+                          value={magicClientId}
+                          onInput={(e) => setMagicClientId((e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <input
+                          type="password"
+                          aria-label="Openverse client secret"
+                          placeholder="Client secret"
+                          value={magicClientSecret}
+                          onInput={(e) => setMagicClientSecret((e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <div style={{ display: "flex", gap: "6px" }}>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled={magicBusy || !magicClientId.trim() || !magicClientSecret.trim()}
+                            onClick={async () => {
+                              setMagicBusy(true);
+                              const ok = await setMagicImages({
+                                clientId: magicClientId.trim(),
+                                clientSecret: magicClientSecret.trim(),
+                              });
+                              setMagicBusy(false);
+                              if (ok) {
+                                setMagicClientId("");
+                                setMagicClientSecret("");
+                                setMagicMode("none");
+                              }
+                            }}
+                          >
+                            Save key
+                          </button>
+                          <button type="button" class="btn btn-sm" onClick={() => setMagicMode("none")}>
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {magicMode === "register" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                        <input
+                          type="text"
+                          aria-label="Openverse app name"
+                          placeholder="App name (unique on Openverse)"
+                          value={magicRegName}
+                          onInput={(e) => setMagicRegName((e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <input
+                          type="email"
+                          aria-label="Email for Openverse verification"
+                          placeholder="you@example.com"
+                          value={magicRegEmail}
+                          onInput={(e) => setMagicRegEmail((e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <div style={{ display: "flex", gap: "6px" }}>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled={magicBusy || !magicRegName.trim() || !magicRegEmail.trim()}
+                            onClick={async () => {
+                              setMagicBusy(true);
+                              setMagicRegStatus(null);
+                              const res = await registerMagicImagesKey(magicRegName.trim(), magicRegEmail.trim());
+                              setMagicBusy(false);
+                              if (res.ok) {
+                                setMagicRegEmail("");
+                                setMagicMode("none");
+                                setMagicRegStatus("Check your email and click the link from Openverse.");
+                              } else {
+                                setMagicRegStatus(res.error ?? "Registration failed.");
+                              }
+                            }}
+                          >
+                            Register
+                          </button>
+                          <button type="button" class="btn btn-sm" onClick={() => setMagicMode("none")}>
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {magicRegStatus && <div class="mesh-row-sub">{magicRegStatus}</div>}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                      <span class="mesh-row-sub">Licence</span>
+                      <select
+                        aria-label="Magic images licence filter"
+                        value={settings.magicImages.licence ?? "any"}
+                        onChange={(e) => {
+                          const licence = (e.currentTarget as HTMLSelectElement).value as "any" | "commercial" | "cc0";
+                          void setMagicImages({ licence });
+                        }}
+                      >
+                        <option value="any">Any open licence</option>
+                        <option value="commercial">Commercial use OK</option>
+                        <option value="cc0">No credit needed (CC0 / PD)</option>
+                      </select>
+                    </div>
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }} title="Send mature=false to Openverse">
+                      <span class="mesh-row-sub">Hide sensitive images</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.magicImages.hideSensitive !== false}
+                        aria-label="Hide sensitive images"
+                        class={settings.magicImages.hideSensitive !== false ? "switch switch-on" : "switch"}
+                        onClick={() =>
+                          void setMagicImages({ hideSensitive: !(settings.magicImages?.hideSensitive !== false) })
+                        }
+                      >
+                        <span class="switch-knob" />
+                      </button>
+                    </label>
+                  </>
+                )}
+              </div>
               <div class="mesh-setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: "8px" }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
                   <span class="mesh-setting-label">Web search</span>

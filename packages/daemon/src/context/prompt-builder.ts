@@ -62,6 +62,8 @@ export function buildMessagesFromLog(
   opts: {
     /** teacode's memory is on for this agent: the static memory section follows the static prompt. */
     memory?: boolean;
+    /** Magic images (`![caption](✨words)`) are enabled on this device. */
+    magicImages?: boolean;
     /** The session's surface, for a main chat (see systemPromptFor). */
     surface?: SessionSurface;
     /** The session's own Discord writing guide (the prose lab's), if any. */
@@ -173,7 +175,10 @@ export function buildMessagesFromLog(
   }
 
   return {
-    systemPrompt: systemPromptFor(role, opts.surface, opts.prose, { memory: opts.memory }),
+    systemPrompt: systemPromptFor(role, opts.surface, opts.prose, {
+      memory: opts.memory,
+      magicImages: opts.magicImages,
+    }),
     messages,
   };
 }

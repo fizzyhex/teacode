@@ -122,6 +122,15 @@ export function withMemoryText(prompt: string, memory: boolean | undefined): str
   return memory === true ? `${prompt.trimEnd()}\n\n${MEMORY_PROMPT_SECTION}\n` : prompt;
 }
 
+/** One-line magic images instruction appended only when magic images are enabled on this device. */
+export const MAGIC_IMAGES_PROMPT_LINE =
+  "You can illustrate a reply with a stock photo: `![caption](✨search words)`. teacode finds an openly licensed image and credits it. Use one when a picture genuinely helps.";
+
+/** `prompt` with the one-line magic images mention appended when enabled. */
+export function withMagicImagesText(prompt: string, enabled: boolean | undefined): string {
+  return enabled === true ? `${prompt.trimEnd()}\n\n${MAGIC_IMAGES_PROMPT_LINE}\n` : prompt;
+}
+
 /**
  * The built-in loop's main-chat system prompt for a Discord session written by
  * `prose`: the static prompt, the memory section when memory is on, then the
@@ -159,15 +168,17 @@ export function systemPromptFor(
   surface?: SessionSurface,
   /** The session's own writing guide (the prose lab's), in place of the embedded one. */
   prose?: string,
-  /** teacode's memory is on for this agent (memoryEnabledFor): the memory section follows the static prompt. */
-  opts: { memory?: boolean } = {},
+  /** Optional per-device prompt additions (memory section, magic images one-liner). */
+  opts: { memory?: boolean; magicImages?: boolean } = {},
 ): string {
-  if (role === "researcher") return RESEARCHER_SYSTEM_PROMPT;
+  if (role === "researcher") return withMagicImagesText(RESEARCHER_SYSTEM_PROMPT, opts.magicImages);
   if (role === "licensing") return LICENSING_SYSTEM_PROMPT;
   const memory = opts.memory === true;
-  if (surface !== "discord") return withMemoryText(STATIC_SYSTEM_PROMPT, memory);
-  if (prose !== undefined) return discordSystemPrompt(prose, memory);
-  return memory ? DISCORD_STATIC_SYSTEM_PROMPT_WITH_MEMORY : DISCORD_STATIC_SYSTEM_PROMPT;
+  let base: string;
+  if (surface !== "discord") base = withMemoryText(STATIC_SYSTEM_PROMPT, memory);
+  else if (prose !== undefined) base = discordSystemPrompt(prose, memory);
+  else base = memory ? DISCORD_STATIC_SYSTEM_PROMPT_WITH_MEMORY : DISCORD_STATIC_SYSTEM_PROMPT;
+  return withMagicImagesText(base, opts.magicImages);
 }
 
 /**

@@ -1,7 +1,13 @@
 import type { AgentRole, ModelBehaviorKey, ModelInfo, ModelTransport } from "@teacode/protocol";
 import { NATIVE_MEMORY_LINE } from "../memory/memory-text.ts";
 import { OPTIONAL_PROSE } from "./prose.ts";
-import { AGY_STATIC_SYSTEM_PROMPT, agyDiscordSystemPrompt, LICENSING_SYSTEM_PROMPT, withMemoryText } from "./system-prompt.ts";
+import {
+  AGY_STATIC_SYSTEM_PROMPT,
+  agyDiscordSystemPrompt,
+  LICENSING_SYSTEM_PROMPT,
+  MAGIC_IMAGES_PROMPT_LINE,
+  withMemoryText,
+} from "./system-prompt.ts";
 
 /**
  * Per-model behaviour settings (`models.setBehavior`, owner only; kept in
@@ -201,6 +207,8 @@ export function stockDrops(model: BehaviorModel): Set<TeacodeFeature> {
 export interface InstructionOptions {
   /** teacode's memory is on for this agent (memoryEnabledFor): its line goes in the `tc` list. */
   memory?: boolean;
+  /** Magic images (`![caption](✨words)`) are enabled on this device. */
+  magicImages?: boolean;
 }
 
 /**
@@ -244,6 +252,9 @@ export function nativeAgentInstructions(drop: ReadonlySet<TeacodeFeature> = new 
   }
   if (has("visuals")) {
     lines.push("When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.");
+  }
+  if (opts.magicImages === true) {
+    lines.push(MAGIC_IMAGES_PROMPT_LINE);
   }
   return lines.join("\n");
 }

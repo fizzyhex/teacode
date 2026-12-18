@@ -21,6 +21,9 @@ import {
   WebSearchBackendSchema,
   type WebSearchBackend,
   type WebSearchSettingsInfo,
+  MagicImagesLicenceSchema,
+  type MagicImagesLicence,
+  type MagicImagesSetInput,
 } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import { cleanIdleMinutes } from "../push/attendance.ts";
@@ -65,6 +68,8 @@ export interface DaemonSettings {
   memory: boolean;
   /** Web search backend configuration (e.g. self-hosted SearXNG URL). */
   webSearch?: WebSearchSettings;
+  /** Magic images (Openverse stock photos). Secret stays in settings.json (0600) and is never sent to clients. */
+  magicImages?: MagicImagesSettings;
   /**
    * The Discord bot (`discord.configure`). The token stays in this file (0600): it is
    * never sent to clients and never put in an agent's environment.
@@ -81,6 +86,16 @@ export interface WebSearchSettings {
   peerId?: string;
   /** Opt-in: allow linked mesh peers to query this device's local SearXNG instance. */
   shareSearxng?: boolean;
+}
+
+export interface MagicImagesSettings {
+  enabled: boolean;
+  clientId?: string;
+  clientSecret?: string;
+  verified?: boolean;
+  licence: MagicImagesLicence;
+  /** Hide sensitive/mature images (`mature=false`). On by default. */
+  hideSensitive: boolean;
 }
 
 export interface DiscordSettings {
@@ -272,12 +287,66 @@ export function parseWebSearch(raw: unknown): WebSearchSettings | undefined {
   };
 }
 
+export function parseMagicImages(raw: unknown): MagicImagesSettings | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const clientId = str(r.clientId);
+  const clientSecret = str(r.clientSecret);
+  const parsedLicence = MagicImagesLicenceSchema.safeParse(r.licence);
+  const licence: MagicImagesLicence = parsedLicence.success ? parsedLicence.data : "any";
+  const hideSensitive = r.hideSensitive !== false;
+  const enabled = r.enabled === true;
+  const verified = Boolean(clientId && clientSecret && r.verified === true);
+  if (!enabled && !clientId && !clientSecret && licence === "any" && hideSensitive) return undefined;
+  return {
+    enabled,
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(verified ? { verified: true } : {}),
+    licence,
+    hideSensitive,
+  };
+}
+
+export function mergeMagicImages(
+  prev: MagicImagesSettings | undefined,
+  patch: MagicImagesSetInput,
+): MagicImagesSettings {
+  let clientId = prev?.clientId;
+  let clientSecret = prev?.clientSecret;
+  let verified = prev?.verified;
+  if (patch.clearKey) {
+    clientId = undefined;
+    clientSecret = undefined;
+    verified = undefined;
+  } else {
+    const nextId = patch.clientId?.trim();
+    const nextSecret = patch.clientSecret?.trim();
+    if (nextId !== undefined || nextSecret !== undefined) {
+      if (nextId !== undefined) clientId = nextId || undefined;
+      if (nextSecret !== undefined) clientSecret = nextSecret || undefined;
+      // Changing credentials resets verified until headers confirm it.
+      verified = undefined;
+    }
+  }
+  return {
+    enabled: patch.enabled ?? prev?.enabled ?? false,
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(verified && clientId && clientSecret ? { verified: true } : {}),
+    licence: patch.licence ?? prev?.licence ?? "any",
+    hideSensitive: patch.hideSensitive ?? prev?.hideSensitive ?? true,
+  };
+}
+
 /** Reads the settings; a missing or corrupt file gives the defaults. */
 export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
   const parsedLicensing = LicensingPreferenceSchema.safeParse(raw.licensing);
   const discord = parseDiscord(raw.discord);
   const webSearch = parseWebSearch(raw.webSearch);
+  const magicImages = parseMagicImages(raw.magicImages);
   return {
     approvals: parseApprovals(raw),
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
@@ -291,6 +360,7 @@ export function readSettings(home: string): DaemonSettings {
     memory: raw.memory === true,
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
     ...(webSearch ? { webSearch } : {}),
+    ...(magicImages ? { magicImages } : {}),
     ...(discord ? { discord } : {}),
   };
 }
@@ -351,6 +421,11 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
     const cleaned = parseWebSearch(patch.webSearch);
     if (cleaned) next.webSearch = cleaned;
     else delete next.webSearch;
+  }
+  if (patch.magicImages !== undefined) {
+    const cleaned = parseMagicImages(patch.magicImages);
+    if (cleaned) next.magicImages = cleaned;
+    else delete next.magicImages;
   }
   // Endpoints saved before ids get theirs (the name they were known by) whenever the file is saved.
   if (!patch.endpoints && Array.isArray(next.endpoints)) next.endpoints = next.endpoints.map(withId);
@@ -429,5 +504,12 @@ export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = 
     memory: s.memory,
     ...(extra.memoryDir ? { memoryDir: extra.memoryDir } : {}),
     ...(s.webSearch ? { webSearch: s.webSearch as WebSearchSettingsInfo } : {}),
+    magicImages: {
+      enabled: s.magicImages?.enabled === true,
+      hasKey: Boolean(s.magicImages?.clientId && s.magicImages?.clientSecret),
+      verified: Boolean(s.magicImages?.clientId && s.magicImages?.clientSecret && s.magicImages?.verified),
+      licence: s.magicImages?.licence ?? "any",
+      hideSensitive: s.magicImages?.hideSensitive !== false,
+    },
   };
 }

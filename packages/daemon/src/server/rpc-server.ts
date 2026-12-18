@@ -49,12 +49,14 @@ import { resolveCwd } from "../storage/paths.ts";
 import {
   cleanNickname,
   mergeEndpointKeys,
+  mergeMagicImages,
   parseAppIcon,
   parseWebSearch,
   nicknameKey,
   readSettings,
   settingsInfo,
   writeSettings,
+  type MagicImagesSettings,
   type WebSearchSettings,
 } from "../storage/settings.ts";
 import { fetchSearxngJson, resolveSearxngUrl } from "../tools/web-tools.ts";
@@ -2084,6 +2086,17 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { data };
       }
 
+      case "magicImages.register": {
+        const name = String(params.name ?? "").trim();
+        const email = String(params.email ?? "").trim();
+        await this.engine.magicImages.registerKey(name, email);
+        const info: DaemonSettingsInfo = settingsInfo(readSettings(this.home), {
+          memoryDir: memoryRoot(this.home),
+        });
+        this.broadcastEvent({ type: "settings.updated", settings: info });
+        return { ok: true, settings: info };
+      }
+
       case "discord.configure": {
         const result = await this.discord.configure(params.token as string);
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
@@ -2171,12 +2184,19 @@ export class DaemonRpcServer implements UiCommandRouter {
           appIcon?: ReturnType<typeof parseAppIcon>;
           memory?: boolean;
           webSearch?: WebSearchSettings;
+          magicImages?: MagicImagesSettings;
         } = {};
         if (typeof params.memory === "boolean") patch.memory = params.memory;
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);
         if (params.webSearch !== undefined) patch.webSearch = parseWebSearch(params.webSearch) ?? {};
+        if (params.magicImages !== undefined) {
+          patch.magicImages = mergeMagicImages(
+            readSettings(this.home).magicImages,
+            params.magicImages as Parameters<typeof mergeMagicImages>[1],
+          );
+        }
         if (Array.isArray(params.endpoints)) {
           patch.endpoints = mergeEndpointKeys(
             readSettings(this.home).endpoints,

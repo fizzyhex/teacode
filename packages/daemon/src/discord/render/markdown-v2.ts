@@ -69,10 +69,31 @@ function specialLink(state: StateInline, silent: boolean): boolean {
   return true;
 }
 
+/** Safe `<sub>...</sub>` inline tag (credit lines) with html: false kept intact. */
+function subTag(state: StateInline, silent: boolean): boolean {
+  const start = state.pos;
+  if (!state.src.startsWith("<sub>", start)) return false;
+  const lineEnd = state.src.indexOf("\n", start);
+  const limit = lineEnd < 0 ? state.posMax : Math.min(lineEnd, state.posMax);
+  const close = state.src.indexOf("</sub>", start + 5);
+  if (close < 0 || close >= limit) return false;
+  if (!silent) {
+    const innerSrc = state.src.slice(start + 5, close);
+    state.push("tc_sub_open", "sub", 1);
+    const innerTokens: Token[] = [];
+    state.md.inline.parse(innerSrc, state.md, state.env, innerTokens);
+    for (const tok of innerTokens) state.tokens.push(tok);
+    state.push("tc_sub_close", "sub", -1);
+  }
+  state.pos = close + 6;
+  return true;
+}
+
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true, typographer: false });
 md.validateLink = (url) => resolveLink(url).kind !== "dead" || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url.trim());
 md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
 md.inline.ruler.before("link", "tc_special_link", specialLink);
+md.inline.ruler.before("text", "tc_sub", subTag);
 
 // ---------------------------------------------------------------------------
 // Tokens -> blocks
@@ -86,6 +107,8 @@ interface Env {
   media: Block[];
   /** Attachment names already placed (a file linked twice goes up once). */
   placed: Set<string>;
+  /** Credited gallery items placed so far in this reply (Discord caps galleries at 10 items per message). */
+  galleryItemsPlaced: number;
 }
 
 /** Audio and video a plain link may point at: the file goes up with the answer. */
@@ -196,10 +219,155 @@ function paragraph(inline: Token, env: Env): Block[] {
   const kids = inline.children ?? [];
   collectMedia(kids, env);
   if (env.top) {
-    const special = linkRow(kids, env.ctx) ?? imageRow(kids, env.ctx);
+    const special = linkRow(kids, env.ctx) ?? creditedImageBlock(kids, env) ?? imageRow(kids, env.ctx) ?? subOnlyBlock(kids, env.ctx);
     if (special) return special;
   }
   return text(escapeLineStarts(inlineToDiscord(kids, env.ctx)));
+}
+
+/** A standalone `<sub>...</sub>` paragraph becomes `-# ...` subtext. */
+function subOnlyBlock(kids: Token[], ctx: RenderContext): Block[] | null {
+  const meaningful = kids.filter((t) => !isGap(t));
+  if (meaningful.length < 2 || meaningful[0]!.type !== "tc_sub_open" || meaningful[meaningful.length - 1]!.type !== "tc_sub_close") {
+    return null;
+  }
+  // Ensure there is only a single top-level sub span in this paragraph.
+  let depth = 0;
+  for (let i = 0; i < meaningful.length; i++) {
+    if (meaningful[i]!.type === "tc_sub_open") depth++;
+    else if (meaningful[i]!.type === "tc_sub_close") {
+      depth--;
+      if (depth === 0 && i !== meaningful.length - 1) return null;
+    }
+  }
+  const inner = meaningful.slice(1, -1);
+  const body = inlineToDiscord(inner, ctx).trim();
+  return body ? [{ t: "text", text: `-# ${body}` }] : [];
+}
+
+/** Extract the first HTTP(S) link href from a credit token slice, if any. */
+function firstCreditUrl(tokens: Token[]): string | null {
+  for (const t of tokens) {
+    if (t.type === "link_open") {
+      const href = t.attrGet("href") ?? "";
+      const r = resolveLink(href);
+      const url = r.kind === "web" ? httpUrl(r) : undefined;
+      if (url) return url;
+    }
+  }
+  return null;
+}
+
+/**
+ * A paragraph made of image(s) paired with `<sub>...</sub>` credit lines (magic images):
+ * renders as an attachment gallery plus `-#` credit subtext. Once a reply exceeds
+ * Discord's 10-item gallery cap, extra images become links.
+ */
+function creditedImageBlock(kids: Token[], env: Env): Block[] | null {
+  const entries: Array<{ kind: "image"; token: Token } | { kind: "sub"; tokens: Token[] }> = [];
+  let hasImage = false;
+  let hasSub = false;
+
+  for (let i = 0; i < kids.length; i++) {
+    const t = kids[i]!;
+    if (isGap(t)) continue;
+    if (t.type === "image") {
+      hasImage = true;
+      entries.push({ kind: "image", token: t });
+    } else if (t.type === "tc_sub_open") {
+      let close = i + 1;
+      while (close < kids.length && kids[close]!.type !== "tc_sub_close") close++;
+      if (close >= kids.length) return null;
+      hasSub = true;
+      entries.push({ kind: "sub", tokens: kids.slice(i + 1, close) });
+      i = close;
+    } else {
+      return null;
+    }
+  }
+
+  if (!hasImage || !hasSub) return null;
+
+  const galleryItems: { url: string; description?: string; attachments?: { name: string; path: string }[] }[] = [];
+  const creditLines: string[] = [];
+  const overflowLinks: string[] = [];
+  const more: Block[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (e.kind === "sub") {
+      const line = inlineToDiscord(e.tokens, env.ctx).trim();
+      if (line) creditLines.push(`-# ${line}`);
+      continue;
+    }
+
+    const t = e.token;
+    const src = t.attrGet("src") ?? "";
+    const alt = inlineToPlain(t.children ?? []);
+    const path = fileLinkPath(src);
+    const local = path ? env.ctx.localImage?.(path) : undefined;
+    const nextEntry = entries[i + 1];
+    const pairedCreditUrl = nextEntry?.kind === "sub" ? firstCreditUrl(nextEntry.tokens) : null;
+
+    // Discord caps gallery items at 10 per message; any extra magic images become links.
+    if (env.galleryItemsPlaced >= LIMITS.galleryItems) {
+      const label = escapeText(alt || (path ? fileBaseName(path) : src));
+      if (pairedCreditUrl) {
+        overflowLinks.push(`[${label}](${pairedCreditUrl.replace(/[()\s]/g, (c) => encodeURIComponent(c))})`);
+      } else if (isWebImage(src)) {
+        overflowLinks.push(`[${label}](${src.trim().replace(/[()\s]/g, (c) => encodeURIComponent(c))})`);
+      } else {
+        overflowLinks.push(`\`${alt || (path ? fileBaseName(path) : src)}\``);
+      }
+      // Consume the paired credit line if we already linked to its source.
+      if (nextEntry?.kind === "sub" && pairedCreditUrl) {
+        i++;
+      }
+      continue;
+    }
+
+    if (local?.kind === "file" && path) {
+      more.push({ t: "file", name: local.name, attachments: [{ name: local.name, path }] });
+    } else if (local?.kind === "too-big" && path) {
+      overflowLinks.push(`-# ${escapeText(fileBaseName(path))} is too big to attach.`);
+    } else if (local?.kind === "svg" && path) {
+      env.galleryItemsPlaced++;
+      more.push({
+        t: "gallery",
+        items: [{ url: `attachment://${local.name}`, description: alt || "SVG image" }],
+        rasterJobs: [{ name: local.name, kind: "svg", source: local.source, fallback: "", fallbackFile: { name: local.fallbackName, path } }],
+      });
+    } else if (local && path) {
+      env.galleryItemsPlaced++;
+      galleryItems.push({
+        url: `attachment://${local.name}`,
+        description: alt || undefined,
+        attachments: [{ name: local.name, path }],
+      });
+    } else if (isWebImage(src)) {
+      env.galleryItemsPlaced++;
+      galleryItems.push({ url: src.trim(), description: alt || undefined });
+    } else {
+      overflowLinks.push(path ? `\`${alt || fileBaseName(path)}\`` : escapeText(alt));
+    }
+  }
+
+  const out: Block[] = [];
+  if (galleryItems.length > 0) {
+    out.push({
+      t: "gallery",
+      items: galleryItems.map((m) => ({ url: m.url, description: m.description })),
+      attachments: galleryItems.flatMap((m) => m.attachments ?? []),
+    });
+  }
+  out.push(...more);
+  if (creditLines.length > 0) {
+    out.push({ t: "text", text: creditLines.join("\n") });
+  }
+  if (overflowLinks.length > 0) {
+    out.push({ t: "text", text: overflowLinks.join("\n") });
+  }
+  return out;
 }
 
 const isGap = (t: Token) => t.type === "softbreak" || t.type === "hardbreak" || (t.type === "text" && !t.content.trim());
@@ -381,7 +549,7 @@ function table(tokens: Token[]): string {
 
 export function renderMarkdown(md_: string, ctx: RenderContext = {}, opts: RenderOptions = {}): RenderResult {
   const maxMessages = Math.max(1, opts.maxMessages ?? 3);
-  const blocks = blocksOf(md.parse(md_, {}), { ctx, top: true, media: [], placed: new Set() });
+  const blocks = blocksOf(md.parse(md_, {}), { ctx, top: true, media: [], placed: new Set(), galleryItemsPlaced: 0 });
   const packer = new Packer();
   for (const b of blocks) packer.add(b);
 

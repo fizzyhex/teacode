@@ -52,6 +52,7 @@ import {
   isSafeId,
   resolveCwd,
   resolveSessionSectionFile,
+  getSessionChatDir,
   toDisplayPath,
 } from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
@@ -77,6 +78,8 @@ import { memoryUndoneNote } from "../memory/memory-prompt.ts";
 import { MEMORY_INDEX_MACRO_ID, MemoryService } from "../memory/memory-service.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { readSettings } from "../storage/settings.ts";
+import { OpenverseClient } from "../magic-images/openverse.ts";
+import { hasMagicImageSyntax, magicImagesFailureNote, resolveMagicImages } from "../magic-images/resolver.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
 import {
@@ -357,6 +360,9 @@ export class SessionEngine {
   readonly mcp: McpHub;
   /** Agent memory across sessions (`tc memory`, the index note; see memory/). */
   readonly memory: MemoryService;
+  /** Per-device Openverse client for `![caption](✨words)` magic images. */
+  readonly magicImages: OpenverseClient;
+  private readonly resolvingMagicPaths = new Set<string>();
   readonly shells: ShellManager;
   /** Sandboxed sessions (sandbox/): their workers, network grants and kept write grants. */
   readonly sandbox: SandboxService;
@@ -492,6 +498,8 @@ export class SessionEngine {
       /** Overrides for the sandbox core (tests: a fake worker, availability, staging). */
       sandbox?: Partial<SandboxServiceDeps>;
       memory?: MemoryService;
+      /** Override Openverse client for tests. */
+      magicImages?: OpenverseClient;
       /** The headless browsers (tests: a fake launcher). */
       headless?: HeadlessBrowsers;
     } = {},
@@ -500,6 +508,10 @@ export class SessionEngine {
     this.store = opts.store ?? new SessionStore();
     this.memory =
       opts.memory ?? new MemoryService({ home: teacodeHome(), sessionsRoot: () => absoluteSessionsRoot(defaultSessionsRoot()) });
+    this.magicImages = opts.magicImages ?? new OpenverseClient({ home: teacodeHome() });
+    this.store.setSectionTransform((sessionId, content, transformOpts) =>
+      this.resolveSectionMagicImages(sessionId, content, transformOpts.subagentId),
+    );
     this.registry = opts.registry ?? new ModelRegistry();
     // Provider install progress, model-catalog changes and approval prompts.
     this.registry.onEvent((event) => {
@@ -628,19 +640,80 @@ export class SessionEngine {
         return Boolean(set && (set.has(filePath) || set.has(displayPath)));
       },
       (sessionId, section) => {
-        // The file alone doesn't say who wrote it: the log does.
-        void this.store
-          .sectionAuthor(sessionId, section.id, section.subagentId)
-          .catch(() => undefined)
-          .then((author) => {
-            this.emit({
-              type: "section.updated",
-              sessionId,
-              section: author ? { ...section, agentId: author.agent, author } : section,
-            });
+        // Resolve magic images added via `tc edit` / file edits on response files.
+        const handleSection = async () => {
+          let current = section;
+          if (
+            this.magicImagesEnabled() &&
+            hasMagicImageSyntax(current.content) &&
+            !this.resolvingMagicPaths.has(current.path)
+          ) {
+            this.resolvingMagicPaths.add(current.path);
+            try {
+              const resolved = await this.resolveSectionMagicImages(sessionId, current.content, current.subagentId);
+              if (resolved !== current.content) {
+                await writeFile(current.path, resolved, "utf8");
+                current = { ...current, content: resolved, updatedAt: new Date().toISOString() };
+              }
+            } catch {
+              // Keep original content on unexpected error
+            } finally {
+              this.resolvingMagicPaths.delete(current.path);
+            }
+          }
+          // The file alone doesn't say who wrote it: the log does.
+          const author = await this.store
+            .sectionAuthor(sessionId, current.id, current.subagentId)
+            .catch(() => undefined);
+          this.emit({
+            type: "section.updated",
+            sessionId,
+            section: author ? { ...current, agentId: author.agent, author } : current,
           });
+        };
+        void handleSection();
       },
     );
+  }
+
+  magicImagesEnabled(): boolean {
+    return this.magicImages.getSettings().enabled === true;
+  }
+
+  private async resolveSectionMagicImages(
+    sessionId: string,
+    content: string,
+    subagentId?: string,
+  ): Promise<string> {
+    if (!this.magicImagesEnabled() || !hasMagicImageSyntax(content)) return content;
+    const sessionChatDir = getSessionChatDir(this.store.paths, sessionId);
+    const displayPrefix = `~/.chat/${sessionId}`;
+    const result = await resolveMagicImages(content, {
+      client: this.magicImages,
+      sessionChatDir,
+      displayPrefix,
+    });
+    if (result.resolvedCount > 0 || result.failures.length > 0) {
+      await this.store
+        .appendLog(
+          sessionId,
+          {
+            type: "magic_images",
+            resolved: result.resolvedCount,
+            failed: result.failures.length,
+            apiCalls: result.apiCalls,
+            cacheHits: result.cacheHits,
+            durationMs: result.durationMs,
+          } as never,
+          subagentId,
+        )
+        .catch(() => {});
+    }
+    const failNote = magicImagesFailureNote(result.failures);
+    if (failNote) {
+      await this.injectNote(sessionId, formatNote(failNote), subagentId).catch(() => {});
+    }
+    return result.content;
   }
 
   onEvent(listener: EventListener): () => void {
@@ -4117,7 +4190,13 @@ export class SessionEngine {
         // The one memory gate (setting, role, stock mode, and not a sandboxed or prose lab session):
         // the prompt section here, the vendor line in the adapters.
         const memoryOn = this.memoryOnFor(freshMeta, effectiveRole, resolved.model);
-        const built = buildMessagesFromLog(logEntries, effectiveRole, { memory: memoryOn, surface, prose });
+        const magicImagesOn = this.magicImagesEnabled();
+        const built = buildMessagesFromLog(logEntries, effectiveRole, {
+          memory: memoryOn,
+          magicImages: magicImagesOn,
+          surface,
+          prose,
+        });
         const messages = built.messages;
         // The model's optional prose goes after the static prompt (and the memory section), so the prefix
         // stays byte-stable. On Discord the session's writing guide stands in for it.
@@ -4179,6 +4258,7 @@ export class SessionEngine {
           ...(prose !== undefined ? { prose } : {}),
           signal: abortController.signal,
           ...(memoryOn ? { memory: true } : {}),
+          ...(magicImagesOn ? { magicImages: true } : {}),
           ...(opts.vendorAttach ? { attach: true } : {}),
         });
         // An interrupt (send now) lets a vendor agent wind down, so it is idle
@@ -4365,8 +4445,14 @@ export class SessionEngine {
         const assistantText = writer.text;
         const lastReply = writer.last;
         const persistedPlainTextSection: ChatSection | null = lastReply?.section ?? null;
-        if (lastReply && completedToolCalls.length === 0) finalSummaryText = lastReply.text;
         const replySectionIds = writer.sectionIds;
+        const loggedAssistantText =
+          persistedPlainTextSection && replySectionIds.length <= 1
+            ? persistedPlainTextSection.content
+            : assistantText;
+        if (lastReply && completedToolCalls.length === 0) {
+          finalSummaryText = persistedPlainTextSection?.content ?? lastReply.text;
+        }
 
         await this.store.appendLog(
           sessionId,
@@ -4374,7 +4460,7 @@ export class SessionEngine {
             type: "assistant",
             agent: resolved.model.agentAlias,
             model: `${resolved.model.provider}/${resolved.model.id}`,
-            text: assistantText,
+            text: loggedAssistantText,
             thinking: assistantThinking || undefined,
             thinkingBlocks: storedThinkingBlocks(thinkingBlocks, assistantThinking),
             toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,

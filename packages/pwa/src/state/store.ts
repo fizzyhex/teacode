@@ -1376,6 +1376,62 @@ export async function setWebSearch(webSearch: NonNullable<DaemonSettingsInfo["we
   }
 }
 
+export async function setMagicImages(patch: {
+  enabled?: boolean;
+  licence?: "any" | "commercial" | "cc0";
+  hideSensitive?: boolean;
+  clientId?: string;
+  clientSecret?: string;
+  clearKey?: boolean;
+}): Promise<boolean> {
+  const before = daemonSettings.value;
+  const prevMagic = before.magicImages ?? {
+    enabled: false,
+    hasKey: false,
+    verified: false,
+    licence: "any" as const,
+    hideSensitive: true,
+  };
+  daemonSettings.value = {
+    ...before,
+    magicImages: {
+      ...prevMagic,
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.licence !== undefined ? { licence: patch.licence } : {}),
+      ...(patch.hideSensitive !== undefined ? { hideSensitive: patch.hideSensitive } : {}),
+      ...(patch.clearKey ? { hasKey: false, verified: false } : {}),
+    },
+  };
+  if (isDemoMesh()) return true;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { magicImages: patch });
+    if (res) daemonSettings.value = res;
+    return true;
+  } catch (err) {
+    daemonSettings.value = before;
+    if (!isNotImplementedError(err)) {
+      showToast(err instanceof Error ? err.message : "Could not update magic images setting.");
+    }
+    return false;
+  }
+}
+
+export async function registerMagicImagesKey(name: string, email: string): Promise<{ ok: boolean; error?: string }> {
+  if (isDemoMesh()) return { ok: true };
+  try {
+    const res = await rpc.call<{ ok: boolean; settings?: DaemonSettingsInfo }>("magicImages.register", {
+      name,
+      email,
+    });
+    if (res?.settings) daemonSettings.value = res.settings;
+    return { ok: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not register Openverse key.";
+    showToast(message);
+    return { ok: false, error: message };
+  }
+}
+
 export async function setAvailableToDevices(enabled: boolean): Promise<void> {
   const before = daemonSettings.value;
   daemonSettings.value = { ...before, availableToDevices: enabled };

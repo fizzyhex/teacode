@@ -213,6 +213,7 @@ export const METHOD_RULES = {
   "mcp.restart": owner,
   "mcp.call": owner,
   "web.search": owner,
+  "magicImages.register": owner,
 } as const satisfies Record<RpcMethodName, MethodRule>;
 
 const LEVEL_RANK: Record<AccessLevel, number> = { view: 0, chat: 1, drive: 2 };

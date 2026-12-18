@@ -1355,6 +1355,16 @@ export class SessionStore {
     };
   }
 
+  private sectionTransform:
+    | ((sessionId: string, content: string, opts: { subagentId?: string }) => Promise<string>)
+    | null = null;
+
+  setSectionTransform(
+    fn: ((sessionId: string, content: string, opts: { subagentId?: string }) => Promise<string>) | null,
+  ): void {
+    this.sectionTransform = fn;
+  }
+
   async writeSection(
     sessionId: string,
     content: string,
@@ -1365,6 +1375,9 @@ export class SessionStore {
       preallocated?: { id: string; path: string; displayPath: string };
     } = {},
   ): Promise<ChatSection> {
+    const finalContent = this.sectionTransform
+      ? await this.sectionTransform(sessionId, content, { subagentId: opts.subagentId })
+      : content;
     const target = opts.preallocated ?? (await this.allocateNextSectionPath(sessionId, opts.subagentId));
     // The author goes in first, so a watcher event for the new file finds it.
     if (opts.author) {
@@ -1374,13 +1387,13 @@ export class SessionStore {
         opts.subagentId,
       );
     }
-    await writeFile(target.path, content, "utf8");
+    await writeFile(target.path, finalContent, "utf8");
     const now = new Date().toISOString();
     return {
       id: target.id,
       path: target.path,
       displayPath: target.displayPath,
-      content,
+      content: finalContent,
       pinned: false,
       agentId: opts.author?.agent,
       author: opts.author,

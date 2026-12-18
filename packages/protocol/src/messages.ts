@@ -1544,6 +1544,31 @@ export const WebSearchSettingsSchema = z.object({
 });
 export type WebSearchSettingsInfo = z.infer<typeof WebSearchSettingsSchema>;
 
+/** Openverse licence filter for magic images (`![caption](✨words)`). */
+export const MagicImagesLicenceSchema = z.enum(["any", "commercial", "cc0"]);
+export type MagicImagesLicence = z.infer<typeof MagicImagesLicenceSchema>;
+
+/** Magic images settings as clients see them: the Openverse client secret never leaves the daemon. */
+export const MagicImagesInfoSchema = z.object({
+  enabled: z.boolean(),
+  hasKey: z.boolean(),
+  verified: z.boolean(),
+  licence: MagicImagesLicenceSchema,
+  hideSensitive: z.boolean(),
+});
+export type MagicImagesInfo = z.infer<typeof MagicImagesInfoSchema>;
+
+/** Magic images settings patch for `settings.set`. */
+export const MagicImagesSetSchema = z.object({
+  enabled: z.boolean().optional(),
+  licence: MagicImagesLicenceSchema.optional(),
+  hideSensitive: z.boolean().optional(),
+  clientId: z.string().max(256).optional(),
+  clientSecret: z.string().max(512).optional(),
+  clearKey: z.boolean().optional(),
+});
+export type MagicImagesSetInput = z.infer<typeof MagicImagesSetSchema>;
+
 /** `settings.get` / `settings.updated`. */
 export const DaemonSettingsInfoSchema = z.object({
   /** The default approval mode is not "unrestricted" (kept for older clients; see approvalMode). */
@@ -1574,6 +1599,8 @@ export const DaemonSettingsInfoSchema = z.object({
   memoryDir: z.string().optional(),
   /** Web search backend configuration (SearXNG URL or mesh peer, donsetch, none/auto, and opt-in mesh sharing). */
   webSearch: WebSearchSettingsSchema.optional(),
+  /** Magic images (Openverse stock photo illustration). Secret never leaves the daemon. */
+  magicImages: MagicImagesInfoSchema.optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -2344,6 +2371,13 @@ export const RpcMethods = {
     appIcon: AppIconSchema.optional(),
     memory: z.boolean().optional(),
     webSearch: WebSearchSettingsSchema.optional(),
+    magicImages: MagicImagesSetSchema.optional(),
+  }),
+
+  /** Register a new Openverse API key on behalf of the owner (`POST /v1/auth_tokens/register/`). */
+  "magicImages.register": z.object({
+    name: z.string().min(1).max(128),
+    email: z.string().email().max(256),
   }),
 
   /** Mesh peer opt-in SearXNG proxy: query this device's local SearXNG when `webSearch.shareSearxng` is enabled. */

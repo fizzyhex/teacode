@@ -396,10 +396,30 @@ function createMarkdownRenderer(agentLinks = true): MarkdownIt {
 
   md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
   if (agentLinks) md.inline.ruler.before("link", "tc_special_link", specialLink);
+  md.inline.ruler.before("text", "tc_sub", (state, silent) => {
+    const start = state.pos;
+    if (!state.src.startsWith("<sub>", start)) return false;
+    const lineEnd = state.src.indexOf("\n", start);
+    const limit = lineEnd < 0 ? state.posMax : Math.min(lineEnd, state.posMax);
+    const close = state.src.indexOf("</sub>", start + 5);
+    if (close < 0 || close >= limit) return false;
+    if (!silent) {
+      const innerSrc = state.src.slice(start + 5, close);
+      state.push("tc_sub_open", "sub", 1);
+      const innerTokens: Token[] = [];
+      state.md.inline.parse(innerSrc, state.md, state.env, innerTokens);
+      for (const tok of innerTokens) state.tokens.push(tok);
+      state.push("tc_sub_close", "sub", -1);
+    }
+    state.pos = close + 6;
+    return true;
+  });
   md.core.ruler.push("tc_teacode", teacodeCore);
   md.core.ruler.push("tc_fence_closed", markClosedFences);
 
   const rules = md.renderer.rules;
+  rules.tc_sub_open = () => '<sub class="md-sub">';
+  rules.tc_sub_close = () => "</sub>";
 
   rules.link_open = (tokens, idx) => {
     const token = tokens[idx]!;

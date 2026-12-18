@@ -181,6 +181,8 @@ export interface StreamRequest {
   signal?: AbortSignal;
   /** teacode's memory is on for this agent (see memory/memory-prompt.ts): vendor agents get its line in their instructions. */
   memory?: boolean;
+  /** Magic images (`![caption](✨words)`) are enabled on this device. */
+  magicImages?: boolean;
   /**
    * Show the turn the agent started by itself (Claude Code after a background
    * task finished; see VendorEvent "self_turn"): nothing is sent to it, the
