@@ -110,10 +110,9 @@ export async function postChunks(opts: {
       ? { parse: [], replied_user: !target.noReplyPing, ...(target.pingUsers?.length ? { users: target.pingUsers } : {}) }
       : { parse: [] };
     const lead = first && target.lead ? target.lead : undefined;
-    const detailsId = last && turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
-    const viewing = last && turn.viewing ? `\n-# ${turn.viewing}` : "";
+    const detailsId = last && (turn.toolCalls > 0 || turn.viewed) ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
     const body: RESTPostAPIChannelMessageJSONBody = {
-      content: `${lead ? `${lead}\n${line}` : line}${viewing}`,
+      content: lead ? `${lead}\n${line}` : line,
       ...(detailsId ? { components: [actionRow([detailsButton(detailsId, opts.emoji)])] } : {}),
       allowed_mentions: allowed,
       ...reply,

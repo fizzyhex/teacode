@@ -1,8 +1,9 @@
-// "viewing: bbc.co.uk, … +3" (owner, 2026-12-18): the sites a turn's web
-// fetches and browser opened, on the progress line while it runs and under the
-// answer after. Discord can't show favicons inline, so each domain has an
-// animated stand-in circle before it (`ui:site_<colour>`, emoji/standins.ts),
-// coloured from the favicon the daemon fetched (grey until it's known).
+// The sites a turn's web fetches and browser opened (owner, 2026-12-18): "viewing:
+// bbc.co.uk, … +3" on the progress line while it runs, then "Sites viewed" in the
+// Details view its answer's button opens (the answer itself doesn't list them).
+// Discord can't show favicons inline, so each domain has an animated stand-in
+// circle before it (`ui:site_<colour>`, emoji/standins.ts), coloured from the
+// favicon the daemon fetched (grey until it's known).
 
 import type { ToolRunInfo } from "@teacode/protocol";
 import type { StandinColour } from "./emoji/standins.ts";
@@ -33,13 +34,18 @@ export function displayDomain(host: string): string {
  * or "" when nothing was opened. Hosts that read the same once `www.` is gone count once.
  */
 export function viewingLine(emoji: EmojiSet, hosts: readonly string[], colour: (host: string) => StandinColour, max = VIEWING_MAX): string {
+  const all = siteLines(emoji, hosts, colour);
+  if (all.length === 0) return "";
+  const more = all.length - Math.min(max, all.length);
+  return `viewing: ${all.slice(0, max).join(", ")}${more > 0 ? ` +${more}` : ""}`;
+}
+
+/** Each site once (`www.` gone), in order, as `<stand-in> domain`: the Details view's "Sites viewed". */
+export function siteLines(emoji: EmojiSet, hosts: readonly string[], colour: (host: string) => StandinColour): string[] {
   const seen = new Map<string, string>();
   for (const h of hosts) {
     const d = displayDomain(h);
     if (!seen.has(d)) seen.set(d, h);
   }
-  if (seen.size === 0) return "";
-  const shown = [...seen].slice(0, max).map(([d, h]) => `${emoji.get(`ui:site_${colour(h)}`) ?? FALLBACK} ${escapeText(d)}`);
-  const more = seen.size - Math.min(max, seen.size);
-  return `viewing: ${shown.join(", ")}${more > 0 ? ` +${more}` : ""}`;
+  return [...seen].map(([d, h]) => `${emoji.get(`ui:site_${colour(h)}`) ?? FALLBACK} ${escapeText(d)}`);
 }

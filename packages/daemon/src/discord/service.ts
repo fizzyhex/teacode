@@ -42,7 +42,7 @@ import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
 import { StatusCards } from "./status.ts";
 import { ProgressLines, type ProgressPlace } from "./progress.ts";
-import { viewedHosts, viewingLine } from "./viewing.ts";
+import { siteLines, viewedHosts, viewingLine } from "./viewing.ts";
 import { PagePreviews } from "./page-preview.ts";
 import { channelOutlet, InteractionOutlet, type Outlet } from "./outlet.ts";
 import { placeIdOf, whereOf } from "./commands/interaction.ts";
@@ -169,7 +169,7 @@ interface TurnTrack {
   sectionIds: Set<string>;
   dropped: Set<string>;
   tools: Set<string>;
-  /** The sites its web fetches and browser opened, in order, once each (subagents' too): "viewing: …". */
+  /** The sites its web fetches and browser opened, in order, once each (subagents' too): the progress line's "viewing: …". */
   sites: string[];
 }
 
@@ -1260,7 +1260,8 @@ export class DiscordService {
     const details = this.engine
       ? await turnTools(this.engine.store, ref.sessionId, ref.turnId, running?.turnId === ref.turnId ? running : undefined).catch(() => null)
       : null;
-    await reply(messageBody(details ? renderToolDetails(details) : [renderNote("That turn's details are gone.")], MessageFlags.Ephemeral));
+    const sites = details ? siteLines(r.emoji, details.sites, (host) => this.engine?.favicons.colour(host) ?? "grey") : [];
+    await reply(messageBody(details ? renderToolDetails(details, sites) : [renderNote("That turn's details are gone.")], MessageFlags.Ephemeral));
   }
 
   // --- engine events: a turn's answer -------------------------------------------
@@ -1349,7 +1350,7 @@ export class DiscordService {
     }
   }
 
-  /** "viewing: …" for a turn, coloured from the sites' favicons (grey until known); "" when it opened none. */
+  /** The progress line's "viewing: …" for a running turn, coloured from the sites' favicons (grey until known); "" when it opened none. */
   private viewing(r: Running, t: TurnTrack | undefined): string {
     if (!t?.sites.length) return "";
     return viewingLine(r.emoji, t.sites, (host) => this.engine?.favicons.colour(host) ?? "grey");
@@ -1433,7 +1434,8 @@ export class DiscordService {
         durationMs: e.durationMs ?? 0,
         toolCalls: t?.tools.size ?? 0,
         error: e.error,
-        viewing: this.viewing(r, t) || undefined,
+        // Its sites are in Details, not under the answer.
+        viewed: Boolean(t?.sites.length),
       };
       // Share re-renders the answer from these.
       r.store.setAnswerSections(e.sessionId, e.turnId, sections.map((s) => s.id));

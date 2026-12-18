@@ -80,8 +80,8 @@ export interface TurnSummary {
   durationMs: number;
   toolCalls: number;
   error?: string;
-  /** The sites the turn opened (viewing.ts `viewingLine`): a small line above the Details button. */
-  viewing?: string;
+  /** The turn viewed sites: they're listed in Details, so its button shows even without tool calls of its own. */
+  viewed?: boolean;
 }
 
 /**
@@ -386,19 +386,18 @@ function fitsFooter(components: APIMessageTopLevelComponent[], footer: APIMessag
 }
 
 /**
- * A turn that used tools ends with its Details button (how long it took and
- * what ran are in there), and the sites it opened above it ("viewing: …");
- * one that didn't ends with the answer. Puts them on the last message when
- * they fit there; `separate`: they go in one of their own.
+ * A turn that used tools or viewed sites ends with its Details button (how long
+ * it took, what ran and the sites it viewed are in there); one that didn't ends
+ * with the answer. Puts it on the last message when it fits there; `separate`:
+ * it goes in one of its own.
  */
 export function placeDetailsFooter(
   messages: { components: APIMessageTopLevelComponent[] }[],
   turn: TurnSummary,
   emoji?: (key: string) => string | undefined,
 ): { footer: APIMessageTopLevelComponent[] | null; separate: boolean } {
-  const detailsId = turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
+  const detailsId = turn.toolCalls > 0 || turn.viewed ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
   const footer: APIMessageTopLevelComponent[] = [
-    ...(turn.viewing ? [textDisplay(`-# ${turn.viewing}`)] : []),
     ...(detailsId ? [{ type: ComponentType.ActionRow, components: [detailsButton(detailsId, emoji)] } as APIMessageTopLevelComponent] : []),
   ];
   if (footer.length === 0) return { footer: null, separate: false };
