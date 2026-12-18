@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PermissionFlagsBits as P } from "discord-api-types/v10";
 import type { StreamChunk } from "../models/types.ts";
-import { IS_COMPONENTS_V2 } from "../discord/render/markdown-v2.ts";
+import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
 import { MAX_PASTE_BYTES } from "../discord/commands/share.ts";
 import { BOT, discordHarness, EPHEMERAL, GUEST, OWNER, STRANGER, text, until, type Harness } from "./support/discord-harness.ts";
 import { sleep } from "./support/rpc-client.ts";
@@ -291,10 +291,15 @@ describe("a turn's own files", () => {
   test("Share on a middle line of a multi-part answer, then /paste: the answer as posted, with the video the turn posted", async () => {
     await h.configured({ now: () => clock });
     const answer = await videoTurn();
-    // The reply before the answer is in a Collapsible on the first line's message (V2: no content).
-    expect(answer.map((p) => p.body.content)).toEqual(["Ms Puff on screen for the full `10s` clip.", "Anything else?"]);
-    await h.callback(share(answer[0]!.id));
-    // Share copies the answer, not the replies before it.
+    expect(answer.map((p) => p.body.content)).toEqual([
+      "ffmpeg's here; yt-dlp needs installing.",
+      "Done — the video's up in the channel.",
+      "Ms Puff on screen for the full `10s` clip.",
+      "Anything else?",
+    ]);
+    await h.callback(share(answer[1]!.id));
+    // The first reply went out early, on its own: Share copies the answer, not the replies before it.
+    expect(answer[0]!.body.flags).toBe(SUPPRESS_NOTIFICATIONS);
     expect(h.server.discord.store!.clipboard(OWNER.id)!.sectionIds).toEqual(["response-00002"]);
 
     // Anywhere: a server with the bot, one without it, a DM and a group DM.
@@ -309,7 +314,7 @@ describe("a turn's own files", () => {
       expect(cb.type).toBe(4);
       // Just what the answer posted, with the video as a plain attachment (it plays there).
       expect(cb.data.content).toBe(
-        [`-# shared by <@${OWNER.id}>`, "Done — the video's up in the channel.", ...answer.map((p) => p.body.content)].join("\n"),
+        [`-# shared by <@${OWNER.id}>`, ...answer.slice(1).map((p) => p.body.content)].join("\n"),
       );
       expect(cb.data.flags).toBeUndefined();
       expect(cb.data.attachments).toEqual([{ id: 0, filename: "puff.mp4" }]);

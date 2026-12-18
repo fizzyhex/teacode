@@ -25,13 +25,15 @@ import { readSettings, writeSettings, type DiscordSettings } from "../storage/se
 import { interimReplyIds } from "../storage/step-replies.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
 import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
-import { parseDetailsCustomId, postAnswer, postErrorNote, prepareEarlier, type AnswerTarget, type TurnSummary } from "./answer.ts";
+import { parseDetailsCustomId, placeDetailsFooter, postAnswer, postErrorNote, prepareEarlier, renderAnswer, type AnswerTarget, type TurnSummary } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
 import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
 import { describe, Presence, type Trigger } from "./presence.ts";
 import { escapeText } from "./render/inline.ts";
-import { renderNote, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
-import { messageBody } from "./render/plain.ts";
+import { IS_COMPONENTS_V2, renderNote, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { asPlain, isV2, messageBody } from "./render/plain.ts";
+import type { APIMessageTopLevelComponent } from "discord-api-types/v10";
+import type { SessionMeta } from "../storage/session-store.ts";
 import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
 import { cleanContent, routeMessage } from "./router.ts";
 import { checkToken, installUrl } from "./setup.ts";
@@ -56,6 +58,8 @@ import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedTe
 
 /** How long after turn.finished the answer waits, so late section writes (file watcher) land. */
 const DEFAULT_SETTLE_MS = 400;
+/** The least time between two edits of a turn's early first reply (postLive). */
+const DEFAULT_LIVE_EDIT_GAP_MS = 1_500;
 /** MESSAGE_CREATE ids remembered for dedupe (a resumed gateway may replay). */
 const SEEN_LIMIT = 512;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -93,6 +97,8 @@ export interface DiscordServiceOptions {
   chunkDelayMs?: (chars: number) => number;
   /** The background-task widget's least gap between edits. */
   statusThrottleMs?: number;
+  /** The least time between two edits of a turn's early first reply (default 1.5 s; tests: shorter). */
+  liveEditGapMs?: number;
   /** A turn shows its progress line after this long (default 10 s; tests: shorter). */
   progressAfterMs?: number;
   /** The progress line's least gap between edits (default 2.5 s; tests: shorter). */
@@ -172,6 +178,35 @@ interface TurnTrack {
   tools: Set<string>;
   /** The sites its web fetches and browser opened, in order, once each (subagents' too): the progress line's "viewing: …". */
   sites: string[];
+  /** Its first reply, posted early once known not to be the answer (postLive). */
+  live?: LiveReply;
+  /** turn.finished came: nothing more is posted early. */
+  over?: boolean;
+}
+
+/**
+ * A turn's first reply, posted as soon as it is known not to be the answer (the
+ * agent ran a tool, or wrote more, after it), so the user sees what the agent is
+ * about to do before a long run of tools. One message, @silent, in the answer's
+ * place; kept in step with its section; never repeated by the answer.
+ */
+interface LiveReply {
+  sectionId: string;
+  /** checking: being looked at; posted: up; done: not going up (or taken down again). */
+  state: "checking" | "posted" | "done";
+  /** Asked to look again while a look was under way. */
+  again?: boolean;
+  /** The look and the post, however they end. */
+  work?: Promise<void>;
+  messageId?: string;
+  out?: Outlet;
+  /** It went as Components V2 (the flag can't come off). */
+  v2?: boolean;
+  /** The markdown it shows, and the components it was rendered to. */
+  shown?: string;
+  components?: APIMessageTopLevelComponent[];
+  editTimer?: ReturnType<typeof setTimeout>;
+  editing?: Promise<void>;
 }
 
 interface Running {
@@ -1288,7 +1323,10 @@ export class DiscordService {
         if (!e.subagentId) r.presence.active(e.sessionId);
         return;
       case "tool.started":
-        if (!e.subagentId) r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
+        if (!e.subagentId) {
+          r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
+          this.checkLive(r, e.sessionId);
+        }
         return;
       case "turn.started": {
         if (e.subagentId) return;
@@ -1306,7 +1344,7 @@ export class DiscordService {
       }
       case "section.delta":
         if (!e.subagentId) {
-          this.noteSection(e.sessionId, e.sectionId);
+          this.noteSection(r, e.sessionId, e.sectionId);
           r.presence.active(e.sessionId);
         }
         return;
@@ -1316,14 +1354,18 @@ export class DiscordService {
         const t = this.turns.get(e.sessionId);
         // A reply written whole (the write tool, a response file) is the answer being written too.
         if (!e.section.subagentId && !(t && e.section.createdAt < t.startedAt)) {
-          this.noteSection(e.sessionId, e.section.id);
+          this.noteSection(r, e.sessionId, e.section.id);
           if (t) r.presence.active(e.sessionId);
         }
         return;
       }
-      case "section.dropped":
-        if (!e.subagentId) this.turns.get(e.sessionId)?.dropped.add(e.sectionId);
+      case "section.dropped": {
+        const t = this.turns.get(e.sessionId);
+        if (e.subagentId || !t) return;
+        t.dropped.add(e.sectionId);
+        if (t.live?.sectionId === e.sectionId) this.liveChanged(r, e.sessionId, t);
         return;
+      }
       case "tool.finished": {
         const t = this.turns.get(e.sessionId);
         if (!e.subagentId) t?.tools.add(e.tool.id);
@@ -1338,6 +1380,7 @@ export class DiscordService {
         if (e.subagentId) return;
         const t = this.turns.get(e.sessionId);
         if (t?.turnId === e.turnId) this.turns.delete(e.sessionId);
+        if (t) t.over = true;
         r.access.passTurnFinished(e.sessionId);
         r.progress.finished(e.sessionId, e.turnId);
         // The follow-ups it read come off now, before a next turn reads any more.
@@ -1368,12 +1411,178 @@ export class DiscordService {
     return viewingLine(r.emoji, t.sites, (host) => this.engine?.favicons.colour(host) ?? "grey");
   }
 
-  private noteSection(sessionId: string, sectionId: string): void {
+  private noteSection(r: Running, sessionId: string, sectionId: string): void {
     const t = this.turns.get(sessionId);
     if (!t) return;
     t.sectionIds.add(sectionId);
     const seq = sectionSeq(sectionId);
     if (seq !== null && (t.startSeq === undefined || seq < t.startSeq)) t.startSeq = seq;
+    // The early first reply follows its section; a reply after the first one may make it known not to be the answer.
+    if (t.live?.sectionId === sectionId) this.liveChanged(r, sessionId, t);
+    else if (t.sectionIds.size > 1) this.checkLive(r, sessionId);
+  }
+
+  // --- the turn's first reply, early ------------------------------------------------
+
+  /**
+   * Whether the turn's first reply is known not to be its answer: it was its
+   * step's last reply (not a vendor agent's interim text, which is never posted),
+   * and that step ran tools or another reply came after it. Null: not known yet.
+   */
+  private async firstIsEarlier(sessionId: string, t: TurnTrack, sectionId: string): Promise<boolean | null> {
+    const log = await this.engine?.store.readLog(sessionId).catch(() => []);
+    for (const e of log ?? []) {
+      if (e.type !== "assistant") continue;
+      if (e.sectionId !== sectionId) {
+        if (e.sectionIds?.includes(sectionId)) return false;
+        continue;
+      }
+      return e.toolCalls?.length || [...t.sectionIds].some((id) => id !== sectionId) ? true : null;
+    }
+    return null;
+  }
+
+  /** Look whether the turn's first reply can go out now (postLive). */
+  private checkLive(r: Running, sessionId: string): void {
+    const t = this.turns.get(sessionId);
+    if (!t || t.over) return;
+    if (t.live) {
+      if (t.live.state === "checking") t.live.again = true;
+      return;
+    }
+    const first = [...t.sectionIds][0];
+    if (!first || t.dropped.has(first)) return;
+    const live: LiveReply = { sectionId: first, state: "checking" };
+    t.live = live;
+    live.work = this.track(
+      (async () => {
+        for (;;) {
+          live.again = false;
+          const earlier = await this.firstIsEarlier(sessionId, t, first);
+          if (earlier === null && live.again && !t.over) continue;
+          if (earlier === null) {
+            // Not known yet: the next tool or reply looks again.
+            if (t.live === live) t.live = undefined;
+            return;
+          }
+          if (!earlier) return void (live.state = "done");
+          return this.postLive(r, sessionId, t, live);
+        }
+      })(),
+    ).catch((err: unknown) => {
+      live.state = "done";
+      this.log(`discord: early reply failed: ${describe(err)}`);
+    });
+  }
+
+  /** The components a reply renders to as one message with nothing to upload; null when it doesn't. */
+  private liveComponents(r: Running, meta: SessionMeta | null, markdown: string): APIMessageTopLevelComponent[] | null {
+    const emoji = emojiLookup(() => r.emoji);
+    const rendered = renderAnswer(
+      markdown,
+      {
+        cwd: meta?.cwd,
+        denyRoots: this.deps?.denyRoots ?? [this.opts.home],
+        ...(meta?.sandbox?.enabled && this.engine ? { allowRoots: this.engine.sandbox.sessionRoots(meta) } : {}),
+        emoji,
+      },
+      { maxMessages: 1 },
+    );
+    const m = rendered.messages[0];
+    if (rendered.overflow || !m || m.components.length === 0 || m.attachments.length > 0 || m.rasterJobs.length > 0) return null;
+    return m.components;
+  }
+
+  /** The section's text as it stands; "" when it's gone or dropped. */
+  private async liveText(sessionId: string, t: TurnTrack, sectionId: string): Promise<string> {
+    if (t.dropped.has(sectionId) || !this.engine) return "";
+    const sections = await this.engine.store.listSections(sessionId).catch(() => []);
+    return sections.find((s) => s.id === sectionId)?.content.trim() ?? "";
+  }
+
+  /**
+   * The turn's first reply, known not to be its answer, goes out now: in the
+   * answer's place, replying to the message that asked without a ping, @silent.
+   * One that needs more than one message, or uploads, waits for the answer's
+   * Collapsible. The progress line goes under it.
+   */
+  private async postLive(r: Running, sessionId: string, t: TurnTrack, live: LiveReply): Promise<void> {
+    const engine = this.engine;
+    if (!engine || this.running !== r) return void (live.state = "done");
+    await r.mirror.settled(sessionId);
+    const meta = await engine.store.loadMeta(sessionId).catch(() => null);
+    const markdown = await this.liveText(sessionId, t, live.sectionId);
+    const components = markdown ? this.liveComponents(r, meta, markdown) : null;
+    const place = this.progressPlace(r, sessionId);
+    if (!components || !place || this.running !== r) return void (live.state = "done");
+    const { out, target } = place;
+    const body = {
+      ...messageBody(components, SUPPRESS_NOTIFICATIONS),
+      allowed_mentions: { parse: [], replied_user: false },
+      ...(target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
+    };
+    const sending = out.send(body);
+    r.progress.below(sessionId, sending);
+    const id = await sending;
+    Object.assign(live, { state: "posted", messageId: id, out, v2: isV2(body.flags), shown: markdown, components });
+    // An answer message: Details, a reply to it and Share find the session and turn by it.
+    if (id && id !== "@original") {
+      r.store.recordMessage({ messageId: id, channelId: out.channelOf(id) ?? target.channelId, sessionId, role: "answer", turnId: t.turnId, userId: null });
+    }
+    r.store.setAnswerSections(sessionId, t.turnId, [live.sectionId]);
+    // Changed while it went out: it follows.
+    this.liveChanged(r, sessionId, t);
+  }
+
+  /** The early reply's section changed: the message follows, at most one edit per gap. */
+  private liveChanged(r: Running, sessionId: string, t: TurnTrack): void {
+    const live = t.live;
+    if (live?.state !== "posted" || live.editTimer) return;
+    live.editTimer = setTimeout(() => {
+      live.editTimer = undefined;
+      void this.track(this.editLive(r, sessionId, t, live)).catch(() => {});
+    }, this.opts.liveEditGapMs ?? DEFAULT_LIVE_EDIT_GAP_MS);
+    (live.editTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** The edit (or removal) that brings the early reply in line with its section; `extra`: more components under it (Details). */
+  private editLive(r: Running, sessionId: string, t: TurnTrack, live: LiveReply, extra: APIMessageTopLevelComponent[] = []): Promise<void> {
+    const run = async () => {
+      if (live.state !== "posted" || !live.out || !live.messageId || this.running !== r) return;
+      const markdown = await this.liveText(sessionId, t, live.sectionId);
+      if (markdown === live.shown && extra.length === 0) return;
+      const meta = await this.engine?.store.loadMeta(sessionId).catch(() => null);
+      const components = markdown === live.shown ? live.components! : markdown ? this.liveComponents(r, meta ?? null, markdown) : null;
+      if (!components) {
+        // Gone, or no longer one message: it comes down, and the answer's Collapsible holds it if it's still there.
+        live.state = "done";
+        await live.out.remove(live.messageId).catch((err: unknown) => this.log(`discord: removing the early reply failed: ${describe(err)}`));
+        return;
+      }
+      const all = [...components, ...extra];
+      const plain = live.v2 ? null : asPlain(all);
+      const body = plain
+        ? { content: plain.content, components: plain.components, allowed_mentions: { parse: [] } }
+        : { ...(live.v2 ? {} : { content: "", flags: IS_COMPONENTS_V2 }), components: all, allowed_mentions: { parse: [] } };
+      await live.out.edit(live.messageId, body);
+      if (!plain) live.v2 = true;
+      live.shown = markdown;
+      live.components = components;
+    };
+    const next = (live.editing ?? Promise.resolve()).then(run, run);
+    live.editing = next.catch((err: unknown) => this.log(`discord: editing the early reply failed: ${describe(err)}`));
+    return live.editing;
+  }
+
+  /** The turn ended: the early reply's look, post and edits are done, and it shows its section as it ends. Null: none is up. */
+  private async settleLive(r: Running, sessionId: string, t: TurnTrack | undefined): Promise<LiveReply | null> {
+    const live = t?.live;
+    if (!t || !live) return null;
+    await live.work;
+    clearTimeout(live.editTimer);
+    live.editTimer = undefined;
+    await this.editLive(r, sessionId, t, live);
+    return live.state === "posted" ? live : null;
   }
 
   private async finishTurn(
@@ -1417,6 +1626,8 @@ export class DiscordService {
     const meta = await engine.store.loadMeta(e.sessionId);
     const endSeq = meta?.nextResponseSeq;
     await new Promise((resolve) => setTimeout(resolve, this.opts.settleMs ?? DEFAULT_SETTLE_MS));
+    // The first reply, if it went out early, as it ends: never posted again.
+    const live = await this.settleLive(r, e.sessionId, t);
     // A vendor agent's text before its tools ("Let me look") is in the transcript, not the answer.
     const interim = interimReplyIds(await engine.store.readLog(e.sessionId).catch(() => []));
     const sections = (await engine.store.listSections(e.sessionId)).filter((s) => {
@@ -1426,12 +1637,14 @@ export class DiscordService {
       return seq !== null && t?.startSeq !== undefined && seq >= t.startSeq && (endSeq === undefined || seq < endSeq);
     });
     sections.sort((a, b) => (sectionSeq(a.id) ?? 0) - (sectionSeq(b.id) ?? 0));
-    // The last reply is the answer; those before it go in a Collapsible above it.
+    // The last reply is the answer; those before it (but the one already posted) go in a Collapsible above it.
     const said = sections.filter((s) => s.content.trim());
     const final = said.at(-1);
-    const markdown = final?.content.trim() ?? "";
+    const liveIsAnswer = Boolean(live && final?.id === live.sectionId);
+    const markdown = liveIsAnswer ? "" : (final?.content.trim() ?? "");
     const earlier = said
       .slice(0, -1)
+      .filter((s) => s.id !== live?.sectionId)
       .map((s) => s.content.trim())
       .join("\n\n");
     if (this.running !== r) return;
@@ -1452,6 +1665,16 @@ export class DiscordService {
       // Its sites are in Details, not under the answer.
       viewed: Boolean(t?.sites.length),
     };
+    if (live && liveIsAnswer) {
+      // Nothing came after the early reply: it was the answer. Not posted again; it takes the Details button,
+      // or a failure's note goes under it.
+      r.store.setAnswerSections(e.sessionId, e.turnId, [live.sectionId]);
+      if (e.error && !e.stopped) return void record([await postErrorNote(out, target, e.error, glyph(r.emoji, "warning"))], "status");
+      const { footer, separate } = placeDetailsFooter([{ components: [...(live.components ?? [])] }], turn, emoji);
+      if (footer && !separate) await this.editLive(r, e.sessionId, t!, live, footer);
+      else if (footer) record([await out.send({ ...messageBody(footer, SUPPRESS_NOTIFICATIONS), allowed_mentions: { parse: [] } })], "answer");
+      return;
+    }
     if (markdown) {
       // Share and /paste re-render the answer from these: the answer itself, not the replies before it.
       r.store.setAnswerSections(e.sessionId, e.turnId, [final!.id]);

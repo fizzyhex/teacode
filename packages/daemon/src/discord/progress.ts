@@ -8,6 +8,8 @@
 //  - One message, edited as new labels come, at most one edit per EDIT_GAP_MS
 //    (the latest label wins; Discord's edit limits stay far off).
 //  - Deleted when the turn ends, however it ends: the answer has its own Details.
+//  - It stays under the turn's first reply when that goes out early (service.ts
+//    `postLive`): posted after it, or taken down and posted again under it.
 //  - Where the bot isn't (answer-only mode) it is a follow-up of the interaction,
 //    only while the answer keeps its room (Outlet.asideRoom); else none shows.
 
@@ -69,6 +71,8 @@ interface Line {
   out?: Outlet;
   /** The post in flight, then the message's id (null: the post failed). */
   posting?: Promise<string | null>;
+  /** What the post waits for first (a message it goes under; the line it replaces coming down). */
+  hold?: Promise<unknown>;
   lastEditAt: number;
   timer?: ReturnType<typeof setTimeout>;
   editTimer?: ReturnType<typeof setTimeout>;
@@ -168,6 +172,39 @@ export class ProgressLines {
     if (line?.posting) this.scheduleEdit(sessionId, line);
   }
 
+  /**
+   * A message going out with `posted` that the line belongs under: a line not up yet
+   * waits for it; one already up comes down once it's out and goes up again under it.
+   */
+  below(sessionId: string, posted: Promise<unknown>): void {
+    const line = this.lines.get(sessionId);
+    if (!line || line.ended) return;
+    const after = posted.catch(() => {});
+    if (!line.posting) {
+      line.hold = Promise.all([line.hold, after]);
+      return;
+    }
+    const old = line.posting;
+    const out = line.out;
+    const editing = line.editing;
+    clearTimeout(line.editTimer);
+    line.editTimer = undefined;
+    line.posting = undefined;
+    line.editing = undefined;
+    line.shown = null;
+    line.hold = this.deps
+      .track(
+        (async () => {
+          await after;
+          const id = await old;
+          await editing?.catch(() => {});
+          if (id && out) await out.remove(id);
+        })(),
+      )
+      .catch((err: unknown) => this.deps.log(`discord: moving the progress line failed: ${describe(err)}`));
+    this.update(sessionId, line);
+  }
+
   /** The turn is over (answered, stopped or failed): its line comes down. */
   finished(sessionId: string, turnId: string): void {
     const line = this.lines.get(sessionId);
@@ -256,9 +293,14 @@ export class ProgressLines {
     line.shown = content;
     line.lastEditAt = Date.now();
     this.tick(sessionId, line);
+    const hold = line.hold;
     line.posting = this.deps
       .track(
-        out.send(
+        (async () => {
+          await hold;
+          // Over while it waited: nothing goes up.
+          if (line.ended) return "";
+          return out.send(
           {
             ...this.body(sessionId, line, content),
             flags: SUPPRESS_NOTIFICATIONS,
@@ -267,7 +309,8 @@ export class ProgressLines {
           },
           [],
           { aside: true },
-        ),
+          );
+        })(),
       )
       .then(
         (id) => {
