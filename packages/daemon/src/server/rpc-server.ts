@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   PROTOCOL_VERSION,
+  RemoteSettingsPatchSchema,
   RpcErrorCodes,
+  type RemoteSettingsPatch,
   RpcMethods,
   RpcRequestSchema,
   SESSION_REF_PARAMS,
@@ -2177,6 +2179,16 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "settings.get":
         return settingsInfo(readSettings(this.home), { memoryDir: memoryRoot(this.home) });
       case "settings.set": {
+        // A linked daemon changes settings here on the owner's behalf (`peer.settings.set` there):
+        // switches and choices only. Keys and tokens never travel the mesh.
+        if (principal?.deviceId && this.access.getDevice(principal.deviceId)?.kind === "daemon") {
+          if (!RemoteSettingsPatchSchema.safeParse(params).success) {
+            throw new RpcFailure(
+              RpcErrorCodes.forbidden,
+              `Keys, model servers and "Available to my devices" can only be changed on ${this.device.name} itself.`,
+            );
+          }
+        }
         const patch: {
           availableToDevices?: boolean;
           endpoints?: ReturnType<typeof mergeEndpointKeys>;
@@ -2238,6 +2250,10 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.mesh.link(params as { deviceId?: string; dnsName?: string; code?: string });
       case "peer.unlink":
         return this.mesh.unlink(params.deviceId as string, principal?.deviceId);
+      case "peer.settings.get":
+        return this.mesh.getPeerSettings(params.deviceId as string);
+      case "peer.settings.set":
+        return this.mesh.setPeerSettings(params.deviceId as string, params.patch as RemoteSettingsPatch);
       case "auth.peerLink":
         return this.mesh.acceptLink(params as Parameters<MeshService["acceptLink"]>[0], {
           gateway: ws.data.gateway,

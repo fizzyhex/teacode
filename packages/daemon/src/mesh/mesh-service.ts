@@ -13,11 +13,13 @@ import {
   formatSessionRef,
   type DaemonEvent,
   type DaemonIdentity,
+  type DaemonSettingsInfo,
   type DeviceRef,
   type MediaAttachmentInput,
   type ModelInfo,
   type PeerInfo,
   type PeerLinkResult,
+  type RemoteSettingsPatch,
   type RpcMethodName,
   type SessionSummary,
   type WireStreamRequest,
@@ -765,6 +767,35 @@ export class MeshService {
       ...(params.title ? { title: params.title } : {}),
     });
     return this.namespaceSummary(deviceId, created);
+  }
+
+  /**
+   * A linked peer's settings (`peer.settings.get`): its own `settings.get`, which
+   * carries secrets only as `has…` flags. Its memory folder is a path over there.
+   */
+  async getPeerSettings(deviceId: string): Promise<DaemonSettingsInfo> {
+    const link = this.openLink(deviceId);
+    return this.peerSettingsCall(link, "settings.get", {});
+  }
+
+  /**
+   * Change a linked peer's settings (`peer.settings.set`). `patch` is already a
+   * RemoteSettingsPatch (no keys, tokens, model servers or reachability); the
+   * peer checks again, since a linked daemon may change only that much there.
+   */
+  async setPeerSettings(deviceId: string, patch: RemoteSettingsPatch): Promise<DaemonSettingsInfo> {
+    const link = this.openLink(deviceId);
+    return this.peerSettingsCall(link, "settings.set", patch as Record<string, unknown>);
+  }
+
+  private async peerSettingsCall(link: PeerLink, method: "settings.get" | "settings.set", params: Record<string, unknown>): Promise<DaemonSettingsInfo> {
+    const info = await link.call<DaemonSettingsInfo>(method, params, 15_000).catch((err: unknown) => {
+      if (err instanceof PeerRpcError) throw new MeshRpcError(err.code, err.message);
+      throw err;
+    });
+    // Nothing secret comes back from settingsInfo; a path on that machine means nothing here.
+    const { memoryDir: _remotePath, ...rest } = info;
+    return rest;
   }
 
   /** Query a linked peer's opt-in shared SearXNG instance (`web.search`). */

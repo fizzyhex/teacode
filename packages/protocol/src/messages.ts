@@ -1569,6 +1569,31 @@ export const MagicImagesSetSchema = z.object({
 });
 export type MagicImagesSetInput = z.infer<typeof MagicImagesSetSchema>;
 
+/**
+ * The settings another device of the mesh may change here (`peer.settings.set`):
+ * switches and choices only. Keys, the Discord token, model servers and
+ * "Available to my devices" (which would cut the link) stay with the device itself.
+ */
+export const RemoteMagicImagesSetSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    licence: MagicImagesLicenceSchema.optional(),
+    hideSensitive: z.boolean().optional(),
+    /** Forgetting the key there is fine: nothing secret travels. */
+    clearKey: z.boolean().optional(),
+  })
+  .strict();
+export const RemoteSettingsPatchSchema = z
+  .object({
+    memory: z.boolean().optional(),
+    webSearch: WebSearchSettingsSchema.optional(),
+    magicImages: RemoteMagicImagesSetSchema.optional(),
+  })
+  .strict();
+export type RemoteSettingsPatch = z.infer<typeof RemoteSettingsPatchSchema>;
+/** The `settings.set` keys `RemoteSettingsPatchSchema` allows. */
+export const REMOTE_SETTINGS_KEYS = ["memory", "webSearch", "magicImages"] as const;
+
 /** `settings.get` / `settings.updated`. */
 export const DaemonSettingsInfoSchema = z.object({
   /** The default approval mode is not "unrestricted" (kept for older clients; see approvalMode). */
@@ -2508,6 +2533,14 @@ export const RpcMethods = {
     .refine((p) => Boolean(p.deviceId || p.dnsName), "Give deviceId or dnsName"),
   /** Forget a linked peer (and revoke its device record here). Result: { ok }. */
   "peer.unlink": z.object({ deviceId: z.string() }),
+  /** A linked device's settings, asked of it over the mesh (secrets only as `has…`). Result: DaemonSettingsInfo. */
+  "peer.settings.get": z.object({ deviceId: z.string().min(1).max(128) }),
+  /**
+   * Change a linked device's settings over the mesh: only what `RemoteSettingsPatchSchema`
+   * allows (no keys or tokens, no model servers, not "Available to my devices").
+   * Result: that device's DaemonSettingsInfo.
+   */
+  "peer.settings.set": z.object({ deviceId: z.string().min(1).max(128), patch: RemoteSettingsPatchSchema }),
   /**
    * Install (or with `upgrade`, update) teacode on a device over SSH, start it at logon,
    * serve it on the tailnet and link it. `target` is an SSH host or alias, or a peer's

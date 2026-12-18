@@ -15,6 +15,7 @@ import { join } from "node:path";
 import {
   RpcErrorCodes,
   type AskInfo,
+  type DaemonSettingsInfo,
   type DaemonEvent,
   type DaemonIdentity,
   type McpServerInfo,
@@ -1058,5 +1059,101 @@ describe("asks on a linked device", () => {
     await a.owner.call("ask.answer", { sessionId: ref, askId: ask.id, answers: { "Ship it?": ["Yes"] } });
     expect((await b.engine.asks.get(session.id, ask.id))?.status).toBe("answered");
     await a.owner.waitForEvent((e) => e.type === "ask.answered" && e.sessionId === ref);
+  });
+});
+
+describe("settings on a linked device", () => {
+  test("peer.settings.get reads the device's settings through the link, secrets only as has-flags", async () => {
+    const [a, b] = await linkedPair();
+    await b.owner.call("settings.set", {
+      memory: true,
+      magicImages: { enabled: true, clientId: "id-on-beta", clientSecret: "secret-on-beta" },
+      endpoints: [{ name: "gpu", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-on-beta" }],
+    });
+    const info = await a.owner.call<DaemonSettingsInfo>("peer.settings.get", { deviceId: b.id });
+    expect(info.memory).toBe(true);
+    expect(info.magicImages).toMatchObject({ enabled: true, hasKey: true });
+    expect(info.endpoints).toEqual([expect.objectContaining({ name: "gpu", hasApiKey: true })]);
+    // A folder over there means nothing here, and nothing secret came across.
+    expect(info.memoryDir).toBeUndefined();
+    const wire = JSON.stringify(info);
+    for (const secret of ["secret-on-beta", "id-on-beta", "sk-on-beta"]) expect(wire).not.toContain(secret);
+  });
+
+  test("peer.settings.set changes switches and choices there, and the device tells its own clients", async () => {
+    const [a, b] = await linkedPair();
+    const seen = b.owner.waitForEvent((e) => e.type === "settings.updated" && e.settings.memory === true);
+    const info = await a.owner.call<DaemonSettingsInfo>("peer.settings.set", {
+      deviceId: b.id,
+      patch: {
+        memory: true,
+        webSearch: { backend: "searxng", searxngUrl: "http://127.0.0.1:8888" },
+        magicImages: { enabled: true, licence: "cc0", hideSensitive: false },
+      },
+    });
+    expect(info).toMatchObject({
+      memory: true,
+      webSearch: { backend: "searxng", searxngUrl: "http://127.0.0.1:8888" },
+      magicImages: { enabled: true, licence: "cc0", hideSensitive: false },
+    });
+    await seen;
+    const onBeta = await b.owner.call<DaemonSettingsInfo>("settings.get");
+    expect(onBeta).toMatchObject({ memory: true, magicImages: { enabled: true, licence: "cc0" } });
+    // Only beta changed.
+    expect((await a.owner.call<DaemonSettingsInfo>("settings.get")).memory).toBeFalsy();
+  });
+
+  test("keys, model servers and reachability can't be sent over the mesh", async () => {
+    const [a, b] = await linkedPair();
+    for (const patch of [
+      { magicImages: { clientId: "x", clientSecret: "y" } },
+      { availableToDevices: false },
+      { endpoints: [{ name: "gpu", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk" }] },
+      { appIcon: { form: "leaf" } },
+    ]) {
+      expect(await rpcErrorCode(a.owner.call("peer.settings.set", { deviceId: b.id, patch }))).toBe(-32602);
+    }
+    const onBeta = await b.owner.call<DaemonSettingsInfo>("settings.get");
+    expect(onBeta.magicImages?.hasKey ?? false).toBe(false);
+    expect(onBeta.availableToDevices).toBe(true);
+    expect(onBeta.endpoints).toEqual([]);
+  });
+
+  test("a linked daemon calling settings.set directly may change only what peer.settings.set allows", async () => {
+    const [, b] = await linkedPair();
+    // Another daemon's owner-device record on beta, as a link signs in with.
+    const { token } = b.server.access.addDevice("gamma", "daemon");
+    const peer = await TestClient.connect(b.url, token, { name: "gamma", kind: "daemon" });
+    extraClients.push(peer);
+    expect(
+      await rpcErrorCode(peer.call("settings.set", { magicImages: { clientId: "x", clientSecret: "y" } })),
+    ).toBe(RpcErrorCodes.forbidden);
+    expect(await rpcErrorCode(peer.call("settings.set", { availableToDevices: false }))).toBe(RpcErrorCodes.forbidden);
+    expect(
+      await rpcErrorCode(peer.call("settings.set", { endpoints: [{ name: "x", baseUrl: "http://127.0.0.1:9/v1" }] })),
+    ).toBe(RpcErrorCodes.forbidden);
+    expect((await peer.call<DaemonSettingsInfo>("settings.set", { memory: true })).memory).toBe(true);
+    const onBeta = await b.owner.call<DaemonSettingsInfo>("settings.get");
+    expect(onBeta).toMatchObject({ availableToDevices: true, endpoints: [] });
+    expect(onBeta.magicImages?.hasKey ?? false).toBe(false);
+    // The owner's own devices still change everything.
+    await b.owner.call("settings.set", { magicImages: { clientId: "x", clientSecret: "y" } });
+    expect((await b.owner.call<DaemonSettingsInfo>("settings.get")).magicImages?.hasKey).toBe(true);
+  });
+
+  test("owner only; an unlinked or offline device says so", async () => {
+    const [a, b] = await linkedPair();
+    const mine = await a.owner.call<SessionSummary>("session.create", {});
+    const { token } = await a.owner.call<{ token: string }>("invite.create", { sessionId: mine.id, level: "drive" });
+    const g = await TestClient.connect(a.url, token, { name: "Sam", kind: "browser" });
+    extraClients.push(g);
+    expect(await rpcErrorCode(g.call("peer.settings.get", { deviceId: b.id }))).toBe(RpcErrorCodes.forbidden);
+    expect(
+      await rpcErrorCode(g.call("peer.settings.set", { deviceId: b.id, patch: { memory: true } })),
+    ).toBe(RpcErrorCodes.forbidden);
+    expect(await rpcErrorCode(a.owner.call("peer.settings.get", { deviceId: "dev-nowhere" }))).toBe(-32000);
+    await stopDaemon(b);
+    await waitFor(() => a.server.mesh.linkFor(b.id)?.isOpen !== true);
+    expect(await rpcErrorCode(a.owner.call("peer.settings.get", { deviceId: b.id }))).toBe(-32000);
   });
 });

@@ -202,6 +202,9 @@ export const METHOD_RULES = {
   "peers.discover": owner,
   "peer.link": owner,
   "peer.unlink": owner,
+  // Another device's settings, through the link: the owner's alone (secrets never travel; see RemoteSettingsPatchSchema).
+  "peer.settings.get": owner,
+  "peer.settings.set": owner,
   "peer.install": owner,
   "model.stream": owner,
   "model.stream.cancel": owner,
