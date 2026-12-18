@@ -92,6 +92,24 @@ describe("mirroring", () => {
     expect(h.fake.callsTo("GET", `/users/${OWNER.id}`)).toHaveLength(1);
   });
 
+  test("into a personal session (no channel bound to it): its channel, and the answer replies to it", async () => {
+    await boundSession();
+    const personal = h.interaction(2, { id: "cmd", name: "personal", type: 1, options: [] });
+    await h.callback(personal);
+    h.adapter.plan = () => text("In my own session.");
+    h.fake.dispatch("MESSAGE_CREATE", h.message({ content: `<@100> mine now` }));
+    await until(() => h.posted.find((p) => JSON.stringify(p.body).includes("In my own session.")), "the personal answer");
+    await h.server.discord.idle();
+    const own = (await h.engine.listSessions()).find((s) => s.title === "Owner Person in #general")!;
+    expect(h.server.discord.store!.scopesOf(own.id)).toEqual([]);
+    await sendFromApp(own.id, "From the app, to my own session");
+    const post = webhookPosts.find((p) => p.body.content === "From the app, to my own session")!;
+    expect(post).toBeDefined();
+    const answer = h.posted.find((p) => JSON.stringify(p.body).includes("Answered the app."))!;
+    expect(answer.channel).toBe("C1");
+    expect(answer.body.message_reference?.message_id).toBe(post.id);
+  });
+
   test("without Manage Webhooks it falls back to a silent bot message that says who wrote it", async () => {
     h.fake.route("POST", "/channels/:id/webhooks", () => Response.json({ message: "Missing Permissions", code: 50013 }, { status: 403 }));
     const sessionId = await boundSession();

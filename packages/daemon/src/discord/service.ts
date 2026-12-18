@@ -634,7 +634,7 @@ export class DiscordService {
   private channelOf(r: Running, sessionId: string): string | null {
     const t = r.presence.triggers(sessionId).at(-1);
     if (t) return t.answerOnly ? null : (t.answerChannelId ?? t.channelId);
-    const place = r.store.scopesOf(sessionId)[0] ?? r.store.personalOf(sessionId);
+    const place = r.store.homeOf(sessionId);
     return place && !r.store.scopeBotAbsent(place) ? place.scopeId : null;
   }
 
@@ -646,9 +646,20 @@ export class DiscordService {
       const { target } = planAnswer(r.store, sessionId, latest);
       return { out: latest.answerOnly ?? channelOutlet(r.rest, target.channelId), target };
     }
-    const scope = r.store.scopesOf(sessionId)[0];
-    if (!scope || r.store.scopeBotAbsent(scope)) return null;
-    return { out: channelOutlet(r.rest, scope.scopeId), target: { channelId: scope.scopeId } };
+    const target = this.homeTarget(r, sessionId);
+    return target ? { out: channelOutlet(r.rest, target.channelId), target } : null;
+  }
+
+  /**
+   * Where a turn no Discord message started answers: the session's bound place,
+   * or its personal (or forked) session's channel, replying to that user's latest
+   * message there without a ping (a wake-up or a schedule isn't them asking).
+   * Null where the bot isn't, or the session has no place in Discord.
+   */
+  private homeTarget(r: Running, sessionId: string): AnswerTarget | null {
+    const home = r.store.homeOf(sessionId);
+    if (!home || r.store.scopeBotAbsent(home)) return null;
+    return { channelId: home.scopeId, ...(home.replyTo ? { replyTo: home.replyTo, noReplyPing: true } : {}) };
   }
 
   private async stop(): Promise<void> {
@@ -1597,11 +1608,10 @@ export class DiscordService {
     const latest = triggers[triggers.length - 1];
     // Earlier prompts asked where the bot isn't: their placeholders point at the answer.
     for (const t of triggers.slice(0, -1)) void t.answerOnly?.settle("-# Answered with a later prompt.");
-    const scope = latest ? null : r.store.scopesOf(e.sessionId)[0];
-    // A turn started elsewhere has no way into a place without the bot.
-    if (!latest && (!scope || r.store.scopeBotAbsent(scope))) return;
     const plan = latest ? planAnswer(r.store, e.sessionId, latest) : null;
-    const target: AnswerTarget = plan ? plan.target : { channelId: scope!.scopeId };
+    // A turn started elsewhere goes to the session's place (bound, or a personal session's channel); none where the bot isn't.
+    const target = plan ? plan.target : this.homeTarget(r, e.sessionId);
+    if (!target) return;
     const answerOnly = latest?.answerOnly;
     const out: Outlet = answerOnly ?? channelOutlet(r.rest, target.channelId);
     try {

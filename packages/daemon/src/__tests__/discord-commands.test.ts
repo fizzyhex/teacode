@@ -561,6 +561,63 @@ describe("personal sessions", () => {
   });
 });
 
+describe("turns no Discord message started, in a personal session", () => {
+  /** A notify wakes the session; resolves with what it posted in C1. */
+  async function woken(sessionId: string, words: string) {
+    const before = sends("C1").length;
+    adapter.plan = () => text(words);
+    await engine.notifyAgent({ sessionId, message: "DRIVER_TICK 1/90" });
+    return until(() => sends("C1").slice(before).find((p) => textOf(p).includes(words)), "the woken turn's answer");
+  }
+
+  test("a notify-woken turn answers in its channel, replying to the user's latest message there, without a ping", async () => {
+    await configured();
+    await note(command("personal"));
+    await mention();
+    const { trigger } = await mention({ content: `<@${BOT.id}> keep going` });
+    const own = await only("Owner Person in #general");
+    // Bound to no channel: only the personal row leads there.
+    expect(store().scopesOf(own.id)).toEqual([]);
+    const answer = await woken(own.id, "Tick handled.");
+    expect(answer.body.message_reference).toEqual({ message_id: trigger.id, fail_if_not_exists: false });
+    expect(answer.body.allowed_mentions).toEqual({ parse: [], replied_user: false });
+    expect(store().message(answer.id)).toMatchObject({ role: "answer", sessionId: own.id });
+  });
+
+  test("with no message of theirs on record, it posts plainly in the channel", async () => {
+    await configured();
+    await note(command("personal"));
+    const { trigger } = await mention();
+    const own = await only("Owner Person in #general");
+    store().forgetMessage(trigger.id);
+    const answer = await woken(own.id, "Tick handled, plainly.");
+    expect(answer.body.message_reference).toBeUndefined();
+  });
+
+  test("a forked session's woken turn answers in its channel too", async () => {
+    await configured();
+    await mention();
+    await firstCallback(command("fork"));
+    const fork = await only("#general (fork)");
+    const { trigger } = await mention({ content: `<@${BOT.id}> in my copy` });
+    const answer = await woken(fork.id, "Fork tick handled.");
+    expect(answer.body.message_reference).toEqual({ message_id: trigger.id, fail_if_not_exists: false });
+    expect(answer.body.allowed_mentions.replied_user).toBe(false);
+  });
+
+  test("several personal rows on one session: the most recently prompted channel", async () => {
+    await configured();
+    await note(command("personal"));
+    await mention();
+    const own = await only("Owner Person in #general");
+    const row = store().personal("C1", OWNER.id)!;
+    // The same session is also theirs in C2, prompted there later.
+    store().setPersonal({ ...row, scopeId: "C2" });
+    store().recordMessage({ messageId: "M2", channelId: "C2", sessionId: own.id, role: "trigger", turnId: null, userId: OWNER.id });
+    expect(store().homeOf(own.id)).toMatchObject({ scopeId: "C2", replyTo: "M2" });
+  });
+});
+
 describe("leaving a fork", () => {
   const press = (customId: string, user = OWNER) => interaction(3, { custom_id: customId, component_type: 2 }, { user });
   async function forked() {

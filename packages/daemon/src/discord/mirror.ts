@@ -121,10 +121,9 @@ export class Mirror {
   private destinationOf(sessionId: string): { scopeId: string; kind: "channel" | "thread" | "dm" } | null {
     const store = this.deps.store;
     // Where the bot isn't, it has nothing to post with: the channel sees only what its commands answer.
-    const scope = store.scopesOf(sessionId)[0];
-    if (scope) return store.scopeBotAbsent(scope) ? null : { scopeId: scope.scopeId, kind: scope.kind };
-    const personal = store.personalOf(sessionId);
-    return personal && !store.scopeBotAbsent(personal) ? { scopeId: personal.scopeId, kind: "channel" } : null;
+    // Bound, or a personal (or forked) session's channel: the most recently prompted, as its answers go (store.homeOf).
+    const home = store.homeOf(sessionId);
+    return home && !store.scopeBotAbsent(home) ? { scopeId: home.scopeId, kind: home.kind } : null;
   }
 
   private async resolve(scope: { scopeId: string; kind: "channel" | "thread" | "dm" }): Promise<Destination> {

@@ -555,6 +555,31 @@ export class DiscordStore {
     return row?.channel_id ?? null;
   }
 
+  /**
+   * Where a turn no Discord message started (a wake-up, a schedule, an automation,
+   * a message typed in another app) posts for a session: the place it's bound to,
+   * else the channel of its personal (or forked) session, the one most recently
+   * prompted when several point at it, with that user's latest message there to
+   * reply to (null: none recorded). Null: the session has no place in Discord.
+   */
+  homeOf(sessionId: string): { scopeId: string; guildId: string | null; kind: ScopeKind; replyTo: string | null } | null {
+    const scope = this.scopesOf(sessionId)[0];
+    if (scope) return { scopeId: scope.scopeId, guildId: scope.guildId, kind: scope.kind, replyTo: null };
+    let best: { row: PersonalRow; trigger: { message_id: string; created_at: string } | null } | null = null;
+    for (const row of this.personalsOf(sessionId)) {
+      const trigger = this.db
+        .query(
+          `SELECT message_id, created_at FROM messages
+           WHERE session_id = ? AND role = 'trigger' AND channel_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(sessionId, row.scopeId, row.userId) as { message_id: string; created_at: string } | null;
+      // The latest prompted wins; with none prompted, the latest made (rows come oldest first).
+      if (!best || (trigger ? !best.trigger || trigger.created_at >= best.trigger.created_at : !best.trigger)) best = { row, trigger };
+    }
+    if (!best) return null;
+    return { scopeId: best.row.scopeId, guildId: best.row.guildId, kind: "channel", replyTo: best.trigger?.message_id ?? null };
+  }
+
   forgetMessage(messageId: string): void {
     this.db.query("DELETE FROM messages WHERE message_id = ?").run(messageId);
   }
