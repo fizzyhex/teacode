@@ -53,7 +53,7 @@ import {
   stageSrtWin,
   type StagedRuntime,
 } from "./staging.ts";
-import type { NetworkAnswer, NetworkAsker, SandboxAvailability, SandboxControl } from "./types.ts";
+import { networkDecision, type NetworkAnswer, type NetworkAsker, type NetworkDecision, type SandboxAvailability, type SandboxControl } from "./types.ts";
 
 /**
  * The user's own credential and session stores in the home folder: never
@@ -247,11 +247,12 @@ export class SandboxService implements SandboxControl {
   private availabilityCache: { at: number; value: Promise<SandboxAvailability> } | null = null;
   private staged: Promise<{ srtWin: string | null; runtime: StagedRuntime | null }> | null = null;
   /** sessionId -> "host:port" answered "just this turn". */
-  private readonly turnGrants = new Map<string, Set<string>>();
+  /** sessionId -> "host:port" -> who answered "just this turn" (undefined: not known). */
+  private readonly turnGrants = new Map<string, Map<string, string | undefined>>();
   /** sessionId -> "host:port" a `tc web_search` returned this turn (see the top of this file). */
   private readonly searchGrants = new Map<string, Set<string>>();
   /** Asks waiting on a person, by "session|host|port" (one card per destination at a time). */
-  private readonly pendingAsks = new Map<string, { sessionId: string; inTurn: boolean; promise: Promise<NetworkAnswer>; cancel: (reason: string) => void }>();
+  private readonly pendingAsks = new Map<string, { sessionId: string; inTurn: boolean; promise: Promise<NetworkDecision>; cancel: (reason: string) => void }>();
   private readonly python: SharedPython | null;
   private readonly tools: SandboxToolchain | null;
   private readonly now: () => number;
@@ -636,14 +637,10 @@ export class SandboxService implements SandboxControl {
   // --- network asks ------------------------------------------------------------
 
   /** Answers a sandboxed session's network ask (see the top of this file). */
-  async handleAsk(sessionId: string, cwd: string, host: string, port: number): Promise<{ allow: true } | { allow: false; reason: string }> {
+  async handleAsk(sessionId: string, cwd: string, host: string, port: number): Promise<{ allow: true; by?: string } | { allow: false; reason: string }> {
     const h = host.toLowerCase();
-    try {
-      if (this.grants().use(cwd, h, port)) return { allow: true };
-    } catch (err) {
-      this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (this.turnGrants.get(sessionId)?.has(`${h}:${port}`)) return { allow: true };
+    const granted = this.personGranted(sessionId, cwd, h, port);
+    if (granted) return { allow: true, ...granted };
     if (this.searchGranted(sessionId, h, port)) {
       // A search grant never opens this machine or a private network (the same refusal fetches get).
       const vetted = await vetHost(h, this.deps.resolveHost ?? systemResolver);
@@ -656,10 +653,10 @@ export class SandboxService implements SandboxControl {
     let pending = this.pendingAsks.get(key);
     if (!pending) {
       let cancel!: (reason: string) => void;
-      const cancelled = new Promise<NetworkAnswer>((_res, rej) => {
+      const cancelled = new Promise<NetworkDecision>((_res, rej) => {
         cancel = (reason) => rej(new Error(reason));
       });
-      const promise = Promise.race([asker({ sessionId, cwd, host: h, port }), cancelled]);
+      const promise = Promise.race([asker({ sessionId, cwd, host: h, port }).then(networkDecision), cancelled]);
       const entry = { sessionId, inTurn: this.deps.isTurnRunning(sessionId), promise, cancel };
       pending = entry;
       this.pendingAsks.set(key, entry);
@@ -669,24 +666,26 @@ export class SandboxService implements SandboxControl {
       );
     }
     let answer: NetworkAnswer;
+    let by: string | undefined;
     try {
-      answer = await pending.promise;
+      ({ answer, by } = await pending.promise);
     } catch (err) {
       return { allow: false, reason: `${h} was not approved: ${err instanceof Error ? err.message : String(err)}` };
     }
+    const who = by ? { by } : {};
     if (answer === "folder") {
       try {
-        this.grants().add(cwd, h, port);
+        this.grants().add(cwd, h, port, by);
       } catch (err) {
         this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
       }
-      return { allow: true };
+      return { allow: true, ...who };
     }
     if (answer === "turn") {
       let set = this.turnGrants.get(sessionId);
-      if (!set) this.turnGrants.set(sessionId, (set = new Set()));
-      set.add(`${h}:${port}`);
-      return { allow: true };
+      if (!set) this.turnGrants.set(sessionId, (set = new Map()));
+      set.set(`${h}:${port}`, by);
+      return { allow: true, ...who };
     }
     return { allow: false, reason: `access to ${h} was denied by the person running this session` };
   }
@@ -700,7 +699,7 @@ export class SandboxService implements SandboxControl {
     sessionId: string,
     host: string,
     port: number,
-  ): Promise<{ allow: true; via: "default" | "search" | "person" } | { allow: false; reason: string }> {
+  ): Promise<{ allow: true; via: "default" | "search" | "person"; by?: string } | { allow: false; reason: string }> {
     const h = host.toLowerCase().replace(/\.$/, "");
     if (onDefaultAllowlist(h)) return { allow: true, via: "default" };
     const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
@@ -710,19 +709,25 @@ export class SandboxService implements SandboxControl {
     }
     const cwd = resolve(resolveCwd(meta.cwd));
     // A person's grant first: using a folder grant keeps it alive.
-    if (this.personGranted(sessionId, cwd, h, port)) return { allow: true, via: "person" };
+    const granted = this.personGranted(sessionId, cwd, h, port);
+    if (granted) return { allow: true, via: "person", ...granted };
     if (this.searchGranted(sessionId, h, port)) return { allow: true, via: "search" };
     const answer = await this.handleAsk(sessionId, cwd, h, port);
-    return answer.allow ? { allow: true, via: "person" } : answer;
+    return answer.allow ? { allow: true, via: "person", ...(answer.by ? { by: answer.by } : {}) } : answer;
   }
 
-  private personGranted(sessionId: string, cwd: string, h: string, port: number): boolean {
+  /** A person's grant for (cwd, host, port), with who gave it when known; null when there is none. */
+  private personGranted(sessionId: string, cwd: string, h: string, port: number): { by?: string } | null {
     try {
-      if (this.grants().use(cwd, h, port)) return true;
+      const grant = this.grants().use(cwd, h, port);
+      if (grant) return grant.by ? { by: grant.by } : {};
     } catch (err) {
       this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return this.turnGrants.get(sessionId)?.has(`${h}:${port}`) === true;
+    const turn = this.turnGrants.get(sessionId);
+    if (!turn?.has(`${h}:${port}`)) return null;
+    const by = turn.get(`${h}:${port}`);
+    return by ? { by } : {};
   }
 
   /** "Open sites from web results without asking" is on (the default). */

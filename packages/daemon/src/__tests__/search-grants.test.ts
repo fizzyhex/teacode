@@ -104,6 +104,8 @@ let boxed: string;
 let plain: string;
 const asks: NetworkAsk[] = [];
 let answer: NetworkAnswer = "deny";
+/** Who answers the asks (undefined: an asker that doesn't say). */
+let approver: string | undefined;
 const tools: ToolRunInfo[] = [];
 let prevSearx: string | undefined;
 let backend: FakeBackend;
@@ -138,7 +140,7 @@ beforeAll(async () => {
   engine.sandboxResolver = resolver;
   engine.sandbox.setNetworkAsker(async (ask) => {
     asks.push(ask);
-    return answer;
+    return approver ? { answer, by: approver } : answer;
   });
   engine.onEvent((e: DaemonEvent) => {
     if (e.type === "tool.finished") tools.push(e.tool);
@@ -161,6 +163,7 @@ afterAll(async () => {
 beforeEach(() => {
   asks.length = 0;
   answer = "deny";
+  approver = undefined;
   tools.length = 0;
   engine.sandbox.onTurnEnded(boxed);
   writeSettings(home, { openSearchResults: true });
@@ -257,6 +260,30 @@ describe("the setting and the turn", () => {
     engine.sandbox.onTurnEnded(boxed);
     expect(await opens(boxed, "https://c.example/1")).toBe(false);
     expect(asks.map((a) => a.host)).toEqual(["c.example"]);
+  });
+});
+
+describe("who approved", () => {
+  const check = (url: string) => engine.sandboxUrlCheck(boxed, url, { allowBlank: false, force: true });
+
+  test("a person's answer keeps their name with the turn grant and the folder grant", async () => {
+    approver = "fizzy";
+    answer = "turn";
+    expect(await check("https://turn.example/")).toEqual({ refusal: null, via: "person", by: "fizzy" });
+    approver = undefined;
+    expect(await check("https://turn.example/again")).toEqual({ refusal: null, via: "person", by: "fizzy" });
+    approver = "fizzy";
+    answer = "folder";
+    expect(await check("https://folder.example/")).toEqual({ refusal: null, via: "person", by: "fizzy" });
+    // The folder grant outlives the turn, and so does the name.
+    engine.sandbox.onTurnEnded(boxed);
+    expect(await check("https://folder.example/later")).toEqual({ refusal: null, via: "person", by: "fizzy" });
+    expect(asks.map((a) => a.host)).toEqual(["turn.example", "folder.example"]);
+  });
+
+  test("an answer that doesn't say who keeps 'approved by a person' (no name)", async () => {
+    answer = "turn";
+    expect(await check("https://nameless.example/")).toEqual({ refusal: null, via: "person" });
   });
 });
 

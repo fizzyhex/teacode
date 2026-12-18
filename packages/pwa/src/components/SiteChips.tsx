@@ -30,7 +30,7 @@ function Favicon({ host }: { host: string }) {
 }
 
 function SiteChip({ site, showVia }: { site: ToolSite; showVia: boolean }) {
-  const via = viaLabel(site.via);
+  const via = viaLabel(site);
   const title = via ? `${site.host} · ${via}` : site.host;
   return (
     <span class={`site-chip${site.via ? ` site-chip-${site.via}` : ""}`} title={title} data-host={site.host}>

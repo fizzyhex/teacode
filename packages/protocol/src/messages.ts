@@ -606,6 +606,8 @@ export const ToolSiteSchema = z.object({
   host: z.string(),
   /** Sandboxed sessions only: how it was approved. */
   via: SiteViaSchema.optional(),
+  /** With `via: "person"`: who approved it (a Discord display name, or "the owner"). Absent: not known. */
+  by: z.string().max(64).optional(),
 });
 export type ToolSite = z.infer<typeof ToolSiteSchema>;
 

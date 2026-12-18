@@ -42,8 +42,28 @@ export interface NetworkAsk {
 /** How a network ask was answered. `folder`: remembered for (cwd, host) until 7 days without use. */
 export type NetworkAnswer = "folder" | "turn" | "deny";
 
+/**
+ * An answer and who gave it: a Discord user's display name, or OWNER_APPROVER
+ * when the owner answered from a teacode client. Kept with the folder or turn
+ * grant, and shown on the site's chip ("approved by fizzy").
+ */
+export interface NetworkDecision {
+  answer: NetworkAnswer;
+  by?: string;
+}
+
+/** Who approved, when the teacode owner answered from one of their own clients. */
+export const OWNER_APPROVER = "the owner";
+
+/** A decision from an asker that may or may not say who answered. */
+export function networkDecision(got: NetworkAnswer | NetworkDecision): NetworkDecision {
+  if (typeof got === "string") return { answer: got };
+  const by = got.by?.replace(/\s+/g, " ").trim().slice(0, 64);
+  return by ? { answer: got.answer, by } : { answer: got.answer };
+}
+
 /** Who answers network asks for a session (the Discord adapter posts a card); null: deny. */
-export type NetworkAsker = (ask: NetworkAsk) => Promise<NetworkAnswer>;
+export type NetworkAsker = (ask: NetworkAsk) => Promise<NetworkAnswer | NetworkDecision>;
 
 /**
  * What the sandbox core offers the rest of the daemon. The engine implements

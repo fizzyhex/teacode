@@ -3,7 +3,7 @@ import { ruleFor } from "../auth/authorization.ts";
 import { SANDBOX_BROWSER_REFUSAL } from "../engine/session-engine.ts";
 import { grantRef } from "../discord/commands/sandbox.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
-import type { NetworkAnswer } from "../sandbox/types.ts";
+import { networkDecision, type NetworkAnswer, type NetworkDecision } from "../sandbox/types.ts";
 import { discordHarness, EPHEMERAL, GUEST, OWNER, STRANGER, text, until, type Harness } from "./support/discord-harness.ts";
 import type { TestClient } from "./support/rpc-client.ts";
 
@@ -39,7 +39,9 @@ async function runningTurn(): Promise<{ sessionId: string; trigger: Record<strin
 }
 
 const FOLDER = "C:\\Users\\me\\projects\\demo";
-const ask = (sessionId: string, host: string, port = 443): Promise<NetworkAnswer> => h.sandbox.asker!({ sessionId, cwd: FOLDER, host, port });
+const decide = (sessionId: string, host: string, port = 443): Promise<NetworkDecision> =>
+  h.sandbox.asker!({ sessionId, cwd: FOLDER, host, port }).then(networkDecision);
+const ask = async (sessionId: string, host: string, port = 443): Promise<NetworkAnswer> => (await decide(sessionId, host, port)).answer;
 
 describe("network cards", () => {
   test("a card replies to the trigger, pings the prompter and names the host and folder", async () => {
@@ -89,7 +91,7 @@ describe("network cards", () => {
 
   test("a friend in the session or the owner may press; a stranger is refused", async () => {
     const { sessionId } = await runningTurn();
-    const pending = ask(sessionId, "x.example.org");
+    const pending = decide(sessionId, "x.example.org");
     const card = await cardIn("x.example.org");
     const id = customIds(card.body).find((c) => c.endsWith(":t"))!;
     const refused = await h.callback(h.press(id, STRANGER));
@@ -97,7 +99,8 @@ describe("network cards", () => {
     expect(refused.data.content).toContain("Only the person who asked, a friend in this session or the owner");
     expect(h.deleted).not.toContain(card.id);
     expect((await h.callback(h.press(id, GUEST))).type).toBe(6);
-    expect(await pending).toBe("turn");
+    // Who answered goes with the grant (the chip says "approved by Guest").
+    expect(await pending).toEqual({ answer: "turn", by: "Guest" });
     h.adapter.release();
   });
 

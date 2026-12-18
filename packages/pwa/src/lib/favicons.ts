@@ -37,13 +37,13 @@ export function siteTileHue(host: string): number {
   return h;
 }
 
-/** How a sandboxed session's site was approved, as its chip says it. */
-export function viaLabel(via: ToolSite["via"]): string | null {
-  switch (via) {
+/** How a sandboxed session's site was approved, as its chip says it ("approved by fizzy" when the name is known). */
+export function viaLabel(site: Pick<ToolSite, "via" | "by">): string | null {
+  switch (site.via) {
     case "search":
       return "from search";
     case "person":
-      return "approved by a person";
+      return site.by?.trim() ? `approved by ${site.by.trim()}` : "approved by a person";
     case "default":
       return "on the default list";
     default:

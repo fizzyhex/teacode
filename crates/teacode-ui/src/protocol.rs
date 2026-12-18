@@ -798,6 +798,9 @@ pub struct ToolSite {
     /// "default", "search" or "person" (sandboxed sessions only).
     #[serde(default)]
     pub via: Option<String>,
+    /// With `via: "person"`: who approved it. None: not known (an older grant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

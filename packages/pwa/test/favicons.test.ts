@@ -20,10 +20,12 @@ describe("favicon chips", () => {
   });
 
   test("how each site was approved", () => {
-    expect(viaLabel("search")).toBe("from search");
-    expect(viaLabel("person")).toBe("approved by a person");
-    expect(viaLabel("default")).toBe("on the default list");
-    expect(viaLabel(undefined)).toBeNull();
+    expect(viaLabel({ via: "search" })).toBe("from search");
+    expect(viaLabel({ via: "person", by: "fizzy" })).toBe("approved by fizzy");
+    // An older grant, or an answer that didn't say who.
+    expect(viaLabel({ via: "person" })).toBe("approved by a person");
+    expect(viaLabel({ via: "default" })).toBe("on the default list");
+    expect(viaLabel({})).toBeNull();
   });
 
   test("labels and letter tiles", () => {

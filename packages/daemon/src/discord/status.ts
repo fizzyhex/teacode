@@ -29,7 +29,7 @@ import {
 } from "discord-api-types/v10";
 import type { AskInfo, AskQuestion, DaemonEvent, PermissionOption, PermissionRequest } from "@teacode/protocol";
 import type { SessionEngine } from "../engine/session-engine.ts";
-import type { NetworkAnswer, NetworkAsk } from "../sandbox/types.ts";
+import type { NetworkAnswer, NetworkAsk, NetworkDecision } from "../sandbox/types.ts";
 import { mayRespond } from "../models/native/permissions.ts";
 import { DISCORD_AUTHOR_PREFIX, displayName, type DiscordAccess } from "./access.ts";
 import type { EmojiSet } from "./emoji/sync.ts";
@@ -95,7 +95,7 @@ interface NetworkCard extends Card {
   ask: NetworkAsk;
   /** Asked while a turn ran: the card goes when the turn does. */
   inTurn: boolean;
-  resolve: (answer: NetworkAnswer) => void;
+  resolve: (decision: NetworkDecision) => void;
 }
 
 interface Task {
@@ -441,10 +441,10 @@ export class StatusCards {
    * channel (replying to the turn's trigger, pinging whoever asked), answered by the
    * prompter, a friend in the session or an owner. Not bound to Discord: denied.
    */
-  askNetwork(ask: NetworkAsk): Promise<NetworkAnswer> {
+  askNetwork(ask: NetworkAsk): Promise<NetworkDecision> {
     const place = this.placeOf(ask.sessionId);
-    if (!place || this.stopped) return Promise.resolve("deny");
-    return new Promise<NetworkAnswer>((resolve) => {
+    if (!place || this.stopped) return Promise.resolve({ answer: "deny" });
+    return new Promise<NetworkDecision>((resolve) => {
       const key = String(++this.nextKey);
       const card: NetworkCard = {
         sessionId: ask.sessionId,
@@ -513,12 +513,12 @@ export class StatusCards {
     for (const [key, c] of this.nets) if (c.sessionId === sessionId && c.inTurn) this.closeNetwork(key, "deny");
   }
 
-  private closeNetwork(key: string, answer: NetworkAnswer): void {
+  private closeNetwork(key: string, answer: NetworkAnswer, by?: string): void {
     const card = this.nets.get(key);
     if (!card) return;
     this.nets.delete(key);
     card.gone = true;
-    card.resolve(answer);
+    card.resolve(by ? { answer, by } : { answer });
     void this.host.track(
       card.posted.then(async (messageId) => {
         if (messageId) await this.remove(card.out, messageId);
@@ -526,7 +526,7 @@ export class StatusCards {
     );
   }
 
-  private async onNetwork(i: APIMessageComponentInteraction, userId: string): Promise<void> {
+  private async onNetwork(i: APIMessageComponentInteraction, userId: string, name: string): Promise<void> {
     const [key, which] = i.data.custom_id.slice(NET.length).split(":");
     const card = key ? this.nets.get(key) : undefined;
     if (!card || !key) return void (await this.ephemeral(i, "-# That's already been answered."));
@@ -536,7 +536,8 @@ export class StatusCards {
     const answer: NetworkAnswer | null = which === "f" ? "folder" : which === "t" ? "turn" : which === "d" ? "deny" : null;
     if (!answer) return void (await this.ephemeral(i, "-# That option is gone."));
     await this.ack(i);
-    this.closeNetwork(key, answer);
+    // Who answered goes with the grant: the site's chip says "approved by <name>".
+    this.closeNetwork(key, answer, answer === "deny" ? undefined : name);
     if (answer === "folder") {
       await card.out
         .send(
@@ -703,7 +704,7 @@ export class StatusCards {
       if (id.startsWith(PERM)) return await this.onPermission(i, user.id);
       if (id.startsWith(ASK)) return await this.onAsk(i, user.id, displayName(user, i.member));
       if (id.startsWith(STOP)) return await this.onStop(i, user.id);
-      if (id.startsWith(NET)) return await this.onNetwork(i, user.id);
+      if (id.startsWith(NET)) return await this.onNetwork(i, user.id, displayName(user, i.member));
     } catch (err) {
       this.host.log(`discord: card press failed: ${describe(err)}`);
       const m = describe(err).replace(/\s+/g, " ").trim();

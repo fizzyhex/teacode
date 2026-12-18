@@ -957,7 +957,7 @@ export class SessionEngine {
     sessionId: string,
     url: string,
     opts: { allowBlank: boolean; force?: boolean },
-  ): Promise<{ refusal: string | null; via?: SiteVia }> {
+  ): Promise<{ refusal: string | null; via?: SiteVia; by?: string }> {
     if (!opts.force && !(await this.sandbox.isSandboxed(sessionId))) return { refusal: null };
     const verdict = classifySandboxUrl(url, { allowBlank: opts.allowBlank });
     if (!verdict.ok) return { refusal: verdict.reason };
@@ -968,7 +968,8 @@ export class SessionEngine {
     const vetted = await vetHost(verdict.host, this.sandboxResolver);
     if (!vetted.ok) return { refusal: `Not opened: ${vetted.reason}` };
     const answer = await this.sandbox.checkNetwork(sessionId, verdict.host, verdict.port);
-    return answer.allow ? { refusal: null, via: answer.via } : { refusal: `Not opened: ${answer.reason}.` };
+    if (!answer.allow) return { refusal: `Not opened: ${answer.reason}.` };
+    return answer.by ? { refusal: null, via: answer.via, by: answer.by } : { refusal: null, via: answer.via };
   }
 
   /** Why a sandboxed session can't hand work to `model`; null when it can (or the session isn't sandboxed). */
@@ -1624,10 +1625,12 @@ export class SessionEngine {
     // The site it ends up on (redirects included) and how that was approved, for the card's chip.
     let lastHost = urlHost(targetUrl);
     let lastVia = firstCheck.via;
+    let lastBy = firstCheck.by;
     const siteOf = (finalUrl?: string): ToolSite[] => {
       const host = (finalUrl && urlHost(finalUrl)) || lastHost;
       if (!host) return [];
-      return [lastVia && host === lastHost ? { host, via: lastVia } : { host }];
+      if (!lastVia || host !== lastHost) return [{ host }];
+      return [lastBy ? { host, via: lastVia, by: lastBy } : { host, via: lastVia }];
     };
 
     let title = targetUrl;
@@ -1667,6 +1670,7 @@ export class SessionEngine {
                 if (!check.refusal) {
                   lastHost = urlHost(next);
                   lastVia = check.via;
+                  lastBy = check.by;
                 }
                 return check.refusal;
               },

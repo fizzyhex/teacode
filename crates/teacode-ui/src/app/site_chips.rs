@@ -62,12 +62,15 @@ pub(super) fn site_tile_hue(host: &str) -> u32 {
     site_label(host).chars().fold(0u32, |h, c| (h * 31 + c as u32) % 360)
 }
 
-/// How a sandboxed session's site was approved, as its chip says it.
-pub(super) fn via_label(via: Option<&str>) -> Option<&'static str> {
-    match via {
-        Some("search") => Some("from search"),
-        Some("person") => Some("approved by a person"),
-        Some("default") => Some("on the default list"),
+/// How a sandboxed session's site was approved, as its chip says it ("approved by fizzy" when the name is known).
+pub(super) fn via_label(site: &ToolSite) -> Option<String> {
+    match site.via.as_deref() {
+        Some("search") => Some("from search".into()),
+        Some("person") => match site.by.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(by) => Some(format!("approved by {by}")),
+            None => Some("approved by a person".into()),
+        },
+        Some("default") => Some("on the default list".into()),
         _ => None,
     }
 }
@@ -123,7 +126,7 @@ fn hsl(h: u32, s: f32, l: f32) -> gpui::Hsla {
 }
 
 fn site_chip(site: &ToolSite, show_via: bool) -> AnyElement {
-    let via = via_label(site.via.as_deref());
+    let via = via_label(site);
     let ring = match site.via.as_deref() {
         Some("search") => tint(colors::ACCENT_BLUE(), 0.45),
         Some("person") => tint(colors::ACCENT_GREEN(), 0.45),
@@ -154,7 +157,7 @@ fn site_chip(site: &ToolSite, show_via: bool) -> AnyElement {
             .child(site_letter(&site.host))
             .into_any_element(),
     };
-    let tip = match via {
+    let tip = match &via {
         Some(v) => format!("{} · {v}", site.host),
         None => site.host.clone(),
     };
@@ -235,10 +238,13 @@ mod tests {
         assert_eq!(chips_caption(&card("web_search", sites.clone())), "Opened for this turn:");
         assert_eq!(chips_caption(&card("web_search", json!([{ "host": "a.example" }]))), "Results from:");
         assert_eq!(chips_caption(&card("web_fetch", sites)), "Read from:");
-        assert_eq!(via_label(Some("search")), Some("from search"));
-        assert_eq!(via_label(Some("person")), Some("approved by a person"));
-        assert_eq!(via_label(Some("default")), Some("on the default list"));
-        assert_eq!(via_label(None), None);
+        let site = |via: Option<&str>, by: Option<&str>| ToolSite { host: "a.example".into(), via: via.map(Into::into), by: by.map(Into::into) };
+        assert_eq!(via_label(&site(Some("search"), None)).as_deref(), Some("from search"));
+        assert_eq!(via_label(&site(Some("person"), Some("fizzy"))).as_deref(), Some("approved by fizzy"));
+        // An older grant, or an answer that didn't say who.
+        assert_eq!(via_label(&site(Some("person"), None)).as_deref(), Some("approved by a person"));
+        assert_eq!(via_label(&site(Some("default"), None)).as_deref(), Some("on the default list"));
+        assert_eq!(via_label(&site(None, None)), None);
         // An older daemon's card has no sites.
         let old: ToolRunInfo = serde_json::from_value(json!({
             "id": "t1", "sessionId": "s", "tool": "web_fetch", "title": "x", "status": "completed", "exitCode": 0, "startedAt": "t",
