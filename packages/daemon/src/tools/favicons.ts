@@ -120,7 +120,7 @@ export class FaviconService {
   }
 
   /** The 32px PNG for a host, fetching it first when allowed; null when there is none. */
-  async icon(raw: string): Promise<Uint8Array | null> {
+  async icon(raw: string): Promise<Uint8Array<ArrayBuffer> | null> {
     const h = normaliseHost(raw);
     if (!isFaviconHost(h)) return null;
     let m = this.readMeta(h);
@@ -416,7 +416,7 @@ function crc32(bytes: Uint8Array): number {
 }
 
 /** RGBA pixels -> a PNG file (8-bit RGBA, no filtering). */
-export function encodePng(width: number, height: number, rgba: Uint8Array): Uint8Array {
+export function encodePng(width: number, height: number, rgba: Uint8Array): Uint8Array<ArrayBuffer> {
   const raw = new Uint8Array(height * (width * 4 + 1));
   for (let y = 0; y < height; y++) raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), y * (width * 4 + 1) + 1);
   const chunk = (tag: string, body: Uint8Array) => {
@@ -433,10 +433,12 @@ export function encodePng(width: number, height: number, rgba: Uint8Array): Uint
   hv.setUint32(0, width);
   hv.setUint32(4, height);
   ihdr.set([8, 6, 0, 0, 0], 8);
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(raw)),
-    chunk("IEND", new Uint8Array(0)),
-  ]);
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", deflateSync(raw)),
+      chunk("IEND", new Uint8Array(0)),
+    ]),
+  );
 }

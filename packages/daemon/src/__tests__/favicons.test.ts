@@ -10,7 +10,7 @@ const root = mkdtempSync(join(tmpdir(), "teacode-favicons-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 /** An ICO holding one 16x16 32-bit BMP of `rgb`. */
-function bmpIco(rgb: [number, number, number]): Uint8Array {
+function bmpIco(rgb: [number, number, number]): Uint8Array<ArrayBuffer> {
   const w = 16;
   const dibHeader = 40;
   const pixels = w * w * 4;
