@@ -127,6 +127,7 @@ mod session_files;
 mod session_perf;
 mod session_removal;
 mod session_rename;
+mod site_chips;
 mod session_status;
 mod subagent_tabs;
 mod titlebar;
@@ -1638,6 +1639,10 @@ impl TeaCodeApp {
                 }
                 // A linked device's file a reply names has landed.
                 if session_files::take_changed() {
+                    changed = true;
+                }
+                // A site's favicon for a chip under a web card has landed.
+                if site_chips::take_changed() {
                     changed = true;
                 }
                 if changed {
@@ -9668,6 +9673,7 @@ impl TeaCodeApp {
             .when_some(denied.clone().filter(|_| denied_open), |d, review| {
                 d.child(self.render_denied_detail(session_id, &t.id, &review, cx))
             })
+            .when_some(site_chips::render_site_chips(t), |d, chips| d.child(chips))
             .when_some(show_cmd, |d, cmd| {
                 let shell = t.path.is_none() && matches!(t.tool.as_str(), "bash" | "shell");
                 d.child(if shell {
@@ -16126,6 +16132,7 @@ mod tests {
             review: None,
             memory_undo: None,
             can_background: false,
+            sites: Vec::new(),
         };
         let resolved = resolve_tool_image_path(&tool_explicit, Some("/repo")).unwrap();
         assert_eq!(resolved, PathBuf::from("/repo").join("assets/diagram.png"));

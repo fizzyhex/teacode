@@ -349,6 +349,9 @@ pub struct DaemonSettingsInfo {
     /// Magic images (Openverse stock photo illustration). Secrets never leave the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magic_images: Option<MagicImagesInfo>,
+    /// Sandboxed sessions open the sites a web search returned without asking. None: an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_search_results: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -781,6 +784,20 @@ pub struct ToolRunInfo {
     /// absent on tools no request can move (a Codex or ACP agent's own commands).
     #[serde(default)]
     pub can_background: bool,
+    /// The sites a web_search returned, or a web_fetch or browser call opened
+    /// (favicon chips under the card); in a sandboxed session, how each was approved.
+    #[serde(default)]
+    pub sites: Vec<ToolSite>,
+}
+
+/// A site a tool card names (`GET /favicon/<host>` for its icon).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSite {
+    pub host: String,
+    /// "default", "search" or "person" (sandboxed sessions only).
+    #[serde(default)]
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

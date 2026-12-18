@@ -79,6 +79,7 @@ pub fn demo_settings() -> DaemonSettingsInfo {
         memory_dir: None,
         web_search: None,
         magic_images: None,
+        open_search_results: Some(true),
         app_icon: None,
     }
 }

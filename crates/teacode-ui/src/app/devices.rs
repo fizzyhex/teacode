@@ -146,6 +146,7 @@ impl DevicesUiState {
                 memory_dir: None,
                 web_search: None,
                 magic_images: None,
+                open_search_results: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -728,6 +729,12 @@ impl TeaCodeApp {
     pub(super) fn set_memory(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.shown_settings_mut().memory = enabled;
         self.send_settings_patch(json!({ "memory": enabled }));
+        cx.notify();
+    }
+
+    pub(super) fn set_open_search_results(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.shown_settings_mut().open_search_results = Some(on);
+        self.send_settings_patch(json!({ "openSearchResults": on }));
         cx.notify();
     }
 

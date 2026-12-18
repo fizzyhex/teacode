@@ -184,6 +184,18 @@ fn fetch(session_id: &str, norm: &str) -> Option<PathBuf> {
     Some(file)
 }
 
+/// `GET <path>` from the daemon this window talks to (plain HTTP, its token): the body of a 200.
+pub(super) fn daemon_get(path: &str) -> Option<Vec<u8>> {
+    let url = daemon_url()?;
+    let scheme = url.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_else(|| "ws".into());
+    if scheme != "ws" && scheme != "http" {
+        return None;
+    }
+    let (host, port) = crate::daemon_supervisor::host_port(&url)?;
+    let token = crate::rpc::resolve_token(&url)?;
+    http_get(&host, port, path, &token).ok()
+}
+
 /// One `GET` over plain HTTP/1.1: the body of a 200, else an error.
 fn http_get(host: &str, port: u16, path: &str, token: &str) -> Result<Vec<u8>, String> {
     let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;

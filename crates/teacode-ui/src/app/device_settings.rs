@@ -722,7 +722,8 @@ impl TeaCodeApp {
                     ),
                     false,
                 );
-                let details = uses_searxng(&backend).then(|| {
+                let open_sites = settings.open_search_results.or(remote_name.is_none().then_some(true));
+                let searxng = uses_searxng(&backend).then(|| {
                     let sources = searxng_sources(configuring, &self_id, &self_name, peers, ws.peer_id.as_deref());
                     let current = ws.peer_id.clone().unwrap_or_default();
                     let source_label = sources.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or_default();
@@ -797,6 +798,35 @@ impl TeaCodeApp {
                         })
                         .into_any_element()
                 });
+                let open_sites_row = open_sites.filter(|_| backend != "none").map(|on| {
+                    setting_row(
+                        "Open sites from web results without asking",
+                        Some("Sandboxed sessions open the sites a search found, until the turn ends.".into()),
+                        Some(
+                            toggle_switch(
+                                SharedString::from(format!("{id_pfx}-ws-open-sites-toggle")),
+                                on,
+                                live,
+                                Some("Sandboxed sessions open the sites a web search returned without asking"),
+                                cx.listener(move |this, _ev, _w, cx| this.set_open_search_results(!on, cx)),
+                            )
+                            .into_any_element(),
+                        ),
+                        true,
+                    )
+                });
+                let details = match (searxng, open_sites_row) {
+                    (None, None) => None,
+                    (s, o) => Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .children(s)
+                            .children(o)
+                            .into_any_element(),
+                    ),
+                };
                 setting_block(row, details, false)
             }
         };
