@@ -326,7 +326,7 @@ describe("registration", () => {
     expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
     expect(body.find((x) => x.name === "Fine Tune")).toMatchObject({ type: 3 });
     const session = body.find((x) => x.name === "session")!;
-    expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "sandbox", "resume"]);
+    expect(session.options.map((o: any) => o.name)).toEqual(["stop", "channel", "personal", "clear", "compact", "model", "rename", "new", "sandbox", "resume"]);
     const prompt = body.find((x) => x.name === "prompt")!;
     expect(prompt.options.find((o: any) => o.name === "model")).toMatchObject({ type: 3, autocomplete: true });
     // Four optional attachments on each prompt command.
@@ -548,12 +548,85 @@ describe("personal sessions", () => {
     expect(await note(command("fork"))).toBe("-# Nothing to fork yet.");
     await mention();
     const shared = await only("#general");
-    expect(await note(command("fork"))).toBe("-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.");
+    const confirm = await firstCallback(command("fork"));
+    expect(confirm.data.flags & EPHEMERAL).toBe(EPHEMERAL);
+    expect(confirm.data.content).toBe(
+      "-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.\n-# or run `/session channel` at any time!",
+    );
     const fork = await only("#general (fork)");
     const { answer } = await mention({ content: `<@${BOT.id}> in my copy` });
     expect(textOf(answer)).toContain("-# <@1>'s personal session");
     expect((await engine.getSession(fork.id))!.messages.map((m) => m.text)).toEqual(["hello there", "in my copy"]);
     expect((await engine.getSession(shared.id))!.messages).toHaveLength(1);
+  });
+});
+
+describe("leaving a fork", () => {
+  const press = (customId: string, user = OWNER) => interaction(3, { custom_id: customId, component_type: 2 }, { user });
+  async function forked() {
+    await configured();
+    await mention();
+    const confirm = await firstCallback(command("fork"));
+    const button = confirm.data.components[0].components[0];
+    expect(button).toMatchObject({ type: 2, style: 2, label: "switch back", custom_id: "tc:fk:C1:1" });
+    return { shared: await only("#general"), fork: await only("#general (fork)"), customId: button.custom_id as string };
+  }
+  const talksTo = async (id: string) => {
+    const n = (await engine.getSession(id))!.messages.length;
+    await mention({ content: `<@${BOT.id}> where am i` });
+    return (await engine.getSession(id))!.messages.length === n + 1;
+  };
+
+  test("/session channel goes back to the channel's session, /session personal back to the fork", async () => {
+    const { shared, fork } = await forked();
+    expect(await note(command("session", {}, { sub: "channel" }))).toBe(
+      "-# your messages here go to the channel's session now.\n-# `/session personal` takes you back to yours.",
+    );
+    expect(await talksTo(shared.id)).toBe(true);
+    expect(await note(command("session", {}, { sub: "channel" }))).toBe("-# your messages here already go to the channel's session.");
+    expect(await note(command("session", {}, { sub: "personal" }))).toBe("-# your messages here go to your own session again.");
+    expect(await talksTo(fork.id)).toBe(true);
+    expect(await note(command("session", {}, { sub: "personal" }))).toBe("-# your messages here already go to your own session.");
+    // No fork or personal session yet: a new one, as /personal makes.
+    store().setAccess("G1", "user", GUEST.id, "friend");
+    expect(await note(command("session", {}, { sub: "personal", user: GUEST }))).toBe("-# your messages here go to your own session now.");
+    expect(await note(command("session", {}, { sub: "channel", dm: true, channel: { id: "D1", type: 1 } }))).toBe("-# A DM is already just yours.");
+    expect(await note(command("session", {}, { sub: "personal", channel: { id: "T1", type: 11, parent_id: "C1" } }))).toBe(
+      "-# Personal sessions are for channels; a thread has its own.",
+    );
+  });
+
+  test("switch back: its maker is back in the channel's session and the confirmation says so; anyone else is told it isn't theirs", async () => {
+    const { shared, customId } = await forked();
+    const other = press(customId, GUEST);
+    const refused = await firstCallback(other);
+    expect(refused).toMatchObject({ type: 4, data: { content: "-# that's someone else's fork.", flags: EPHEMERAL } });
+    expect(store().personal("C1", OWNER.id)?.sticky).toBe(true);
+
+    const mine = press(customId);
+    const updated = await firstCallback(mine);
+    expect(updated.type).toBe(7);
+    expect(updated.data).toEqual({
+      content: "-# you're back in the channel's session.\n-# `/session personal` returns to your fork.",
+      components: [],
+      allowed_mentions: { parse: [] },
+    });
+    expect(store().personal("C1", OWNER.id)?.sticky).toBe(false);
+    expect(await talksTo(shared.id)).toBe(true);
+  });
+
+  test("switch back still works after a restart", async () => {
+    const { shared, customId } = await forked();
+    // The bot restarts: nothing of the fork's confirmation is kept in memory.
+    const c = clients[0]!;
+    await c.call("discord.disable");
+    const identified = fake.waitForIdentify();
+    await c.call("discord.enable");
+    await identified;
+    const updated = await firstCallback(press(customId));
+    expect(updated.type).toBe(7);
+    expect(store().personal("C1", OWNER.id)?.sticky).toBe(false);
+    expect(await talksTo(shared.id)).toBe(true);
   });
 });
 

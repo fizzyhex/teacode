@@ -13,9 +13,12 @@ import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import {
   ApplicationCommandType,
+  ButtonStyle,
   ChannelType,
   ComponentType,
+  InteractionResponseType,
   InteractionType,
+  MessageFlags,
   Routes,
   TextInputStyle,
   type APIApplicationCommandInteraction,
@@ -25,6 +28,7 @@ import {
   type APIInteraction,
   type APIMessage,
   type APIMessageApplicationCommandInteractionData,
+  type APIMessageComponentInteraction,
   type APIModalSubmitInteraction,
   type APIModalSubmissionComponent,
   type APISelectMenuOption,
@@ -67,6 +71,17 @@ const FORM_TTL_MS = 15 * 60_000;
 /** The echo's quote stays within one text display. */
 const MAX_ECHO_CHARS = 3_800;
 const FORM_PREFIX = "tc:m:";
+/** custom_id of a fork confirmation's "switch back" button: `tc:fk:<channelId>:<userId>` (kept across restarts). */
+const FORK_BACK_PREFIX = "tc:fk:";
+
+export function forkBackCustomId(channelId: string, userId: string): string {
+  return `${FORK_BACK_PREFIX}${channelId}:${userId}`;
+}
+
+export function parseForkBackCustomId(customId: string): { channelId: string; userId: string } | null {
+  const m = /^tc:fk:([^:]+):([^:]+)$/.exec(customId);
+  return m ? { channelId: m[1]!, userId: m[2]! } : null;
+}
 /** A file named like a picture (Discord may leave out its type). */
 const PICTURE_NAME = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
 
@@ -180,6 +195,7 @@ export class DiscordCommands {
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.ApplicationCommandAutocomplete) return true;
     if (this.share.handles(i) || this.workspace.handles(i) || this.sandbox.handles(i)) return true;
+    if (i.type === InteractionType.MessageComponent && i.data.custom_id.startsWith(FORK_BACK_PREFIX)) return true;
     return i.type === InteractionType.ModalSubmit && (i.data.custom_id.startsWith(FORM_PREFIX) || this.fineTune.handles(i.data.custom_id));
   }
 
@@ -195,6 +211,7 @@ export class DiscordCommands {
       // A /workspace panel checks its user's access itself, on every press.
       if (i.type === InteractionType.MessageComponent && this.workspace.handles(i)) return await this.workspace.press(i);
       if (i.type === InteractionType.MessageComponent && this.sandbox.handles(i)) return await this.sandbox.press(i);
+      if (i.type === InteractionType.MessageComponent && i.data.custom_id.startsWith(FORK_BACK_PREFIX)) return await this.forkBack(i);
       // View Response works wherever the paste is (anyone who sees it may read it).
       if (i.type === InteractionType.MessageComponent) return await this.share.view(i);
       // Share and /paste need no access, and /paste answers through its own response, bot or not.
@@ -663,6 +680,63 @@ export class DiscordCommands {
     await r.note("-# Your messages here now go to your own session.");
   }
 
+  /** `/session channel`: your messages here go to the channel's shared session (your own one is kept). */
+  private async toChannel(where: Where, r: Responder): Promise<void> {
+    if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
+    if (where.isThread) return void (await r.note("-# Personal sessions are for channels; a thread has its own."));
+    const row = this.host.store.personal(where.channelId, where.user.id);
+    if (!row?.sticky) return void (await r.note("-# your messages here already go to the channel's session."));
+    this.host.store.setPersonal({ ...row, sticky: false });
+    await r.note("-# your messages here go to the channel's session now.\n-# `/session personal` takes you back to yours.");
+  }
+
+  /** `/session personal`: your messages here go to your own session: your fork or personal one, else a new one. */
+  private async toPersonal(where: Where, speaker: Speaker, r: Responder): Promise<void> {
+    if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
+    if (where.isThread) return void (await r.note("-# Personal sessions are for channels; a thread has its own."));
+    const store = this.host.store;
+    const row = store.personal(where.channelId, where.user.id);
+    if (row?.sticky) return void (await r.note("-# your messages here already go to your own session."));
+    if (row) {
+      store.setPersonal({ ...row, sticky: true });
+      return void (await r.note("-# your messages here go to your own session again."));
+    }
+    const channel = await this.host.channelName(where.channelId);
+    const sessionId = await this.host.newSession(`${speaker.author.name} in ${channel ? `#${channel}` : "Discord"}`, speaker);
+    await carryModel(this.host.engine, store, store.scope(where.channelId)?.sessionId, sessionId);
+    store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId, sticky: true });
+    await r.note("-# your messages here go to your own session now.");
+  }
+
+  /**
+   * "switch back" on a fork confirmation: its maker's messages go to the channel's
+   * session again (as `/session channel`), and the confirmation says so. The ids are
+   * in the custom_id, so it works after a restart. Anyone else is told it isn't theirs.
+   */
+  private async forkBack(i: APIMessageComponentInteraction): Promise<void> {
+    const ref = parseForkBackCustomId(i.data.custom_id);
+    const user = i.member?.user ?? i.user;
+    if (!ref || !user) return;
+    const respond = (body: unknown) => this.host.rest.interactionReply(i.id, i.token, body);
+    if (user.id !== ref.userId) {
+      return void (await respond({
+        type: InteractionResponseType.ChannelMessageWithSource,
+        data: { content: "-# that's someone else's fork.", flags: MessageFlags.Ephemeral, allowed_mentions: { parse: [] } },
+      }));
+    }
+    const store = this.host.store;
+    const row = store.personal(ref.channelId, ref.userId);
+    if (row?.sticky) store.setPersonal({ ...row, sticky: false });
+    await respond({
+      type: InteractionResponseType.UpdateMessage,
+      data: {
+        content: "-# you're back in the channel's session.\n-# `/session personal` returns to your fork.",
+        components: [],
+        allowed_mentions: { parse: [] },
+      },
+    });
+  }
+
   private async fork(where: Where, r: Responder): Promise<void> {
     if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
     if (where.isThread) return void (await r.note("-# Forks are for channels; a thread has its own session."));
@@ -672,7 +746,18 @@ export class DiscordCommands {
     const mention = this.host.store.defaultMention(scope.sessionId);
     if (mention) this.host.store.setDefaultMention(forked, mention);
     this.host.store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: forked, sticky: true });
-    await r.note("-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.");
+    // Answer-only (the bot isn't here) the fork is where your /prompt goes; the button works there too (it's the interaction's).
+    await r.reply({
+      content: "-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.\n-# or run `/session channel` at any time!",
+      components: [
+        {
+          type: ComponentType.ActionRow,
+          components: [{ type: ComponentType.Button, style: ButtonStyle.Secondary, label: "switch back", custom_id: forkBackCustomId(where.channelId, where.user.id) }],
+        },
+      ],
+      flags: MessageFlags.Ephemeral,
+      allowed_mentions: { parse: [] },
+    });
   }
 
   // --- /session ---------------------------------------------------------------------------
@@ -684,6 +769,10 @@ export class DiscordCommands {
     const target = (create: boolean) => routedSession(this.host, place, speaker, where.user.id, create);
 
     switch (p.sub) {
+      case "channel":
+        return this.toChannel(where, r);
+      case "personal":
+        return this.toPersonal(where, speaker, r);
       case "new": {
         const before = store.scope(where.channelId)?.sessionId;
         store.unbindScope(where.channelId);

@@ -181,6 +181,8 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     surfaces: ["discord"],
     subcommands: [
       { name: "stop", description: "Stop the running turn", level: "drive" },
+      { name: "channel", description: "Your messages here go to the channel's shared session", level: "chat" },
+      { name: "personal", description: "Your messages here go to your own session (your fork, if you made one)", level: "chat" },
       {
         name: "clear",
         description: "Start the conversation fresh",
