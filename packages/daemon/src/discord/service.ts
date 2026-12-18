@@ -42,6 +42,7 @@ import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
 import { StatusCards } from "./status.ts";
 import { ProgressLines, type ProgressPlace } from "./progress.ts";
+import { PagePreviews } from "./page-preview.ts";
 import { channelOutlet, InteractionOutlet, type Outlet } from "./outlet.ts";
 import { placeIdOf, whereOf } from "./commands/interaction.ts";
 import { Mirror } from "./mirror.ts";
@@ -99,6 +100,8 @@ export interface DiscordServiceOptions {
   /** A tool shows how long it has run after this long, kept current every tick (defaults 10 s and 5 s; tests: shorter). */
   progressDurationAfterMs?: number;
   progressTickMs?: number;
+  /** The least time between two Preview Page edits (default 2 s; tests: shorter). */
+  previewGapMs?: number;
   /** The emoji images to sync (tests: a few); default the whole catalog, built once per process. */
   emojiBuild?: () => Promise<BuiltEmoji[]>;
   /** The clock Share's clipboard expires by, and an interaction token's life is counted on (tests). */
@@ -195,6 +198,8 @@ interface Running {
   choices: ThreadChoices;
   /** Long turns' progress lines (progress.ts). */
   progress: ProgressLines;
+  /** Preview Page: the session's headless browser tab, watched from the channel (page-preview.ts). */
+  previews: PagePreviews;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -228,6 +233,13 @@ export class DiscordService {
     this.engine = engine;
     this.deps = deps;
     const off = engine.onEvent((e) => this.onEngineEvent(e));
+    // The headless browser's tabs and commands: the Preview Page button and message follow them.
+    const offBrowser = engine.headless.onChange((change) => {
+      const r = this.running;
+      if (!r) return;
+      r.previews.onChange(change);
+      if (change.kind !== "action") r.progress.refresh(change.sessionId);
+    });
     // Guests' models are the owner's list: agents acting on a guest's turn can't reach others either.
     engine.setModelPolicy((c) => {
       if (c.author.via !== "discord" || c.author.kind !== "guest") return null;
@@ -237,6 +249,7 @@ export class DiscordService {
     void this.restart();
     return async () => {
       off();
+      offBrowser();
       engine.setModelPolicy(null);
       await this.queue(() => this.stop());
       this.engine = null;
@@ -519,9 +532,22 @@ export class DiscordService {
       seen: new Set(),
       creating: new Map(),
       choices: new ThreadChoices(this.choiceHost(() => running)),
+      previews: new PagePreviews({
+        rest,
+        access,
+        applicationId: () => settings.applicationId,
+        browsers: () => this.engine?.headless ?? null,
+        track: (p) => this.track(p),
+        log: this.log,
+        gapMs: this.opts.previewGapMs,
+      }),
       progress: new ProgressLines({
         place: (sessionId) => this.progressPlace(running, sessionId),
         emoji: () => running.emoji,
+        buttons: (sessionId, turnId) => {
+          const b = running.previews.button(sessionId, turnId);
+          return b ? [b] : [];
+        },
         track: (p) => this.track(p),
         log: this.log,
         afterMs: this.opts.progressAfterMs,
@@ -585,6 +611,7 @@ export class DiscordService {
     this.automations?.stopped();
     r.presence.stopAll();
     r.progress.stopAll();
+    r.previews.stop();
     this.sandbox()?.setNetworkAsker(null);
     r.status.stop();
     r.choices.stop();
@@ -1199,6 +1226,7 @@ export class DiscordService {
     if (r.commands.handles(i)) return r.commands.handle(i);
     if (r.choices.handles(i)) return r.choices.handle(i);
     if (r.status.handles(i)) return r.status.handle(i);
+    if (r.previews.handles(i)) return r.previews.handle(i);
     if (i.type !== InteractionType.MessageComponent) return;
     const ref = parseDetailsCustomId(i.data.custom_id);
     if (!ref) return;
@@ -1292,6 +1320,7 @@ export class DiscordService {
       }
       case "session.deleted":
         r.progress.finished(e.sessionId, this.latestTurn.get(e.sessionId) ?? "");
+        r.previews.forget(e.sessionId);
         r.store.dropSession(e.sessionId);
         this.latestTurn.delete(e.sessionId);
         return;

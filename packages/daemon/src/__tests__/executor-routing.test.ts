@@ -7,6 +7,8 @@ import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { AgentBrowserMissing, HeadlessBrowsers } from "../browser/headless.ts";
+import { agentBrowserMissingText } from "../browser/agent-browser.ts";
 import { rpcErrorCode, sleep, TestClient } from "./support/rpc-client.ts";
 
 type UiCommand = Extract<DaemonEvent, { type: "browser.command" | "tab.command" }>;
@@ -24,6 +26,13 @@ beforeEach(async () => {
   engine = new SessionEngine({
     store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
     registry: new ModelRegistry({ enableAgyProbe: false }),
+    // With no desktop to run them, browser commands go to the headless browser; here
+    // agent-browser is "missing", so nothing real is launched.
+    headless: new HeadlessBrowsers({
+      launcher: async () => {
+        throw new AgentBrowserMissing("not installed");
+      },
+    }),
   });
   server = new DaemonRpcServer(engine, { home: join(root, "home"), port: 0, hostname: "127.0.0.1" });
   url = server.start().url;
@@ -84,16 +93,20 @@ describe("executor routing", () => {
     const res = await engine.runBrowserCommand({ sessionId, action: "logs" });
     expect(Date.now() - start).toBeLessThan(1_000);
     expect(res.ok).toBe(false);
-    expect(res.output).toBe("Open teacode on your desktop to use the browser.");
+    // The headless browser's answer: it has no tab yet.
+    expect(res.output).toBe("No open browser tab found. Run `tc browser new` first.");
     expect(commands(tabsOnly)).toHaveLength(0);
   });
 
-  test("with no executor connected, commands fail at once", async () => {
+  test("with no executor connected, commands go to the headless browser and fail at once without it", async () => {
     const start = Date.now();
     const res = await engine.runBrowserCommand({ sessionId, action: "page", params: { url: "https://example.com" } });
     expect(Date.now() - start).toBeLessThan(1_000);
     expect(res.ok).toBe(false);
-    expect(res.output).toBe("Open teacode on your desktop to use the browser.");
+    expect(res.output).toBe("No open browser tab found. Run `tc browser new` first.");
+    const opened = await engine.runBrowserCommand({ sessionId, action: "new", params: { url: "https://example.com" } });
+    expect(opened.ok).toBe(false);
+    expect(opened.output).toBe(agentBrowserMissingText(true));
   });
 
   test("only the chosen connection can answer, and guests can't answer at all", async () => {

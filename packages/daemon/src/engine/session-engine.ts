@@ -145,6 +145,8 @@ import { displayNameForModelId } from "../models/openai-compat.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { VendorQuestion } from "../models/native/permissions.ts";
 import { Approvals } from "../approvals/approvals.ts";
+import { chooseBrowserBackend } from "../browser/backend.ts";
+import { defaultHeadlessBrowsers, type HeadlessBrowsers } from "../browser/headless.ts";
 import { AnthropicGateway } from "../approvals/anthropic-gateway.ts";
 import type { ApprovalsConfig } from "@teacode/protocol";
 
@@ -198,6 +200,8 @@ export type UiCommandEvent = Extract<DaemonEvent, { type: "browser.command" | "t
 export interface UiCommandRouter {
   /** Send `event` to one capable executor. Returns its connection id, or null if none is connected. */
   dispatch(event: UiCommandEvent, capability: ClientCapability): string | null;
+  /** Whether a connected executor could run a command needing `capability`. */
+  canDispatch?(capability: ClientCapability): boolean;
 }
 
 export interface ChatSendOptions extends ChatSendPayload {
@@ -396,6 +400,8 @@ export class SessionEngine {
   readonly schedules: Schedules;
   /** Compaction and context usage (engine/compactor.ts). */
   readonly compactor: SessionCompactor;
+  /** Sessions' headless browsers: `tc browser` where the desktop can't serve it (browser/headless.ts). */
+  readonly headless: HeadlessBrowsers;
   /** Resolves once every session's schedules are loaded and the timer is armed. */
   readonly schedulesReady: Promise<void>;
   private schedulerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -482,8 +488,11 @@ export class SessionEngine {
       /** Overrides for the sandbox core (tests: a fake worker, availability, staging). */
       sandbox?: Partial<SandboxServiceDeps>;
       memory?: MemoryService;
+      /** The headless browsers (tests: a fake launcher). */
+      headless?: HeadlessBrowsers;
     } = {},
   ) {
+    this.headless = opts.headless ?? defaultHeadlessBrowsers(teacodeHome());
     this.store = opts.store ?? new SessionStore();
     this.memory =
       opts.memory ?? new MemoryService({ home: teacodeHome(), sessionsRoot: () => absoluteSessionsRoot(defaultSessionsRoot()) });
@@ -1842,6 +1851,8 @@ export class SessionEngine {
     if (autoCwd) await removeEmptyFolder(autoCwd);
     this.asks.drop(id);
     this.prompters.delete(id);
+    // Its headless browser closes with it.
+    await this.headless.close(id).catch(() => {});
     this.emit({ type: "session.deleted", sessionId: id });
     this.labSessions.delete(id);
   }
@@ -5673,8 +5684,20 @@ export class SessionEngine {
     // hold for a page: a sandboxed session has no browser at all (web fetch is the way).
     if (sandboxed) return { ok: false, output: SANDBOX_BROWSER_REFUSAL, isError: true };
 
+    // The desktop's tabs, or the daemon's headless Chrome (browser/backend.ts).
+    const backend = chooseBrowserBackend({
+      surface: meta.surface,
+      action: opts.action,
+      tabId: opts.tabId,
+      // No RPC server at all (an engine on its own) keeps the desktop path and its plain failure.
+      desktopAvailable: this.uiRouter ? (this.uiRouter.canDispatch?.("browser") ?? true) : true,
+      headlessOpen: this.headless.hasOpenTab(opts.sessionId),
+      desktopTabs: (meta.browsers ?? []).length,
+    });
+    const headless = backend === "headless";
+
     let targetTabId = opts.tabId?.trim() || undefined;
-    if (!targetTabId && opts.action !== "new") {
+    if (!targetTabId && opts.action !== "new" && !headless) {
       const browsers = meta.browsers ?? [];
       if (browsers.length > 0) {
         targetTabId = browsers[browsers.length - 1]!.tabId;
@@ -5729,18 +5752,20 @@ export class SessionEngine {
     }
 
     const requestId = `br-${randomUUID().slice(0, 10)}`;
-    const uiRes = await this.sendUiCommand(
-      {
-        type: "browser.command",
-        requestId,
-        sessionId: opts.sessionId,
-        subagentId: opts.subagentId,
-        action: opts.action,
-        tabId: targetTabId,
-        params,
-      },
-      timeoutMs,
-    );
+    const uiRes: { ok: boolean; result?: unknown; error?: string } = headless
+      ? await this.headless.run(opts.sessionId, opts.action, targetTabId, params, meta.surface !== "discord")
+      : await this.sendUiCommand(
+          {
+            type: "browser.command",
+            requestId,
+            sessionId: opts.sessionId,
+            subagentId: opts.subagentId,
+            action: opts.action,
+            tabId: targetTabId,
+            params,
+          },
+          timeoutMs,
+        );
 
     if (!uiRes.ok) {
       const errMsg = uiRes.error || `Browser ${opts.action} failed`;
@@ -5795,8 +5820,10 @@ export class SessionEngine {
       }
     }
 
-    // Keep persisted browser state in sync
-    if (opts.action === "new" && typeof resObj.id === "string" && typeof resObj.tabId === "string") {
+    // Keep persisted browser state in sync (the desktop's tabs; headless ones live in the daemon only)
+    if (headless) {
+      // Nothing to persist.
+    } else if (opts.action === "new" && typeof resObj.id === "string" && typeof resObj.tabId === "string") {
       const info: BrowserTabInfo = {
         id: resObj.id,
         tabId: resObj.tabId,
@@ -6202,6 +6229,7 @@ export class SessionEngine {
     for (const ctrl of this.activeTurns.values()) ctrl.abort();
     this.activeTurns.clear();
     this.shells.killAll();
+    await this.headless.closeAll().catch(() => {});
     this.vendorSandboxes.shutdown();
     await this.sandbox.shutdown().catch(() => {});
     this.registry.shutdown();

@@ -80,6 +80,12 @@ export class DiscordRest {
     return this.rest.patch(Routes.channelMessage(channelId, messageId), { body }) as Promise<APIMessage>;
   }
 
+  /** Replace a message's content and its attachments with `files` (the page preview's new frame). */
+  editWithFiles(channelId: string, messageId: string, body: Record<string, unknown>, files: UploadFile[]): Promise<APIMessage> {
+    const { attachments, raw } = multipart(files);
+    return this.rest.patch(Routes.channelMessage(channelId, messageId), { body: { ...body, attachments }, files: raw }) as Promise<APIMessage>;
+  }
+
   remove(channelId: string, messageId: string): Promise<unknown> {
     return this.rest.delete(Routes.channelMessage(channelId, messageId));
   }

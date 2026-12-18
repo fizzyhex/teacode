@@ -346,6 +346,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       statusThrottleMs: opts.discord?.statusThrottleMs,
       progressAfterMs: opts.discord?.progressAfterMs,
       progressEditGapMs: opts.discord?.progressEditGapMs,
+      previewGapMs: opts.discord?.previewGapMs,
       progressDurationAfterMs: opts.discord?.progressDurationAfterMs,
       progressTickMs: opts.discord?.progressTickMs,
       emojiBuild: opts.discord?.emojiBuild,
@@ -966,6 +967,14 @@ export class DaemonRpcServer implements UiCommandRouter {
   private inviteStillValid(inviteId: string): boolean {
     const invite = this.access.getInvite(inviteId);
     return Boolean(invite && !this.access.isExpired(invite));
+  }
+
+  /** UiCommandRouter: whether an owner client that can run it is connected. */
+  canDispatch(capability: ClientCapability): boolean {
+    for (const ws of this.clients) {
+      if (ws.data.principal?.kind === "owner" && ws.data.capabilities.has(capability)) return true;
+    }
+    return false;
   }
 
   /** UiCommandRouter: send to the most recently authenticated owner client that can run it. */

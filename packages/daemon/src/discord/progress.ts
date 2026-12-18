@@ -2,7 +2,8 @@
 // @silent message beside the message that asked shows what it is doing now, the
 // label (`title`) of its latest tool call, after the bubbles (`ui:thinking`):
 // "🫧 Get message attachments". An icon-only Details button opens the same panel
-// the answer's does, with the tools so far.
+// the answer's does, with the tools so far; beside it, Preview Page while the
+// session has a headless browser tab open (page-preview.ts).
 //  - Only for turns that call tools: until the first one, nothing shows.
 //  - One message, edited as new labels come, at most one edit per EDIT_GAP_MS
 //    (the latest label wins; Discord's edit limits stay far off).
@@ -39,6 +40,8 @@ export interface ProgressPlace {
 export interface ProgressDeps {
   place(sessionId: string): ProgressPlace | null;
   emoji(): EmojiSet;
+  /** More buttons after Details (Preview Page, while there's a page to preview). */
+  buttons?(sessionId: string, turnId: string): APIButtonComponent[];
   track<T>(p: Promise<T>): Promise<T>;
   log(msg: string): void;
   afterMs?: number;
@@ -53,6 +56,8 @@ interface Line {
   label: string | null;
   labelAt: number;
   shown: string | null;
+  /** The custom_ids of the extra buttons the message shows. */
+  shownButtons: string;
   /** The turn has run long enough. */
   due: boolean;
   /** Over: nothing more is posted or edited, and what was posted comes down. */
@@ -137,7 +142,7 @@ export class ProgressLines {
   /** A main turn started: its line may show once it has run long enough. */
   started(sessionId: string, turnId: string): void {
     this.end(sessionId);
-    const line: Line = { turnId, label: null, labelAt: 0, shown: null, due: false, ended: false, skipped: false, lastEditAt: 0 };
+    const line: Line = { turnId, label: null, labelAt: 0, shown: null, shownButtons: "", due: false, ended: false, skipped: false, lastEditAt: 0 };
     this.lines.set(sessionId, line);
     line.timer = setTimeout(() => {
       line.due = true;
@@ -153,6 +158,12 @@ export class ProgressLines {
     if (label !== line.label) line.labelAt = Date.now();
     line.label = label;
     this.update(sessionId, line);
+  }
+
+  /** What the line's extra buttons are may have changed (a page opened or closed): the line follows. */
+  refresh(sessionId: string): void {
+    const line = this.lines.get(sessionId);
+    if (line?.posting) this.scheduleEdit(sessionId, line);
   }
 
   /** The turn is over (answered, stopped or failed): its line comes down. */
@@ -195,9 +206,25 @@ export class ProgressLines {
     return progressText(this.deps.emoji(), line.label!, run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS) ? run : undefined);
   }
 
+  private extra(sessionId: string, line: Line): APIButtonComponent[] {
+    return this.deps.buttons?.(sessionId, line.turnId) ?? [];
+  }
+
+  private static buttonsKey(buttons: APIButtonComponent[]): string {
+    return buttons.map((b) => ("custom_id" in b ? b.custom_id : "")).join(",");
+  }
+
   private body(sessionId: string, line: Line, content: string): Record<string, unknown> {
     const id = detailsCustomId(sessionId, line.turnId);
-    return { content, components: id ? [actionRow([detailsIcon(id, this.deps.emoji())])] : [] };
+    const extra = this.extra(sessionId, line);
+    line.shownButtons = ProgressLines.buttonsKey(extra);
+    const buttons = [...(id ? [detailsIcon(id, this.deps.emoji())] : []), ...extra];
+    return { content, components: buttons.length ? [actionRow(buttons)] : [] };
+  }
+
+  /** Whether the message shows what the line says now. */
+  private current(sessionId: string, line: Line): boolean {
+    return this.text(line) === line.shown && ProgressLines.buttonsKey(this.extra(sessionId, line)) === line.shownButtons;
   }
 
   /** While the line is up, its time is kept current (an edit only when the text changed). */
@@ -254,7 +281,7 @@ export class ProgressLines {
 
   /** The latest text goes up after the gap since the last edit; texts in between are skipped. */
   private scheduleEdit(sessionId: string, line: Line): void {
-    if (line.ended || line.editTimer || !line.label || this.text(line) === line.shown) return;
+    if (line.ended || line.editTimer || !line.label || this.current(sessionId, line)) return;
     const wait = Math.max(0, line.lastEditAt + this.gap - Date.now());
     line.editTimer = setTimeout(() => {
       line.editTimer = undefined;
@@ -266,8 +293,8 @@ export class ProgressLines {
   private async edit(sessionId: string, line: Line): Promise<void> {
     const id = await line.posting;
     if (!id || line.ended || !line.out || !line.label) return;
+    if (this.current(sessionId, line)) return;
     const content = this.text(line);
-    if (content === line.shown) return;
     line.shown = content;
     line.lastEditAt = Date.now();
     line.editing = this.deps
