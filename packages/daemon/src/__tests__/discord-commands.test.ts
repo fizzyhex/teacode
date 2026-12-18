@@ -362,7 +362,8 @@ describe("/prompt", () => {
     // A short plain reply: a plain message that notifies (no flags).
     expect(answer.body.flags).toBeUndefined();
     expect(answer.body.content).toBe("Hello from teacode");
-    await until(() => reactions(echo.id).length > 0, "reaction on the echo");
+    // It started the turn: no reaction (only follow-ups wear one).
+    expect(reactions(echo.id)).toEqual([]);
     const session = await only("#general");
     const msg = (await engine.getSession(session.id))!.messages[0]!;
     expect(msg.text).toBe("fix the bug");
@@ -657,7 +658,7 @@ describe("the Reply menu", () => {
     const answer = await until(() => sends("C1").find((p) => p.body.message_reference?.message_id === "M9"), "answer");
     expect(answer.body.allowed_mentions).toEqual({ parse: [], replied_user: false, users: [OWNER.id] });
     expect(textOf(answer)).toContain("-# asked by <@1>");
-    await until(() => reactions("M9").length > 0, "reaction on the target");
+    expect(reactions("M9")).toEqual([]);
     const session = await only("#general");
     const msg = (await engine.getSession(session.id))!.messages[0]!;
     expect(msg.text).toBe("Guest wrote:\n> is this right?\nhttps://discord.com/channels/G1/C1/M9");

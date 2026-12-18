@@ -1,5 +1,5 @@
 // Standard messages vs Components V2 (render/plain.ts), what answers attach
-// (local media, local SVGs), and the working reaction moving to the latest trigger.
+// (local media, local SVGs), and the reactions follow-ups wear.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -219,26 +219,108 @@ describe("local files an answer links to", () => {
   });
 });
 
-describe("the working reaction", () => {
-  test("only the session's latest trigger wears it; it moves with one unreact and one react; the end takes it off", async () => {
+describe("follow-up reactions", () => {
+  const t = (id: string) => ({ channelId: "C1", messageId: id, userId: "u" });
+  const emoji = { working: "spin", thinking: "dots", warning: "warn" };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  test("the trigger that starts a turn wears nothing; each follow-up its own spinner, bubbles once read, off at the turn's end", async () => {
     const { rest, calls } = fakeRest();
-    const p = new Presence(rest, { typingRenewMs: 60_000 });
-    const t = (id: string) => ({ channelId: "C1", messageId: id, userId: "u" });
+    const p = new Presence(rest, { typingRenewMs: 60_000, reaction: (k) => emoji[k] });
     const first = t("a");
     p.start("s1", first);
+    p.sent("s1", first, "e1"); // started the turn: never recorded unread
+    for (const [id, eid] of [["b", "e2"], ["c", "e3"]] as const) {
+      p.start("s1", t(id));
+      p.recorded("s1", eid);
+      p.sent("s1", p.triggers("s1").at(-1)!, eid);
+    }
+    await tick();
+    expect(calls).toEqual(["+b:spin", "+c:spin"]);
+    calls.length = 0;
+    p.delivery("s1", "e2", "read");
+    p.delivery("s1", "e2", "read");
+    await tick();
+    expect(calls).toEqual(["-b:spin", "+b:dots"]);
+    calls.length = 0;
+    // The turn ends: what it read comes off; c, still unread, waits for the next turn.
+    p.turnEnded("s1");
+    expect(p.finish("s1").map((x) => x.messageId)).toEqual(["a", "b", "c"]);
+    await tick();
+    expect(calls).toEqual(["-b:dots"]);
+    calls.length = 0;
+    // The next turn reads it at its start, and its end takes it off.
+    p.delivery("s1", "e3", "read");
+    p.turnEnded("s1");
+    await tick();
+    expect(calls).toEqual(["-c:spin", "+c:dots", "-c:dots"]);
+    p.stopAll();
+  });
+
+  test("retracted, it comes off; queued for the agent's next step it keeps the spinner", async () => {
+    const { rest, calls } = fakeRest();
+    const p = new Presence(rest, { typingRenewMs: 60_000, reaction: (k) => emoji[k] });
+    p.start("s1", t("a"));
     p.start("s1", t("b"));
+    p.recorded("s1", "e2");
+    p.sent("s1", t("b"), "e2");
+    p.delivery("s1", "e2", "unread");
+    p.delivery("s1", "e2", null);
+    await tick();
+    expect(calls).toEqual(["+b:spin", "-b:spin"]);
+    p.stopAll();
+  });
+
+  test("read (or even its turn ended) before the send returned: no delivery is lost", async () => {
+    const { rest, calls } = fakeRest();
+    const p = new Presence(rest, { typingRenewMs: 60_000, reaction: (k) => emoji[k] });
+    p.start("s1", t("a"));
+    p.start("s1", t("b"));
+    p.recorded("s1", "e2");
+    p.delivery("s1", "e2", "read");
+    p.sent("s1", t("b"), "e2");
+    await tick();
+    expect(calls).toEqual(["+b:dots"]);
+    calls.length = 0;
+    p.turnEnded("s1");
+    await tick();
+    expect(calls).toEqual(["-b:dots"]);
+    calls.length = 0;
+    // Read and its turn over before the send returned: nothing to show.
     p.start("s1", t("c"));
-    await Promise.resolve();
-    expect(calls).toEqual(["+a:🍵", "-a:🍵", "+b:🍵", "-b:🍵", "+c:🍵"]);
-    calls.length = 0;
-    // A trigger that never reached the session, the latest: the one before takes it back.
+    p.recorded("s1", "e3");
+    p.delivery("s1", "e3", "read");
+    p.turnEnded("s1");
+    p.sent("s1", t("c"), "e3");
+    await tick();
+    expect(calls).toEqual([]);
+    p.stopAll();
+  });
+
+  test("with the 🍵 fallback for both, read swaps nothing", async () => {
+    const { rest, calls } = fakeRest();
+    const p = new Presence(rest, { typingRenewMs: 60_000 });
+    p.start("s1", t("a"));
+    p.start("s1", t("b"));
+    p.recorded("s1", "e2");
+    p.sent("s1", t("b"), "e2");
+    p.delivery("s1", "e2", "read");
+    p.turnEnded("s1");
+    await tick();
+    expect(calls).toEqual(["+b:🍵", "-b:🍵"]);
+    p.stopAll();
+  });
+
+  test("a send that fails gets ⚠️; one refused (sent elsewhere) gets nothing", async () => {
+    const { rest, calls } = fakeRest();
+    const p = new Presence(rest, { typingRenewMs: 60_000 });
+    p.start("s1", t("a"));
+    p.start("s1", t("b"));
+    p.drop("s1", p.triggers("s1").at(-1)!, true);
     p.drop("s1", p.triggers("s1").at(-1)!, false);
-    await Promise.resolve();
-    expect(calls).toEqual(["-c:🍵", "+b:🍵"]);
-    calls.length = 0;
-    expect(p.finish("s1", false).map((x) => x.messageId)).toEqual(["a", "b"]);
-    await Promise.resolve();
-    expect(calls).toEqual(["-b:🍵"]);
+    await tick();
+    expect(calls).toEqual(["+b:⚠️"]);
+    expect(p.triggers("s1")).toEqual([]);
     p.stopAll();
   });
 });

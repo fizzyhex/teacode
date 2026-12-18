@@ -369,25 +369,56 @@ describe("talking to teacode", () => {
     expect(sections).toEqual(["Let me look at the files.", "One more check.", "All **good**."]);
   });
 
-  test("typing and a reaction while it works; the reaction goes when it's done", async () => {
+  test("typing while it works; the message that started the turn gets no reaction", async () => {
     await configured();
     adapter.gated = true;
     const trigger = message();
     fake.dispatch("MESSAGE_CREATE", trigger);
-    await until(() => reactions("PUT", trigger.id).length > 0, "reaction");
-    expect(reactions("PUT", trigger.id)).toEqual(["🍵"]);
     await until(() => fake.callsTo("POST", "/channels/C1/typing").length >= 2, "typing renewed");
-    expect(reactions("DELETE", trigger.id)).toEqual([]);
     adapter.release();
     await until(() => sends("C1")[0], "answer");
-    await until(() => reactions("DELETE", trigger.id).length > 0, "reaction removed");
-    expect(reactions("DELETE", trigger.id)).toEqual(["🍵"]);
+    expect(reactions("PUT", trigger.id)).toEqual([]);
     const typed = fake.callsTo("POST", "/channels/C1/typing").length;
     await sleep(250);
     expect(fake.callsTo("POST", "/channels/C1/typing").length).toBe(typed);
   });
 
-  test("a failed turn: ⚠️ stays, and a short silent note says why", async () => {
+  test("a follow-up wears the spinner while it waits, the bubbles once read, and nothing once its turn ends", async () => {
+    await configured();
+    adapter.gated = true;
+    const first = message();
+    fake.dispatch("MESSAGE_CREATE", first);
+    await until(() => adapter.calls.length === 1, "turn running");
+    const second = message({ content: `<@${BOT.id}> and also this` });
+    fake.dispatch("MESSAGE_CREATE", second);
+    await until(() => reactions("PUT", second.id).length > 0, "spinner");
+    expect(reactions("PUT", second.id)).toEqual(["🍵"]);
+    // The model can't take it in mid-turn: the next turn reads it at its start (🍵 for both: no swap).
+    adapter.release();
+    await until(() => reactions("DELETE", second.id).length > 0, "reaction off");
+    expect(reactions("PUT", second.id)).toEqual(["🍵"]);
+    expect(reactions("DELETE", second.id)).toEqual(["🍵"]);
+    expect(adapter.calls).toHaveLength(2);
+    expect(reactions("PUT", first.id)).toEqual([]);
+  });
+
+  test("a follow-up retracted while it waits loses its reaction", async () => {
+    await configured();
+    adapter.gated = true;
+    fake.dispatch("MESSAGE_CREATE", message());
+    await until(() => adapter.calls.length === 1, "turn running");
+    const second = message({ content: `<@${BOT.id}> never mind` });
+    fake.dispatch("MESSAGE_CREATE", second);
+    await until(() => reactions("PUT", second.id).length > 0, "spinner");
+    const [session] = await sessionsTitled("#general");
+    const unread = (await engine.getSession(session!.id))!.messages.find((m) => m.delivery === "unread")!;
+    await engine.retractMessage({ sessionId: session!.id, messageId: unread.id });
+    await until(() => reactions("DELETE", second.id).length > 0, "reaction off");
+    expect(reactions("DELETE", second.id)).toEqual(["🍵"]);
+    adapter.release();
+  });
+
+  test("a failed turn: no ⚠️ on the message, a short silent note says why", async () => {
     await configured();
     adapter.plan = () => {
       throw new Error("model exploded");
@@ -397,7 +428,8 @@ describe("talking to teacode", () => {
     const note = await until(() => sends("C1")[0], "note");
     expect(body(note).flags).toBe(SUPPRESS_NOTIFICATIONS);
     expect(body(note).content).toContain("model exploded");
-    await until(() => reactions("PUT", trigger.id).includes("⚠️"), "warning reaction");
+    await sleep(100);
+    expect(reactions("PUT", trigger.id)).toEqual([]);
   });
 
   test("a reply to an answer, bot pinged: the same session, and the agent answers", async () => {

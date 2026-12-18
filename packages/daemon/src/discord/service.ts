@@ -90,8 +90,6 @@ export interface DiscordServiceOptions {
   commandDeferMs?: number;
   /** The wait before each later line of a short reply (default ~800 ms + 60 ms a character, at most 5 s). */
   chunkDelayMs?: (chars: number) => number;
-  /** The least time the thinking / working reaction stays before it swaps. */
-  dwellMs?: number;
   /** The background-task widget's least gap between edits. */
   statusThrottleMs?: number;
   /** A turn shows its progress line after this long (default 10 s; tests: shorter). */
@@ -499,7 +497,6 @@ export class DiscordService {
       emoji: EMPTY_EMOJI,
       presence: new Presence(rest, {
         typingRenewMs: this.opts.typingRenewMs,
-        dwellMs: this.opts.dwellMs,
         log: this.log,
         reaction: (key) => reaction(running.emoji, key),
       }),
@@ -533,7 +530,10 @@ export class DiscordService {
         botName: () => settings.botName,
         denyRoots: () => this.deps?.denyRoots ?? [this.opts.home],
         emoji: () => running.emoji,
-        startTrigger: (sessionId, trigger) => running.presence.start(sessionId, trigger),
+        startTrigger: (sessionId, trigger, messageId) => {
+          running.presence.start(sessionId, trigger);
+          running.presence.sent(sessionId, trigger, messageId);
+        },
         log: this.log,
       }),
       botUserId: settings.botUserId,
@@ -793,7 +793,7 @@ export class DiscordService {
     return parent ? { sessionId: parent.sessionId, channelId: parentId, fromAnswer: false } : null;
   }
 
-  /** Into the session as the speaker; the trigger gets the reaction and typing, and its answer. */
+  /** Into the session as the speaker; the trigger gets typing, a reaction if it's a follow-up, and its answer. */
   private async submit(r: Running, given: SubmitOptions, redirected = false): Promise<void> {
     const engine = this.engine;
     if (!engine || !this.deps) return;
@@ -841,13 +841,15 @@ export class DiscordService {
     // Before sending: a quick turn may finish before submitChat even returns.
     if (!noFollowUp) r.presence.start(sessionId, trigger);
     try {
-      const { done } = await engine.submitChat({
+      const { result, done } = await engine.submitChat({
         ...(params as unknown as ChatSendOptions),
         author: speaker.author,
         ...(noFollowUp ? { noFollowUp: true } : {}),
         ...(friend ? { friendGate: true } : {}),
       });
       done.catch(() => {});
+      // Recorded unread (a follow-up): it wears the reaction for however far it got meanwhile.
+      if (!noFollowUp && result.messageId) r.presence.sent(sessionId, trigger, result.messageId);
     } catch (err) {
       if (err instanceof SteerRefusedError) {
         if (!noFollowUp) r.presence.drop(sessionId, trigger, false);
@@ -1272,14 +1274,15 @@ export class DiscordService {
     const mirrored = r.mirror.onEvent(e);
     if (mirrored) void this.track(mirrored);
     switch (e.type) {
-      case "thinking.delta":
-        if (!e.subagentId) r.presence.activity(e.sessionId, "thinking");
+      case "user.message":
+        // Recorded unread: sent while a turn runs, a follow-up (one sent without follow-up never steers).
+        if (!e.subagentId && e.message.delivery === "unread" && !e.message.noFollowUp) r.presence.recorded(e.sessionId, e.message.id);
+        return;
+      case "message.updated":
+        if (!e.subagentId) r.presence.delivery(e.sessionId, e.messageId, e.message ? (e.message.delivery === "read" ? "read" : "unread") : null);
         return;
       case "tool.started":
-        if (!e.subagentId) {
-          r.presence.activity(e.sessionId, "working");
-          r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
-        }
+        if (!e.subagentId) r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
         return;
       case "turn.started": {
         if (e.subagentId) return;
@@ -1296,10 +1299,7 @@ export class DiscordService {
         return;
       }
       case "section.delta":
-        if (!e.subagentId) {
-          this.noteSection(e.sessionId, e.sectionId);
-          r.presence.activity(e.sessionId, "working");
-        }
+        if (!e.subagentId) this.noteSection(e.sessionId, e.sectionId);
         return;
       case "section.updated": {
         // An earlier answer edited now (or the file watcher catching up on its
@@ -1327,8 +1327,9 @@ export class DiscordService {
         if (t?.turnId === e.turnId) this.turns.delete(e.sessionId);
         r.access.passTurnFinished(e.sessionId);
         r.progress.finished(e.sessionId, e.turnId);
-        const failed = Boolean(e.error) && !e.stopped;
-        const answer = (): Promise<void> => this.finishTurn(r, e, t, r.presence.finish(e.sessionId, failed));
+        // The follow-ups it read come off now, before a next turn reads any more.
+        r.presence.turnEnded(e.sessionId);
+        const answer = (): Promise<void> => this.finishTurn(r, e, t, r.presence.finish(e.sessionId));
         // A message mirrored from another client is this turn's trigger: the answer waits until it's posted.
         const mirroring = r.mirror.settled(e.sessionId);
         void this.track(mirroring ? mirroring.then(answer) : answer()).catch((err: unknown) =>
@@ -1339,6 +1340,7 @@ export class DiscordService {
       case "session.deleted":
         r.progress.finished(e.sessionId, this.latestTurn.get(e.sessionId) ?? "");
         r.previews.forget(e.sessionId);
+        r.presence.forget(e.sessionId);
         r.store.dropSession(e.sessionId);
         this.latestTurn.delete(e.sessionId);
         return;

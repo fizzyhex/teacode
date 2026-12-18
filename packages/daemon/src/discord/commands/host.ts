@@ -58,7 +58,7 @@ export interface CommandHost {
    * (deferred) response and follow-ups, then the asker's DM. `lead` opens the answer.
    */
   answerOnly(given: { token: string; channelId: string; userId: string; lead?: string }): InteractionOutlet;
-  /** Send into a session as the speaker, with the reaction and typing on the trigger. */
+  /** Send into a session as the speaker: typing for the trigger, and a reaction if it is a follow-up. */
   submit(opts: SubmitOptions): Promise<void>;
   /** The models guests may use, the first being their default (`settings.discord.guestModels`). */
   guestModels(): ModelInfo[];

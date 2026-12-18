@@ -80,10 +80,10 @@ describe("mirroring", () => {
     });
     expect(h.server.discord.store!.message(post.id)).toMatchObject({ role: "mirror", sessionId, channelId: "C1" });
 
-    // The trigger: the answer replies to it, and the working reaction went on it.
+    // The trigger: the answer replies to it; it started the turn, so no reaction went on it.
     const answer = h.posted.find((p) => JSON.stringify(p.body).includes("Answered the app."))!;
     expect(answer.body.message_reference?.message_id).toBe(post.id);
-    expect(h.fake.callsTo("PUT", `/channels/C1/messages/${post.id}/reactions/:e/@me`).length).toBeGreaterThan(0);
+    expect(h.fake.callsTo("PUT", `/channels/C1/messages/${post.id}/reactions/:e/@me`)).toHaveLength(0);
 
     // The owner's name is fetched once; the webhook is reused.
     await sendFromApp(sessionId, "Again");

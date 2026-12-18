@@ -8,7 +8,8 @@
 //    that reads as the owner, the bot or teacode). Threads post through their
 //    parent channel's webhook, with `thread_id`.
 //  - Silent, mentioning no one. Recorded as role `mirror`, and it is the turn's
-//    trigger: the answer replies to it, and the reaction and typing go on it.
+//    trigger: the answer replies to it and typing shows; a follow-up (sent while
+//    a turn runs) wears the follow-up reaction (presence.ts).
 //  - No Manage Webhooks (or any other failure) falls back to a silent bot message,
 //    `-# <name> via teacode` and the text. A webhook someone deleted (404) is
 //    made again once.
@@ -53,8 +54,8 @@ export interface MirrorDeps {
   /** Never uploaded from (the daemon's home). */
   denyRoots: () => string[];
   emoji: () => EmojiSet;
-  /** The posted message is the turn's trigger: reaction and typing go on it. */
-  startTrigger: (sessionId: string, trigger: Trigger) => void;
+  /** The posted message is the turn's trigger (`messageId`: the engine's id for it): typing, and a follow-up's reaction. */
+  startTrigger: (sessionId: string, trigger: Trigger, messageId: string) => void;
   log: (msg: string) => void;
 }
 
@@ -193,7 +194,7 @@ export class Mirror {
     }
     // Sent without follow-up it starts nothing: nothing to answer, nothing to show working.
     if (ids[0] && !message.noFollowUp) {
-      this.deps.startTrigger(sessionId, { channelId: dest.channelId, messageId: ids[0], userId: this.deps.ownerIds()[0] ?? "0" });
+      this.deps.startTrigger(sessionId, { channelId: dest.channelId, messageId: ids[0], userId: this.deps.ownerIds()[0] ?? "0" }, message.id);
     }
   }
 

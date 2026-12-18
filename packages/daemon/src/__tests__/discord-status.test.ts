@@ -1,13 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { GRANT_OPTIONS } from "../discord/proxy/grants.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
-import { Presence } from "../discord/presence.ts";
-import type { DiscordRest } from "../discord/rest.ts";
 import { discordHarness, EPHEMERAL, fakeEmoji, GUEST, OWNER, STRANGER, until, type Harness } from "./support/discord-harness.ts";
 import { sleep } from "./support/rpc-client.ts";
 
 // Review state in Discord (P3b): approval, ask and background-task cards, their
-// cleanup at startup, the reaction's emoji (fallback, synced, thinking/working).
+// cleanup at startup, the follow-up reaction's emoji (fallback, synced).
 
 let h: Harness;
 beforeEach(async () => {
@@ -251,83 +249,30 @@ describe("the reaction's emoji", () => {
     });
     const reacted = (id: string) =>
       h.fake.callsTo("PUT", `/channels/:c/messages/${id}/reactions/:e/@me`).map((c) => decodeURIComponent(c.path.split("/")[6]!));
-    h.adapter.gated = true;
-    const first = h.message();
-    h.fake.dispatch("MESSAGE_CREATE", first);
-    await until(() => reacted(first.id).length > 0, "reaction");
-    expect(reacted(first.id)).toEqual(["🍵"]);
-    h.adapter.release();
-    await until(() => h.posted.length > 0, "answer");
+    // A follow-up (sent while a turn runs) wears it; the message that started the turn doesn't.
+    const followUp = async (): Promise<string[]> => {
+      const calls = h.adapter.calls.length;
+      h.adapter.gated = true;
+      const first = h.message();
+      h.fake.dispatch("MESSAGE_CREATE", first);
+      await until(() => h.adapter.calls.length > calls, "turn running");
+      const second = h.message();
+      h.fake.dispatch("MESSAGE_CREATE", second);
+      await until(() => reacted(second.id).length > 0, "reaction");
+      expect(reacted(first.id)).toEqual([]);
+      const got = reacted(second.id);
+      h.adapter.release();
+      // Read at the next turn's start, off at its end.
+      await until(() => h.fake.callsTo("DELETE", `/channels/:c/messages/${second.id}/reactions/:e/@me`).length > 0, "reaction off");
+      await sleep(100);
+      return got;
+    };
+    expect(await followUp()).toEqual(["🍵"]);
 
     release();
     await until(() => remote.length === 3, "emoji uploaded");
     await sleep(50);
     const working = remote.find((e) => e.name === "tc_working")!;
-    h.adapter.gated = true;
-    const second = h.message();
-    h.fake.dispatch("MESSAGE_CREATE", second);
-    await until(() => reacted(second.id).length > 0, "second reaction");
-    expect(reacted(second.id)).toEqual([`tc_working:${working.id}`]);
-    h.adapter.release();
-  });
-});
-
-describe("thinking and working", () => {
-  function recorder() {
-    const calls: string[] = [];
-    const rest = {
-      react: async (_c: string, _m: string, e: string) => void calls.push(`+${e}`),
-      unreact: async (_c: string, _m: string, e: string) => void calls.push(`-${e}`),
-      typing: async () => undefined,
-    } as unknown as DiscordRest;
-    return { calls, rest };
-  }
-  const trigger = { channelId: "C1", messageId: "M1", userId: "1" };
-
-  test("flips after the dwell; quick flips in between coalesce", async () => {
-    const { calls, rest } = recorder();
-    const emoji = { working: "tc_working:1", thinking: "tc_thinking:2", warning: "tc_warning:3" };
-    const p = new Presence(rest, { dwellMs: 120, typingRenewMs: 60_000, reaction: (k) => emoji[k] });
-    p.start("s", trigger);
-    expect(calls).toEqual(["+tc_working:1"]);
-    p.activity("s", "thinking");
-    await sleep(40);
-    // Still within the working reaction's dwell.
-    expect(calls).toEqual(["+tc_working:1"]);
-    await until(() => calls.length === 3, "swapped to thinking");
-    expect(calls).toEqual(["+tc_working:1", "-tc_working:1", "+tc_thinking:2"]);
-    // working, thinking, working in quick succession: one swap, after the dwell.
-    p.activity("s", "working");
-    p.activity("s", "thinking");
-    p.activity("s", "working");
-    await sleep(40);
-    expect(calls).toHaveLength(3);
-    await until(() => calls.length === 5, "swapped to working");
-    expect(calls.slice(3)).toEqual(["-tc_thinking:2", "+tc_working:1"]);
-    // Back to thinking, then it flips back to working before the dwell is up: nothing changes.
-    p.activity("s", "thinking");
-    p.activity("s", "working");
-    await sleep(200);
-    expect(calls).toHaveLength(5);
-    p.activity("s", "thinking");
-    await until(() => calls.length === 7, "thinking again");
-    expect(p.finish("s", false)).toHaveLength(1);
-    await sleep(10);
-    expect(calls.slice(7)).toEqual(["-tc_thinking:2"]);
-    p.stopAll();
-  });
-
-  test("with the 🍵 fallback for both, nothing is swapped", async () => {
-    const { calls, rest } = recorder();
-    const p = new Presence(rest, { dwellMs: 20, typingRenewMs: 60_000 });
-    p.start("s", trigger);
-    p.activity("s", "thinking");
-    await sleep(80);
-    p.activity("s", "working");
-    await sleep(80);
-    expect(calls).toEqual(["+🍵"]);
-    p.finish("s", false);
-    await sleep(10);
-    expect(calls).toEqual(["+🍵", "-🍵"]);
+    expect(await followUp()).toEqual([`tc_working:${working.id}`]);
   });
 });
