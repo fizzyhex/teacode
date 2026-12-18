@@ -85,6 +85,7 @@ export interface DiscordServiceOptions {
   /** Discord's API root (tests: a fake). Default TEACODE_DISCORD_API, else discord.com. */
   api?: string;
   settleMs?: number;
+  /** Least time between typing calls in a channel while the agent reasons or writes (presence.ts). */
   typingRenewMs?: number;
   /** A slash command still busy after this long is deferred (tests: shorter). */
   commandDeferMs?: number;
@@ -1282,6 +1283,10 @@ export class DiscordService {
       case "message.updated":
         if (!e.subagentId) r.presence.delivery(e.sessionId, e.messageId, e.message ? (e.message.delivery === "read" ? "read" : "unread") : null);
         return;
+      case "thinking.delta":
+        // Typing renews only while the agent reasons or writes its answer (presence.ts).
+        if (!e.subagentId) r.presence.active(e.sessionId);
+        return;
       case "tool.started":
         if (!e.subagentId) r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
         return;
@@ -1300,13 +1305,20 @@ export class DiscordService {
         return;
       }
       case "section.delta":
-        if (!e.subagentId) this.noteSection(e.sessionId, e.sectionId);
+        if (!e.subagentId) {
+          this.noteSection(e.sessionId, e.sectionId);
+          r.presence.active(e.sessionId);
+        }
         return;
       case "section.updated": {
         // An earlier answer edited now (or the file watcher catching up on its
         // write) is not this turn's: it would repost it with this answer.
         const t = this.turns.get(e.sessionId);
-        if (!e.section.subagentId && !(t && e.section.createdAt < t.startedAt)) this.noteSection(e.sessionId, e.section.id);
+        // A reply written whole (the write tool, a response file) is the answer being written too.
+        if (!e.section.subagentId && !(t && e.section.createdAt < t.startedAt)) {
+          this.noteSection(e.sessionId, e.section.id);
+          if (t) r.presence.active(e.sessionId);
+        }
         return;
       }
       case "section.dropped":

@@ -369,14 +369,18 @@ describe("talking to teacode", () => {
     expect(sections).toEqual(["Let me look at the files.", "One more check.", "All **good**."]);
   });
 
-  test("typing while it works; the message that started the turn gets no reaction", async () => {
+  test("typing once when it arrives, again as the answer is written, not while quiet; the message that started the turn gets no reaction", async () => {
     await configured();
     adapter.gated = true;
     const trigger = message();
     fake.dispatch("MESSAGE_CREATE", trigger);
-    await until(() => fake.callsTo("POST", "/channels/C1/typing").length >= 2, "typing renewed");
+    await until(() => fake.callsTo("POST", "/channels/C1/typing").length === 1, "typing");
+    // Waiting on the model, saying nothing: typing isn't renewed (the renew gap here is 80 ms).
+    await sleep(300);
+    expect(fake.callsTo("POST", "/channels/C1/typing")).toHaveLength(1);
     adapter.release();
     await until(() => sends("C1")[0], "answer");
+    expect(fake.callsTo("POST", "/channels/C1/typing").length).toBeGreaterThanOrEqual(2);
     expect(reactions("PUT", trigger.id)).toEqual([]);
     const typed = fake.callsTo("POST", "/channels/C1/typing").length;
     await sleep(250);

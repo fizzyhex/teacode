@@ -324,3 +324,63 @@ describe("follow-up reactions", () => {
     p.stopAll();
   });
 });
+
+describe("typing", () => {
+  function typingRest(refuse = false) {
+    const typed: string[] = [];
+    const rest = {
+      react: async () => undefined,
+      unreact: async () => undefined,
+      typing: async (channelId: string) => {
+        typed.push(channelId);
+        if (refuse) throw Object.assign(new Error("Missing Access"), { status: 403 });
+      },
+    } as unknown as DiscordRest;
+    return { rest, typed };
+  }
+
+  test("once when the message arrives; renewed only while active, at most once a gap; never after the end", () => {
+    const { rest, typed } = typingRest();
+    let now = 0;
+    const p = new Presence(rest, { typingRenewMs: 8_000, now: () => now });
+    p.start("s1", { channelId: "C1", messageId: "a", userId: "u" });
+    expect(typed).toEqual(["C1"]);
+    // Deltas within the gap: no call each.
+    now = 3_000;
+    p.active("s1");
+    p.active("s1");
+    expect(typed).toHaveLength(1);
+    // Tool work: nothing renews it, however long.
+    now = 30_000;
+    expect(typed).toHaveLength(1);
+    // Reasoning or writing again: renewed once, then not until the gap is up.
+    p.active("s1");
+    now = 37_000;
+    p.active("s1");
+    expect(typed).toEqual(["C1", "C1"]);
+    now = 38_000;
+    p.active("s1");
+    expect(typed).toHaveLength(3);
+    // A follow-up in the same channel within the gap doesn't type again.
+    p.start("s1", { channelId: "C1", messageId: "b", userId: "u" });
+    expect(typed).toHaveLength(3);
+    p.finish("s1");
+    now = 60_000;
+    p.active("s1");
+    expect(typed).toHaveLength(3);
+  });
+
+  test("answer-only triggers never type; a refused channel isn't asked again", async () => {
+    const { rest, typed } = typingRest(true);
+    let now = 0;
+    const p = new Presence(rest, { typingRenewMs: 10, now: () => now });
+    p.start("s1", { channelId: "C1", messageId: "a", userId: "u", answerOnly: {} as never });
+    expect(typed).toEqual([]);
+    p.start("s1", { channelId: "C2", messageId: "b", userId: "u" });
+    await new Promise((r) => setTimeout(r, 0));
+    now = 100;
+    p.active("s1");
+    p.start("s1", { channelId: "C2", messageId: "c", userId: "u" });
+    expect(typed).toEqual(["C2"]);
+  });
+});

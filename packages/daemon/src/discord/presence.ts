@@ -1,5 +1,8 @@
-// While a turn works on a Discord message: the typing indicator in its channel (renewed
-// until the turn ends). No streaming edits; long turns have their progress line
+// While a turn works on a Discord message: the typing indicator in its channel, where
+// it's feedback (owner, 2026-12-18): once when the message arrives, then renewed only
+// while the agent reasons or writes its answer (`active`), at most once a TYPING_RENEW_MS.
+// Through tool work and other quiet stretches it lapses (Discord's lasts ~10 s a call and
+// can't be taken back). No streaming edits; long turns have their progress line
 // (progress.ts). Every call may fail (missing permissions, rate limits): that never
 // stops the turn.
 // Reactions go only on follow-ups: messages sent while a turn already runs, which the
@@ -21,7 +24,7 @@ export const WORKING_EMOJI = "🍵";
 
 type ReactionKey = "working" | "thinking" | "warning";
 export const ERROR_EMOJI = "⚠️";
-/** Discord shows typing for ~10 s per call. */
+/** Discord shows typing for ~10 s per call: renewed no sooner than this. */
 const TYPING_RENEW_MS = 8_000;
 
 export interface Trigger {
@@ -42,7 +45,8 @@ export interface Trigger {
 
 interface Working {
   triggers: Trigger[];
-  typing: Map<string, ReturnType<typeof setInterval>>;
+  /** The channels typing shows in, and when it was last asked for there. */
+  typing: Map<string, number>;
 }
 
 /**
@@ -69,7 +73,9 @@ export class Presence {
   constructor(
     private readonly rest: DiscordRest,
     private readonly opts: {
+      /** Least time between typing calls in a channel (tests: shorter). */
       typingRenewMs?: number;
+      now?: () => number;
       log?: (msg: string) => void;
       /** A reaction's route form (`name:id` once the emoji are synced). */
       reaction?: (key: ReactionKey) => string;
@@ -85,7 +91,7 @@ export class Presence {
     return this.sessions.get(sessionId)?.triggers ?? [];
   }
 
-  /** A Discord message is being sent into the session: typing shows until the turn ends. */
+  /** A Discord message is being sent into the session: typing shows once, there. */
   start(sessionId: string, trigger: Trigger): void {
     let w = this.sessions.get(sessionId);
     if (!w) {
@@ -94,8 +100,13 @@ export class Presence {
     }
     w.triggers.push(trigger);
     if (trigger.answerOnly) return;
-    const channel = trigger.answerChannelId ?? trigger.channelId;
-    if (!w.typing.has(channel)) this.startTyping(w, channel);
+    this.type(w, trigger.answerChannelId ?? trigger.channelId);
+  }
+
+  /** The session's agent is reasoning or writing its answer: typing is renewed where it shows, when due. */
+  active(sessionId: string): void {
+    const w = this.sessions.get(sessionId);
+    if (w) for (const channel of w.typing.keys()) this.type(w, channel);
   }
 
   /**
@@ -184,31 +195,27 @@ export class Presence {
     });
   }
 
-  private startTyping(w: Working, channelId: string): void {
+  /** One typing call in `channel`, unless one went within the renew gap (or typing was refused there). */
+  private type(w: Working, channelId: string): void {
     if (this.noTyping.has(channelId)) return;
-    const once = () => {
-      this.rest.typing(channelId).catch((err: unknown) => {
-        if (refused(err)) {
-          this.noTyping.add(channelId);
-          const t = w.typing.get(channelId);
-          if (t) clearInterval(t);
-          w.typing.delete(channelId);
-        }
-        this.opts.log?.(`discord: typing failed: ${describe(err)}`);
-      });
-    };
-    once();
-    const timer = setInterval(once, this.opts.typingRenewMs ?? TYPING_RENEW_MS);
-    (timer as { unref?: () => void }).unref?.();
-    w.typing.set(channelId, timer);
+    const now = this.opts.now?.() ?? Date.now();
+    const last = w.typing.get(channelId);
+    if (last !== undefined && now - last < (this.opts.typingRenewMs ?? TYPING_RENEW_MS)) return;
+    w.typing.set(channelId, now);
+    this.rest.typing(channelId).catch((err: unknown) => {
+      if (refused(err)) {
+        this.noTyping.add(channelId);
+        w.typing.delete(channelId);
+      }
+      this.opts.log?.(`discord: typing failed: ${describe(err)}`);
+    });
   }
 
-  /** The turn's answer is going out: stop typing and hand back its triggers. */
+  /** The turn's answer is going out: no more typing, and its triggers handed back. */
   finish(sessionId: string): Trigger[] {
     const w = this.sessions.get(sessionId);
     if (!w) return [];
     this.sessions.delete(sessionId);
-    for (const t of w.typing.values()) clearInterval(t);
     return w.triggers;
   }
 
@@ -226,10 +233,7 @@ export class Presence {
         (err: unknown) => this.opts.log?.(`discord: react failed: ${describe(err)}`),
       ));
     }
-    if (w.triggers.length === 0) {
-      for (const t of w.typing.values()) clearInterval(t);
-      this.sessions.delete(sessionId);
-    }
+    if (w.triggers.length === 0) this.sessions.delete(sessionId);
   }
 
   /** The session is gone: its follow-ups with it (their reactions stay where they are). */
@@ -238,7 +242,6 @@ export class Presence {
   }
 
   stopAll(): void {
-    for (const w of this.sessions.values()) for (const t of w.typing.values()) clearInterval(t);
     this.sessions.clear();
     this.followUps.clear();
     this.worn.clear();
