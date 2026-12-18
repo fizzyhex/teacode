@@ -33,19 +33,12 @@ function Favicon({ host, sessionId }: { host: string; sessionId: string }) {
 /** How long a tapped chip's tooltip stays up on a touch screen. */
 const TAP_TIP_MS = 3000;
 
-function SiteChip({ site, sessionId }: { site: ToolSite; sessionId: string }) {
+function SiteChip({ site, sessionId, onTap }: { site: ToolSite; sessionId: string; onTap: (host: string) => void }) {
   const tip = siteTooltip(site);
-  // Touch screens have no hover: a tap shows the tooltip for a moment (a second tap hides it).
-  const [tapped, setTapped] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
   const onPointerUp = (e: PointerEvent) => {
-    if (e.pointerType === "mouse") return;
-    if (timer.current) clearTimeout(timer.current);
-    setTapped((open) => {
-      if (!open) timer.current = setTimeout(() => setTapped(false), TAP_TIP_MS);
-      return !open;
-    });
+    // A mouse on a screen that hovers has the native tooltip already.
+    if (e.pointerType === "mouse" && !window.matchMedia?.("(hover: none)").matches) return;
+    onTap(site.host);
   };
   return (
     <span
@@ -60,27 +53,39 @@ function SiteChip({ site, sessionId }: { site: ToolSite; sessionId: string }) {
       <span class="site-chip-name" aria-hidden="true">
         {siteLabel(site.host)}
       </span>
-      {tapped && (
-        <span class="site-chip-tip" role="tooltip">
-          {tip}
-        </span>
-      )}
     </span>
   );
 }
 
 export function SiteChips({ tool }: { tool: ToolRunInfo }) {
+  // Touch screens have no hover: a tap shows the chip's tooltip under the row for a
+  // moment (in the card, which clips anything that floats out of it); a second tap hides it.
+  const [tapped, setTapped] = useState<string | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
   const sites = toolSites(tool);
   if (sites.length === 0) return null;
   const shown = sites.slice(0, MAX_SITE_CHIPS);
   const more = sites.length - shown.length;
+  const onTap = (host: string) => {
+    if (timer.current) clearTimeout(timer.current);
+    const next = tapped === host ? null : host;
+    setTapped(next);
+    if (next) timer.current = setTimeout(() => setTapped(null), TAP_TIP_MS);
+  };
+  const tappedSite = tapped ? shown.find((s) => s.host === tapped) : undefined;
   return (
     <div class="site-chips">
       <span class="site-chips-caption">{chipsCaption(tool)}</span>
       {shown.map((s) => (
-        <SiteChip key={s.host} site={s} sessionId={tool.sessionId} />
+        <SiteChip key={s.host} site={s} sessionId={tool.sessionId} onTap={onTap} />
       ))}
       {more > 0 && <span class="site-chip site-chip-more" title={sites.slice(MAX_SITE_CHIPS).map((s) => s.host).join(", ")}>+{more}</span>}
+      {tappedSite && (
+        <span class="site-chips-tip" role="status">
+          {siteTooltip(tappedSite)}
+        </span>
+      )}
     </div>
   );
 }
