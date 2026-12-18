@@ -172,14 +172,20 @@ export function selectBestImage(
   return best;
 }
 
-/** Parse Openverse `x-ratelimit-*` headers for bucket exhaustion and verified status. */
+/**
+ * Parse Openverse `x-ratelimit-*` headers for bucket exhaustion and verified status.
+ * `exhausted`: any bucket is empty; `authExhausted`: one of the client-credentials
+ * buckets (not `anon_*`) is, which is all that matters to a request sent with a key.
+ */
 export function parseRateLimitHeaders(headers: Headers): {
   exhausted: boolean;
+  authExhausted: boolean;
   retryAfterMs: number | null;
   hasAnonBucket: boolean;
   hasAuthBucket: boolean;
 } {
   let exhausted = false;
+  let authExhausted = false;
   let hasAnonBucket = false;
   let hasAuthBucket = false;
   let retryAfterMs: number | null = null;
@@ -209,11 +215,20 @@ export function parseRateLimitHeaders(headers: Headers): {
       const avail = Number.parseInt(value.trim(), 10);
       if (Number.isFinite(avail) && avail <= 0) {
         exhausted = true;
+        if (!lower.includes("anon_")) authExhausted = true;
       }
     }
   });
 
-  return { exhausted, retryAfterMs, hasAnonBucket, hasAuthBucket };
+  return { exhausted, authExhausted, retryAfterMs, hasAnonBucket, hasAuthBucket };
+}
+
+/** Searches without a key share Openverse's anonymous buckets. */
+const ANON_KEY = "anon";
+
+/** Which credentials a search goes out with: the client id and secret, or anonymous. */
+function credentialsKey(settings: Pick<MagicImagesSettings, "clientId" | "clientSecret">): string {
+  return settings.clientId && settings.clientSecret ? `${settings.clientId}:${settings.clientSecret}` : ANON_KEY;
 }
 
 export class OpenverseClient {
@@ -224,7 +239,11 @@ export class OpenverseClient {
   private readonly onVerifiedChanged?: (verified: boolean) => void;
 
   private token: TokenState | null = null;
-  private rateLimitedUntil = 0;
+  /**
+   * A backoff, and the credentials it was earned under (`credentialsKey`): other
+   * credentials (a key added, changed or removed, here or by hand) aren't held by it.
+   */
+  private rateLimited: { until: number; key: string } | null = null;
 
   constructor(opts: OpenverseClientOptions) {
     this.home = opts.home;
@@ -246,12 +265,14 @@ export class OpenverseClient {
     };
   }
 
-  isRateLimited(): boolean {
-    return this.now() < this.rateLimitedUntil;
+  /** Whether a backoff holds searches made with `settings`' credentials. */
+  isRateLimited(settings: MagicImagesSettings = this.getSettings()): boolean {
+    const rl = this.rateLimited;
+    return rl !== null && rl.key === credentialsKey(settings) && this.now() < rl.until;
   }
 
   resetRateLimit(): void {
-    this.rateLimitedUntil = 0;
+    this.rateLimited = null;
   }
 
   private cacheDir(): string {
@@ -357,14 +378,14 @@ export class OpenverseClient {
       },
     });
     this.token = null;
-    this.rateLimitedUntil = 0;
+    this.rateLimited = null;
     return { clientId };
   }
 
   /** Exchange client_id + client_secret for an in-memory bearer token (never written to disk). */
   async getBearerToken(settings: MagicImagesSettings, forceRefresh = false): Promise<string | null> {
     if (!settings.clientId || !settings.clientSecret) return null;
-    const clientKey = `${settings.clientId}:${settings.clientSecret}`;
+    const clientKey = credentialsKey(settings);
     if (
       !forceRefresh &&
       this.token &&
@@ -405,7 +426,8 @@ export class OpenverseClient {
     return this.token.accessToken;
   }
 
-  private updateFromHeaders(headers: Headers, settings: MagicImagesSettings, status: number): boolean {
+  /** `keyed`: the request carried the key's bearer token (else it went anonymous). */
+  private updateFromHeaders(headers: Headers, settings: MagicImagesSettings, status: number, keyed: boolean): boolean {
     const rl = parseRateLimitHeaders(headers);
     const hasKey = Boolean(settings.clientId && settings.clientSecret);
     if (hasKey && (rl.hasAnonBucket || rl.hasAuthBucket)) {
@@ -420,10 +442,14 @@ export class OpenverseClient {
         this.onVerifiedChanged?.(nextVerified);
       }
     }
-    if (status === 429 || rl.exhausted) {
-      // Back off until Retry-After or a conservative refill window (15 min default).
-      const waitMs = rl.retryAfterMs ?? 15 * 60_000;
-      this.rateLimitedUntil = Math.max(this.rateLimitedUntil, this.now() + waitMs);
+    // A keyed request isn't held up by an empty anonymous bucket.
+    if (status === 429 || (keyed ? rl.authExhausted : rl.exhausted)) {
+      // Back off until Retry-After or a conservative refill window (15 min default),
+      // for the credentials this request went out with.
+      const key = keyed ? credentialsKey(settings) : ANON_KEY;
+      const until = this.now() + (rl.retryAfterMs ?? 15 * 60_000);
+      const prev = this.rateLimited?.key === key ? this.rateLimited.until : 0;
+      this.rateLimited = { until: Math.max(prev, until), key };
       return true;
     }
     return false;
@@ -440,7 +466,7 @@ export class OpenverseClient {
       return { ok: true, image: cached, fromCache: true };
     }
 
-    if (this.isRateLimited()) {
+    if (this.isRateLimited(settings)) {
       return { ok: false, reason: "rate_limited", detail: "Openverse rate-limit bucket empty", fromCache: false };
     }
 
@@ -450,6 +476,7 @@ export class OpenverseClient {
       apiBase: this.apiBase,
     });
 
+    let keyed = false;
     const doFetch = async (forceRefreshToken: boolean): Promise<Response> => {
       const headers: Record<string, string> = {
         Accept: "application/json",
@@ -457,6 +484,7 @@ export class OpenverseClient {
       };
       const bearer = await this.getBearerToken(settings, forceRefreshToken);
       if (bearer) headers.Authorization = `Bearer ${bearer}`;
+      keyed = Boolean(bearer);
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
@@ -473,7 +501,7 @@ export class OpenverseClient {
         res = await doFetch(true);
       }
 
-      const exhausted = this.updateFromHeaders(res.headers, settings, res.status);
+      const exhausted = this.updateFromHeaders(res.headers, settings, res.status, keyed);
       if (res.status === 429) {
         return { ok: false, reason: "rate_limited", detail: "HTTP 429", fromCache: false };
       }

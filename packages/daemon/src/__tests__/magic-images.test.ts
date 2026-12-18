@@ -244,6 +244,79 @@ describe("Openverse query params, filtering, rate limits, auth & 30-day cache", 
     expect(calls).toBe(1);
   });
 
+  describe("a backoff belongs to the credentials it was earned under", () => {
+    const keyOf = (home: string, clientId: string, clientSecret = "sec") =>
+      writeSettings(home, { magicImages: { enabled: true, clientId, clientSecret, licence: "any", hideSensitive: true } });
+    /** Openverse as seen by the client: a token for any key; searches answered by `search`. */
+    function openverse(search: (keyed: boolean) => Response) {
+      const seen: { keyed: boolean }[] = [];
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/auth_tokens/token/")) {
+          const id = new URLSearchParams(String(init?.body)).get("client_id");
+          return new Response(JSON.stringify({ access_token: `tok-${id}`, expires_in: 3600 }), { status: 200 });
+        }
+        const keyed = Boolean((init?.headers as Record<string, string> | undefined)?.Authorization);
+        seen.push({ keyed });
+        return search(keyed);
+      }) as unknown as typeof fetch;
+      return { fetchImpl, seen };
+    }
+    const limited = () => new Response("{}", { status: 429, headers: { "retry-after": "3600" } });
+    const empty = (headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify({ results: [] }), { status: 200, headers: { "content-type": "application/json", ...headers } });
+
+    test("an anonymous 429, then a key added: the next search is tried, with the key", async () => {
+      const home = makeTempDir("tc-magic-rl-anon-");
+      let anonLimited = true;
+      const { fetchImpl, seen } = openverse((keyed) => (!keyed && anonLimited ? limited() : empty()));
+      const client = new OpenverseClient({ home, fetchImpl });
+      expect((await client.searchImage("hornet")).ok).toBe(false);
+      expect(seen).toHaveLength(1);
+      // Still anonymous: held.
+      const held = await client.searchImage("wasp");
+      if (!held.ok) expect(held.reason).toBe("rate_limited");
+      expect(seen).toHaveLength(1);
+      // A key added (by hand, here): tried at once.
+      keyOf(home, "cid-1");
+      const tried = await client.searchImage("wasp");
+      expect(seen).toEqual([{ keyed: false }, { keyed: true }]);
+      if (!tried.ok) expect(tried.reason).toBe("no_results");
+      anonLimited = false;
+    });
+
+    test("a keyed 429 holds that key; a changed key is tried", async () => {
+      const home = makeTempDir("tc-magic-rl-key-");
+      keyOf(home, "cid-1");
+      const { fetchImpl, seen } = openverse(() => limited());
+      const client = new OpenverseClient({ home, fetchImpl });
+      await client.searchImage("hornet");
+      expect(seen).toHaveLength(1);
+      const held = await client.searchImage("wasp");
+      if (!held.ok) expect(held.reason).toBe("rate_limited");
+      expect(seen).toHaveLength(1);
+      expect(client.isRateLimited()).toBe(true);
+      keyOf(home, "cid-2");
+      expect(client.isRateLimited()).toBe(false);
+      await client.searchImage("wasp");
+      expect(seen).toHaveLength(2);
+    });
+
+    test("an empty anonymous bucket in a keyed search's answer doesn't hold the key", async () => {
+      const home = makeTempDir("tc-magic-rl-mixed-");
+      keyOf(home, "cid-1");
+      const { fetchImpl, seen } = openverse(() =>
+        empty({ "x-ratelimit-available-anon_search": "0", "x-ratelimit-available-oauth2_client_credentials_burst": "5" }),
+      );
+      const client = new OpenverseClient({ home, fetchImpl });
+      const first = await client.searchImage("hornet");
+      if (!first.ok) expect(first.reason).toBe("no_results");
+      expect(client.isRateLimited()).toBe(false);
+      await client.searchImage("wasp");
+      expect(seen).toHaveLength(2);
+    });
+  });
+
   test("exchanges client credentials for bearer token and marks verified from auth headers", async () => {
     const home = makeTempDir("tc-magic-auth-");
     writeSettings(home, {
