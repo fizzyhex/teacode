@@ -60,11 +60,18 @@ export interface DaemonSettings {
   appIcon: AppIcon;
   /** Agent memory across sessions (Devices -> This device -> Memory; see memory/). Off by default. */
   memory: boolean;
+  /** Web search backend configuration (e.g. self-hosted SearXNG URL). */
+  webSearch?: WebSearchSettings;
   /**
    * The Discord bot (`discord.configure`). The token stays in this file (0600): it is
    * never sent to clients and never put in an agent's environment.
    */
   discord?: DiscordSettings;
+}
+
+export interface WebSearchSettings {
+  /** Base URL of a self-hosted SearXNG instance with JSON format enabled (e.g. `http://127.0.0.1:8888`). */
+  searxngUrl?: string;
 }
 
 export interface DiscordSettings {
@@ -227,11 +234,26 @@ function parseNicknames(raw: unknown): Record<string, string> {
   return out;
 }
 
+function parseWebSearch(raw: unknown): WebSearchSettings | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const rawUrl = typeof r.searxngUrl === "string" ? r.searxngUrl.trim() : "";
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return { searxngUrl: rawUrl.replace(/\/+$/, "") };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Reads the settings; a missing or corrupt file gives the defaults. */
 export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
   const parsedLicensing = LicensingPreferenceSchema.safeParse(raw.licensing);
   const discord = parseDiscord(raw.discord);
+  const webSearch = parseWebSearch(raw.webSearch);
   return {
     approvals: parseApprovals(raw),
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
@@ -244,6 +266,7 @@ export function readSettings(home: string): DaemonSettings {
     appIcon: parseAppIcon(raw.appIcon),
     memory: raw.memory === true,
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
+    ...(webSearch ? { webSearch } : {}),
     ...(discord ? { discord } : {}),
   };
 }

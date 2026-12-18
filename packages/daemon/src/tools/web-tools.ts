@@ -4,10 +4,12 @@ export interface WebSearchOptions {
   query: string;
   limit?: number;
   timeoutMs?: number;
+  /** Configured SearXNG base URL (falls back to `TEACODE_SEARXNG_URL` env var). */
+  searxngUrl?: string;
 }
 
 export interface WebSearchResult {
-  backend: "donsetch";
+  backend: "searxng" | "donsetch";
   output: string;
 }
 
@@ -41,6 +43,124 @@ export function resolveDonsetchBinary(): string | null {
   const override = process.env.TEACODE_DONSETCH_BIN?.trim();
   if (override) return override;
   return Bun.which("donsetch");
+}
+
+export function resolveSearxngUrl(override?: string): string | null {
+  const raw = (override ?? process.env.TEACODE_SEARXNG_URL ?? "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return raw.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+interface SearxngResultItem {
+  title?: string;
+  url?: string;
+  content?: string;
+  publishedDate?: string | null;
+  engine?: string;
+}
+
+interface SearxngInfobox {
+  infobox?: string;
+  content?: string;
+  urls?: Array<{ title?: string; url?: string }>;
+}
+
+interface SearxngResponse {
+  results?: SearxngResultItem[];
+  answers?: Array<string | { answer?: string }>;
+  infoboxes?: SearxngInfobox[];
+}
+
+function cleanSnippet(raw: string, maxLen = 320): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export function formatSearxngResults(data: SearxngResponse, limit = 8): string {
+  const sections: string[] = [];
+
+  if (Array.isArray(data.answers) && data.answers.length > 0) {
+    const answers = data.answers
+      .map((a) => (typeof a === "string" ? a.trim() : typeof a?.answer === "string" ? a.answer.trim() : ""))
+      .filter(Boolean);
+    if (answers.length > 0) {
+      sections.push(`Direct answer: ${answers.join(" | ")}`);
+    }
+  }
+
+  if (Array.isArray(data.infoboxes) && data.infoboxes.length > 0) {
+    const box = data.infoboxes[0];
+    if (box && (box.infobox || box.content)) {
+      const boxLines: string[] = [];
+      if (box.infobox) boxLines.push(`Summary: ${box.infobox.trim()}`);
+      if (box.content) boxLines.push(cleanSnippet(box.content, 400));
+      const officialUrl = box.urls?.find((u) => u.url)?.url;
+      if (officialUrl) boxLines.push(`URL: ${officialUrl}`);
+      if (boxLines.length > 0) sections.push(boxLines.join("\n"));
+    }
+  }
+
+  const seenUrls = new Set<string>();
+  const items: SearxngResultItem[] = [];
+  for (const r of data.results ?? []) {
+    const url = r.url?.trim();
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    items.push(r);
+    if (items.length >= limit) break;
+  }
+
+  if (items.length > 0) {
+    const formatted = items.map((r, i) => {
+      const title = cleanSnippet(r.title ?? r.url ?? "(untitled)", 160);
+      const url = r.url!.trim();
+      const snippet = r.content ? cleanSnippet(r.content, 320) : "";
+      const date = r.publishedDate ? r.publishedDate.trim().slice(0, 10) : "";
+      const lines = [`${i + 1}. ${title}`, `   URL: ${url}`];
+      if (date) lines.push(`   Date: ${date}`);
+      if (snippet) lines.push(`   ${snippet}`);
+      return lines.join("\n");
+    });
+    sections.push(formatted.join("\n\n"));
+  }
+
+  return sections.join("\n\n").trim() || "(no search results)";
+}
+
+async function executeSearxngSearch(baseUrl: string, query: string, limit: number, timeoutMs: number): Promise<WebSearchResult> {
+  const endpoint = new URL(`${baseUrl}/search`);
+  endpoint.searchParams.set("q", query);
+  endpoint.searchParams.set("format", "json");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(endpoint.toString(), {
+      signal: controller.signal,
+      headers: {
+        accept: "application/json",
+        "user-agent": "TeaCode/0.1 (+https://github.com/teacode)",
+      },
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`SearXNG HTTP ${res.status} ${res.statusText}${body ? `: ${body.slice(0, 200)}` : ""}`);
+    }
+    const data = (await res.json()) as SearxngResponse;
+    return {
+      backend: "searxng",
+      output: formatSearxngResults(data, limit),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function runSubprocess(
@@ -85,19 +205,35 @@ export async function executeWebSearch(opts: WebSearchOptions): Promise<WebSearc
     throw new Error("Missing search query.");
   }
 
-  const bin = resolveDonsetchBinary();
-  if (!bin) {
+  const limit =
+    typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0
+      ? Math.min(Math.floor(opts.limit), 20)
+      : 8;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+
+  const searxngUrl = resolveSearxngUrl(opts.searxngUrl);
+  const donsetchBin = resolveDonsetchBinary();
+
+  if (searxngUrl) {
+    try {
+      return await executeSearxngSearch(searxngUrl, query, limit, timeoutMs);
+    } catch (err) {
+      if (!donsetchBin) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`SearXNG search failed (${searxngUrl}): ${msg}`);
+      }
+      // Fall through to donsetch when installed
+    }
+  }
+
+  if (!donsetchBin) {
     throw new Error(
-      "donsetch is not installed on PATH. Install donsetch (https://github.com/dondai44423/donsetch) for keyless web search, or use @Gemini Researcher.",
+      "No web search backend configured. Set `webSearch.searxngUrl` in settings.json (or TEACODE_SEARXNG_URL), or install donsetch on PATH.",
     );
   }
 
-  const args = [bin, "search", query];
-  if (typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
-    args.push("--limit", String(Math.floor(opts.limit)));
-  }
-
-  const res = await runSubprocess(args, opts.timeoutMs ?? 30_000);
+  const args = [donsetchBin, "search", query, "--limit", String(limit)];
+  const res = await runSubprocess(args, timeoutMs);
   if (res.exitCode !== 0) {
     const errText = (res.stderr || res.stdout).trim() || `exit code ${res.exitCode}`;
     throw new Error(`donsetch search failed: ${errText}`);

@@ -209,7 +209,7 @@ describe("Researcher role gating, tc web_search/web_fetch, and @Gemini Researche
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("blocks web_search/web_fetch on normal agents and allows them on delegated researcher subagents", async () => {
+  it("allows web_search/web_fetch on both normal agents and delegated researcher subagents", async () => {
     // Create a mock donsetch executable
     const mockScript = join(root, process.platform === "win32" ? "mock-donsetch.cmd" : "mock-donsetch.sh");
     if (process.platform === "win32") {
@@ -294,9 +294,9 @@ describe("Researcher role gating, tc web_search/web_fetch, and @Gemini Researche
             id: "p-call-2",
             name: "bash",
             arguments: {
-              command: `tc web_search "should fail"`,
+              command: `tc web_search "parent query" && tc web_fetch "${webServerUrl}"`,
               yield: 10,
-              title: "Attempt unauthorized web_search",
+              title: "Parent web_search and web_fetch",
             },
           };
           yield { type: "done", stopReason: "toolUse" };
@@ -345,13 +345,14 @@ describe("Researcher role gating, tc web_search/web_fetch, and @Gemini Researche
     const parentToolResults = parentLog.filter((e) => e.type === "tool_result");
     expect(parentToolResults.length).toBe(3);
 
-    // 1. Normal agent's `tc --help` hides web_search / web_fetch
-    expect(parentToolResults[0]!.content).not.toContain("web_search");
-    expect(parentToolResults[0]!.content).not.toContain("web_fetch");
+    // 1. Normal agent's `tc --help` lists web_search / web_fetch
+    expect(parentToolResults[0]!.content).toContain("web_search");
+    expect(parentToolResults[0]!.content).toContain("web_fetch");
 
-    // 2. Normal agent's `tc web_search` is rejected (403)
-    expect(parentToolResults[1]!.isError).toBe(true);
-    expect(parentToolResults[1]!.content).toContain("403");
+    // 2. Normal agent's `tc web_search` and `tc web_fetch` succeed directly
+    expect(parentToolResults[1]!.isError).toBe(false);
+    expect(parentToolResults[1]!.content).toContain("Mock search result for");
+    expect(parentToolResults[1]!.content).toContain("# Hello Researcher");
 
     // 3. Delegated researcher succeeded and returned summary
     expect(parentToolResults[2]!.isError).toBe(false);

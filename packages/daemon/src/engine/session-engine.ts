@@ -76,6 +76,7 @@ import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { memoryUndoneNote } from "../memory/memory-prompt.ts";
 import { MEMORY_INDEX_MACRO_ID, MemoryService } from "../memory/memory-service.ts";
 import { teacodeHome } from "../models/native/common.ts";
+import { readSettings } from "../storage/settings.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
 import {
@@ -1408,19 +1409,10 @@ export class SessionEngine {
     subagentId?: string;
     parentToolId?: string;
   }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
-    const allowed = await this.isResearcherTurn(opts.sessionId, opts.subagentId);
-    if (!allowed) {
-      return {
-        output:
-          "web_search is only available to researcher agents. Spawn one with `tc delegate --type researcher <prompt>`.",
-        isError: true,
-        statusCode: 403,
-      };
-    }
-
     const title = opts.query.trim().slice(0, 80) || "web_search";
+    const searxngUrl = readSettings(teacodeHome()).webSearch?.searxngUrl;
     try {
-      const res = await executeWebSearch({ query: opts.query, limit: opts.limit });
+      const res = await executeWebSearch({ query: opts.query, limit: opts.limit, searxngUrl });
       await this.reportCliToolEvent({
         sessionId: opts.sessionId,
         subagentId: opts.subagentId,
@@ -1456,16 +1448,6 @@ export class SessionEngine {
     parentToolId?: string;
     sandboxed?: boolean;
   }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
-    const allowed = await this.isResearcherTurn(opts.sessionId, opts.subagentId);
-    if (!allowed) {
-      return {
-        output:
-          "web_fetch is only available to researcher agents. Spawn one with `tc delegate --type researcher <prompt>`.",
-        isError: true,
-        statusCode: 403,
-      };
-    }
-
     const refusedUrl = await this.sandboxUrlRefusal(opts.sessionId, opts.url, { allowBlank: false, force: opts.sandboxed });
     if (refusedUrl) return { output: refusedUrl, isError: true, statusCode: 403 };
 

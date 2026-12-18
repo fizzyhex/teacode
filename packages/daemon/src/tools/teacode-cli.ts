@@ -21,18 +21,8 @@ const DAEMON_TOKEN = process.env.TEACODE_DAEMON_TOKEN;
 const SESSION_ID = process.env.TEACODE_SESSION_ID;
 const SUBAGENT_ID = process.env.TEACODE_SUBAGENT_ID;
 const PARENT_TOOL_ID = process.env.TEACODE_PARENT_TOOL_ID;
-const AGENT_ROLE = process.env.TEACODE_AGENT_ROLE;
-const IS_RESEARCHER = AGENT_ROLE === "researcher";
 
 function buildMainHelp(): string {
-  const researcherSection = IS_RESEARCHER
-    ? `
-  web_search <query> [--limit N]
-      Search the web via donsetch (researcher-only).
-  web_fetch <url> [--focus <topic>]
-      Fetch a webpage as clean Markdown (researcher-only; uses donsetch or native fetch).`
-    : "";
-
   return `teacode (alias: tc) — agent tools
 
 Usage:
@@ -72,8 +62,12 @@ Tools:
       Load a skill's full SKILL.md instructions or list enabled skills.
   mcp <list [server]|describe <tool>|call <tool> [json]>
       Use the tools of the user's MCP servers.
+  web_search <query> [--limit N]
+      Search the web (returns titles, URLs, and snippets).
+  web_fetch <url> [--focus <topic>]
+      Fetch a webpage as readable Markdown.
   memory <save|list|show|search|delete> [args...]
-      Memory that persists across sessions, when the user turned it on (tc memory --help).${researcherSection}
+      Memory that persists across sessions, when the user turned it on (tc memory --help).
 
 Run \`teacode <tool> --help\` for detailed options.`;
 }
@@ -118,9 +112,9 @@ Wake/trigger the agent with a <note> message. Reads stdin if no positional messa
   mcp: MCP_HELP,
   memory: MEMORY_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
-Search the web (researcher-only, backed by donsetch).`,
+Search the web and return ranked titles, URLs, and snippets (default limit: 8, max: 20).`,
   web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
-Fetch a webpage as clean Markdown (researcher-only, backed by donsetch with native fetch fallback).`,
+Fetch a webpage as readable Markdown (optional --focus narrows extraction to relevant sections).`,
 };
 
 async function readStdinIfPiped(): Promise<string | null> {
@@ -795,7 +789,7 @@ async function cmdWebSearch(args: string[]): Promise<void> {
   }
 
   if (!DAEMON_HTTP || !SESSION_ID) {
-    throw new Error("teacode web_search requires an active teacode researcher session.");
+    throw new Error("teacode web_search requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
   }
 
   const res = await postDaemon("/api/web-search", { query, limit });
@@ -832,7 +826,7 @@ async function cmdWebFetch(args: string[]): Promise<void> {
   }
 
   if (!DAEMON_HTTP || !SESSION_ID) {
-    throw new Error("teacode web_fetch requires an active teacode researcher session.");
+    throw new Error("teacode web_fetch requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
   }
 
   const res = await postDaemon("/api/web-fetch", { url, focus });

@@ -29,7 +29,9 @@ Agents have \`bash\`. Inside the \`bash\` environment, the \`teacode\` CLI (shor
 - \`tc user_send [message]\`: (also accepts stdin) displays a response to the user in GitHub flavored markdown
 - \`tc ask '<json>'\`: ask the user 1-4 multiple-choice questions in a card and wait for the answers (\`tc ask --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
-- \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
+- \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for wide or multi-page web research; defaults to parent model and medium effort)
+- \`tc web_search <query> [--limit N]\`: search the web (returns titles, URLs, and snippets)
+- \`tc web_fetch <url> [--focus <topic>]\`: fetch a webpage as readable Markdown
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
 - \`tc tab <list|focus|close> [tab_id]\`: list, focus, or close tabs in the workspace
 - \`tc skill <name|list>\`: load a skill's instructions or list enabled skills
@@ -170,7 +172,6 @@ export function systemPromptFor(
 
 /**
  * Strictly static system prompt for `researcher` agents.
- * Only researcher agents have web search and web fetch capabilities.
  */
 export const RESEARCHER_SYSTEM_PROMPT = `You are a dedicated web research agent.
 
@@ -178,9 +179,9 @@ export const RESEARCHER_SYSTEM_PROMPT = `You are a dedicated web research agent.
 
 Agents have \`bash\` (with \`teacode\` / \`tc\` CLI on PATH) and web research capabilities:
 - If you have built-in web search/fetch tools (e.g. \`search_web\`, \`google_web_search\`, \`web_search\`, \`web_fetch\`), prefer them directly.
-- Inside \`bash\`, you also have researcher-only CLI tools when needed:
-  - \`tc web_search <query> [--limit N]\`: search the web via donsetch
-  - \`tc web_fetch <url> [--focus <topic>]\`: fetch a webpage as clean Markdown (optional \`--focus\` extracts only the most relevant sections)
+- Inside \`bash\`, you have web research CLI tools:
+  - \`tc web_search <query> [--limit N]\`: search the web (returns titles, URLs, and snippets)
+  - \`tc web_fetch <url> [--focus <topic>]\`: fetch a webpage as readable Markdown
 - You can also use \`tc read <path>\` to inspect local project files (e.g. versions, configs) when helpful for your research.
 
 Guidelines:
@@ -395,7 +396,7 @@ export const DELEGATE_HELP = `Usage: tc delegate [--type <default|researcher|lic
        tc delegate --to <subagent-id> [message]
 Spawn a subagent in a dedicated tab and wait for its result.
 Options:
-  --type <default|researcher|licensing>  Agent type. \`researcher\` gets web_search & web_fetch; \`licensing\` delegates IP/licensing compliance sign-off to the Workspace Licensing agent.
+  --type <default|researcher|licensing>  Agent type. \`researcher\` runs dedicated wide/multi-page web research; \`licensing\` delegates IP/licensing compliance sign-off to the Workspace Licensing agent.
   --model <id>  A model id, \`provider/id\` (\`provider/id#effort\` sets the effort too), or a ticket from a daemon note (not used up).
   --to <id>     Message a subagent that already exists and wait for its reply (it reads it as a steer if still working); with no message, wait for it to finish.
 Defaults: model = parent's model (or contextual researcher for --type researcher; user pref or fast non-Claude default for --type licensing); effort = medium (low for Gemini researcher and licensing).
