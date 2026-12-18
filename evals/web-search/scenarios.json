@@ -1,0 +1,51 @@
+[
+  {
+    "id": "q-otto",
+    "kind": "quick",
+    "turns": ["tell me about Otto in Torquay?", "are they open on sundays?"]
+  },
+  {
+    "id": "q-f1",
+    "kind": "quick",
+    "turns": ["who won the f1 championship this year", "how many races did they win?"]
+  },
+  {
+    "id": "q-bun",
+    "kind": "quick",
+    "turns": ["whats the latest version of bun", "anything big in that release?"]
+  },
+  {
+    "id": "q-tamar",
+    "kind": "quick",
+    "turns": ["how much is the tamar bridge toll at the moment", "can i pay it online?"]
+  },
+  {
+    "id": "q-princess",
+    "kind": "quick",
+    "turns": ["anything on at the princess theatre in torquay in january?", "how much are tickets for the first one?"]
+  },
+  {
+    "id": "s-bio-apprentice",
+    "kind": "structured",
+    "turns": [
+      "Find me a list of 20 open Biology Apprenticeship opportunities in South London",
+      "organise that into a table with locations and links?"
+    ]
+  },
+  {
+    "id": "s-laptop",
+    "kind": "structured",
+    "turns": [
+      "I need a new laptop for uni under £700, mostly coding and a bit of light gaming. what are my best options right now?",
+      "put the top 3 side by side"
+    ]
+  },
+  {
+    "id": "s-brighton-studios",
+    "kind": "structured",
+    "turns": [
+      "can you find me 10 game studios in brighton that are hiring at the moment",
+      "which of those want programmers? table please"
+    ]
+  }
+]

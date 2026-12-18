@@ -1,0 +1,58 @@
+[
+  {
+    "id": "hq-edinburgh-tram",
+    "kind": "quick",
+    "turns": [
+      "how much is a single tram ticket from edinburgh airport to the city centre?",
+      "is a return ticket cheaper or is it just double?"
+    ]
+  },
+  {
+    "id": "hq-sqlite",
+    "kind": "quick",
+    "turns": [
+      "whats the latest release of sqlite?",
+      "what were the main changes in it?"
+    ]
+  },
+  {
+    "id": "hq-kew",
+    "kind": "quick",
+    "turns": [
+      "what time does kew gardens open and close at the moment?",
+      "how much is an adult ticket if i book online?"
+    ]
+  },
+  {
+    "id": "hq-nobel",
+    "kind": "quick",
+    "turns": [
+      "who won the nobel prize in physics this year?",
+      "what was their work actually about?"
+    ]
+  },
+  {
+    "id": "hs-bristol-coffee",
+    "kind": "structured",
+    "turns": [
+      "can you find me 8 independent specialty coffee roasters in bristol that have a cafe you can visit?",
+      "put them in a table with their neighbourhood, opening days, and website"
+    ]
+  },
+  {
+    "id": "hs-rust-jobs",
+    "kind": "structured",
+    "turns": [
+      "find me 10 open remote software engineering jobs using rust in the uk or europe",
+      "which of those mention salary? give me a table with company, role, salary, and link"
+    ]
+  },
+  {
+    "id": "hs-monitor",
+    "kind": "structured",
+    "turns": [
+      "looking for a 27 inch 4k monitor with usb-c power delivery under £400 in the uk, what are my best options right now?",
+      "compare the top 3 in a table with wattage, panel type, and current uk price"
+    ]
+  }
+]
