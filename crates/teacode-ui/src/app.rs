@@ -1202,6 +1202,16 @@ impl TeaCodeApp {
         let endpoint_name_input = cx.new(|cx| TextInput::new("Name (e.g. GPU box)", false, cx).with_field_height());
         let endpoint_url_input = cx.new(|cx| TextInput::new("Base URL (http://127.0.0.1:8000/v1)", false, cx).with_field_height());
         let endpoint_key_input = cx.new(|cx| TextInput::new("API key (optional)", false, cx).with_field_height());
+        let searxng_url_input = cx.new(|cx| TextInput::new("http://127.0.0.1:8888", false, cx).with_field_height());
+        let magic_client_id_input = cx.new(|cx| TextInput::new("Client ID", false, cx).with_field_height());
+        let magic_client_secret_input = cx.new(|cx| TextInput::new("Client secret", false, cx).with_field_height());
+        let magic_reg_name_input = cx.new(|cx| {
+            let mut input = TextInput::new("App name (unique on Openverse)", false, cx).with_field_height();
+            let suffix = format!("{:06x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) & 0xff_ffff);
+            input.set_value(&format!("teacode-{suffix}"), cx);
+            input
+        });
+        let magic_reg_email_input = cx.new(|cx| TextInput::new("you@example.com", false, cx).with_field_height());
         let mcp_name_input = cx.new(|cx| TextInput::new("Server name (e.g. blender)", false, cx).with_field_height());
         let mcp_cmd_input = cx.new(|cx| TextInput::new("Command (e.g. uvx)", false, cx).with_field_height());
         let mcp_args_input = cx.new(|cx| TextInput::new("Arguments (space-separated, optional)", false, cx).with_field_height());
@@ -1382,6 +1392,11 @@ impl TeaCodeApp {
             endpoint_name_input,
             endpoint_url_input,
             endpoint_key_input,
+            searxng_url_input,
+            magic_client_id_input,
+            magic_client_secret_input,
+            magic_reg_name_input,
+            magic_reg_email_input,
         );
         let mut mcp_ui = McpUiState::new(mcp_name_input, mcp_cmd_input, mcp_args_input, mcp_url_input);
         let protected_input = cx.new(|cx| TextInput::new("A PID or process name (e.g. vllm.exe)", false, cx).with_field_height());
@@ -6785,6 +6800,14 @@ impl TeaCodeApp {
                     linked_spans = Some(spans);
                     self.rich_text(key.clone(), group, spans, cx)
                 }
+                MdBlock::Sub { spans } => div()
+                    .w_full()
+                    .min_w_0()
+                    .mt(px(-4.0))
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(self.rich_text(key.clone(), group, spans, cx))
+                    .into_any_element(),
                 MdBlock::Quote { blocks: inner } => {
                     let held = self.render_md_block_list(inner, style, &key, group, session_id, section_path, cx);
                     div()
@@ -14318,6 +14341,9 @@ impl Render for TeaCodeApp {
                     adding_endpoint: self.devices_ui.adding_endpoint,
                     endpoint_error: self.devices_ui.endpoint_error.clone(),
                     app_icon_open: self.devices_ui.app_icon_open,
+                    magic_mode: self.devices_ui.magic_mode,
+                    magic_status: self.devices_ui.magic_status.clone(),
+                    magic_busy: self.devices_ui.magic_busy,
                 },
             )
         }));

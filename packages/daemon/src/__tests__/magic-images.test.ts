@@ -128,6 +128,36 @@ describe("Openverse query params, filtering, rate limits, auth & 30-day cache", 
     expect(picked?.url).toBe("https://ex.com/good.jpg");
   });
 
+  test("prefers candidates whose title and tags overlap all search words (Red Kite beats Black Kite)", () => {
+    const picked = selectBestImage(
+      [
+        {
+          url: "https://ex.com/black-kite.jpg",
+          title: "Black Kite",
+          tags: [{ name: "kite" }, { name: "bird" }],
+          width: 1200,
+          height: 800,
+        },
+        {
+          url: "https://ex.com/red-kite-perched.jpg",
+          title: "Red Kite",
+          tags: [{ name: "red kite" }, { name: "perched" }],
+          width: 1200,
+          height: 800,
+        },
+        {
+          url: "https://ex.com/red-kite-flying.jpg",
+          title: "Red Kite flying over hills",
+          tags: [{ name: "red kite" }, { name: "flying" }],
+          width: 1200,
+          height: 800,
+        },
+      ],
+      "red kite flying",
+    );
+    expect(picked?.url).toBe("https://ex.com/red-kite-flying.jpg");
+  });
+
   test("caches normalized queries for 30 days and skips repeat API calls", async () => {
     const home = makeTempDir("tc-magic-cache-");
     let searchCalls = 0;
@@ -355,6 +385,66 @@ describe("magic-images rewrite, download, thumbnail fallback & italic-free failu
     expect(magicImagesFailureNote(res.failures)).toBe(
       "No image found for ✨nonexistent xyzzy bird, so it was left out.",
     );
+  });
+
+  test("races slow original host against Openverse thumbnail proxy so downloads finish quickly", async () => {
+    const home = makeTempDir("tc-magic-race-");
+    const chatDir = makeTempDir("tc-magic-chat-race-");
+    const started = Date.now();
+    const hitUrls: string[] = [];
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      hitUrls.push(url);
+      if (url.includes("/images/?")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                url: "https://slow-host.example/kite.png",
+                thumbnail: "https://api.openverse.org/v1/images/7/thumb/",
+                title: "Red Kite",
+                creator: "A. Photographer",
+                license: "by",
+                license_version: "2.0",
+                foreign_landing_url: "https://flickr.com/photos/7",
+                width: 1000,
+                height: 700,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("slow-host.example")) {
+        // Stall until aborted
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 10_000);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            resolve(undefined);
+          });
+        });
+        throw new Error("aborted");
+      }
+      // Fast thumbnail proxy
+      return new Response(TINY_PNG, { status: 200, headers: { "content-type": "image/png" } });
+    }) as unknown as typeof fetch;
+
+    const client = new OpenverseClient({ home, fetchImpl: fakeFetch });
+    const res = await resolveMagicImages("![Red kite](✨red kite)", {
+      client,
+      sessionChatDir: chatDir,
+      displayPrefix: "~/.chat/race1",
+      fetchImpl: fakeFetch,
+      timeoutMs: 2000,
+    });
+    const elapsed = Date.now() - started;
+
+    expect(res.resolvedCount).toBe(1);
+    expect(hitUrls.some((u) => u.includes("/thumb/"))).toBe(true);
+    // Should finish shortly after the 1.2s head-start, well under 3s
+    expect(elapsed).toBeLessThan(3000);
   });
 });
 

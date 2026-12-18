@@ -247,6 +247,7 @@ fn block(b: MdBlock, slots: &[Slot]) -> MdBlock {
         MdBlock::Image { alt, src } => MdBlock::Image { alt: lit(alt), src: lit(src) },
         MdBlock::Svg { code } => MdBlock::Svg { code: lit(code) },
         MdBlock::Paragraph { spans } => MdBlock::Paragraph { spans: inlines(spans, slots) },
+        MdBlock::Sub { spans } => MdBlock::Sub { spans: inlines(spans, slots) },
         MdBlock::Quote { blocks } => MdBlock::Quote { blocks: blocks.into_iter().map(|b| block(b, slots)).collect() },
         MdBlock::StreamingPending => MdBlock::StreamingPending,
     }

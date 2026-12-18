@@ -20,6 +20,7 @@ export interface OpenverseImageResult {
   license_version?: string | null;
   foreign_landing_url?: string | null;
   attribution?: string | null;
+  tags?: Array<{ name?: string | null } | string> | null;
   width?: number | null;
   height?: number | null;
   filetype?: string | null;
@@ -85,8 +86,29 @@ export function buildOpenverseSearchUrl(
   return `${base}/images/?${params.toString()}`;
 }
 
-/** Pick the first Openverse result that is >=640px wide and not an extreme strip (1:3..3:1). */
-export function selectBestImage(results: readonly OpenverseImageResult[]): OpenverseImageResult | null {
+const QUERY_STOPWORDS = new Set([
+  "a", "an", "the", "of", "in", "on", "at", "to", "for", "and", "or", "with", "by", "from", "photo", "image", "picture",
+]);
+
+function tokenizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Pick the best Openverse result that is >=640px wide and not an extreme strip (1:3..3:1).
+ * When `query` is provided, prefer results whose title and tags overlap the search words
+ * (all words over some, title matches over tag-only matches), breaking ties by API rank.
+ */
+export function selectBestImage(
+  results: readonly OpenverseImageResult[],
+  query?: string,
+): OpenverseImageResult | null {
+  const valid: OpenverseImageResult[] = [];
   for (const r of results) {
     if (!r || typeof r.url !== "string" || !/^https?:\/\//i.test(r.url)) continue;
     const w = typeof r.width === "number" ? r.width : 0;
@@ -94,9 +116,60 @@ export function selectBestImage(results: readonly OpenverseImageResult[]): Openv
     if (w < MIN_IMAGE_WIDTH || h <= 0) continue;
     const ratio = w / h;
     if (ratio < MIN_ASPECT_RATIO || ratio > MAX_ASPECT_RATIO) continue;
-    return r;
+    valid.push(r);
   }
-  return null;
+  if (valid.length === 0) return null;
+
+  const rawWords = query ? tokenizeWords(query) : [];
+  const queryWords = rawWords.filter((w) => !QUERY_STOPWORDS.has(w));
+  const terms = queryWords.length > 0 ? [...new Set(queryWords)] : [...new Set(rawWords)];
+  if (terms.length === 0) return valid[0]!;
+
+  const normalizedPhrase = terms.join(" ");
+
+  let best = valid[0]!;
+  let bestScore = -Infinity;
+
+  for (let idx = 0; idx < valid.length; idx++) {
+    const r = valid[idx]!;
+    const titleStr = (r.title ?? "").toLowerCase();
+    const titleWords = new Set(tokenizeWords(titleStr));
+    const tagWords = new Set<string>();
+    if (Array.isArray(r.tags)) {
+      for (const t of r.tags) {
+        const name = typeof t === "string" ? t : t?.name ?? "";
+        for (const w of tokenizeWords(name)) tagWords.add(w);
+      }
+    }
+
+    let titleHits = 0;
+    let combinedHits = 0;
+    for (const term of terms) {
+      const inTitle = titleWords.has(term);
+      const inTags = tagWords.has(term);
+      if (inTitle) titleHits++;
+      if (inTitle || inTags) combinedHits++;
+    }
+
+    let score = titleHits * 12 + (combinedHits - titleHits) * 5;
+    if (terms.length > 1 && titleHits === terms.length) score += 100;
+    else if (terms.length > 1 && combinedHits === terms.length) score += 50;
+    else if (terms.length === 1 && titleHits === 1) score += 40;
+
+    if (terms.length >= 2 && titleStr.includes(normalizedPhrase)) {
+      score += 30;
+    }
+
+    // Preserve Openverse's original ranking on ties.
+    score -= idx * 0.01;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = r;
+    }
+  }
+
+  return best;
 }
 
 /** Parse Openverse `x-ratelimit-*` headers for bucket exhaustion and verified status. */
@@ -360,7 +433,7 @@ export class OpenverseClient {
    * Search Openverse for `query`, consulting the 30-day per-device cache first
    * and respecting rate-limit headers.
    */
-  async searchImage(query: string, timeoutMs = 8000): Promise<OpenverseSearchOutcome> {
+  async searchImage(query: string, timeoutMs = 5000): Promise<OpenverseSearchOutcome> {
     const settings = this.getSettings();
     const cached = await this.readCache(query, settings.licence, settings.hideSensitive);
     if (cached) {
@@ -409,7 +482,7 @@ export class OpenverseClient {
       }
 
       const body = (await res.json()) as { results?: OpenverseImageResult[] };
-      const best = selectBestImage(Array.isArray(body.results) ? body.results : []);
+      const best = selectBestImage(Array.isArray(body.results) ? body.results : [], query);
       if (!best) {
         return {
           ok: false,

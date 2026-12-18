@@ -157,6 +157,8 @@ pub enum MdBlock {
     Image { alt: String, src: String },
     Svg { code: String },
     Paragraph { spans: Vec<InlineSpan> },
+    /// `<sub>…</sub>` credit/caption line: small, muted text with clickable links.
+    Sub { spans: Vec<InlineSpan> },
     /// `> quoted`, with whatever it holds.
     Quote { blocks: Vec<MdBlock> },
     StreamingPending,
@@ -257,6 +259,10 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                 } else if is_svg_block(trimmed) {
                     out.push(MdBlock::Svg {
                         code: trimmed.to_string(),
+                    });
+                } else if let Some(inner) = strip_sub_tag(trimmed) {
+                    out.push(MdBlock::Sub {
+                        spans: parse_inlines(inner, false),
                     });
                 } else {
                     out.push(MdBlock::CodeBlock {
@@ -434,7 +440,10 @@ impl MdBlock {
     /// finding links under the pointer.
     pub fn span_runs(&self) -> Vec<&[InlineSpan]> {
         match self {
-            MdBlock::Paragraph { spans } | MdBlock::ListItem { spans, .. } | MdBlock::Checkbox { spans, .. } => {
+            MdBlock::Paragraph { spans }
+            | MdBlock::Sub { spans }
+            | MdBlock::ListItem { spans, .. }
+            | MdBlock::Checkbox { spans, .. } => {
                 vec![spans.as_slice()]
             }
             MdBlock::Table { header, rows, .. } => {
@@ -454,6 +463,30 @@ fn node_text<'a>(node: Node, src: &'a str) -> &'a str {
 fn is_svg_block(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     (lower.starts_with("<svg ") || lower.starts_with("<svg>")) && lower.contains("</svg>")
+}
+
+fn strip_sub_tag(trimmed: &str) -> Option<&str> {
+    let inner = trimmed.strip_prefix("<sub>")?.strip_suffix("</sub>")?;
+    if inner.contains('\n') || inner.contains("</sub>") {
+        return None;
+    }
+    Some(inner.trim())
+}
+
+fn push_text_or_sub(seg: &str, is_streaming_tail: bool, out: &mut Vec<MdBlock>) {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(inner) = strip_sub_tag(trimmed) {
+        out.push(MdBlock::Sub {
+            spans: parse_inlines(inner, false),
+        });
+    } else {
+        out.push(MdBlock::Paragraph {
+            spans: parse_inlines(trimmed, is_streaming_tail),
+        });
+    }
 }
 
 fn push_paragraph_or_images(raw: &str, is_streaming_tail: bool, out: &mut Vec<MdBlock>) {
@@ -476,12 +509,7 @@ fn push_paragraph_or_images(raw: &str, is_streaming_tail: bool, out: &mut Vec<Md
                     if let Some(close_paren) = raw[alt_end + 2..].find(')') {
                         let target_start = alt_end + 2;
                         let target_end = target_start + close_paren;
-                        let before = raw[seg_start..i].trim();
-                        if !before.is_empty() {
-                            out.push(MdBlock::Paragraph {
-                                spans: parse_inlines(before, false),
-                            });
-                        }
+                        push_text_or_sub(&raw[seg_start..i], false, out);
                         let alt = raw[alt_start..alt_end].trim().to_string();
                         let src = raw[target_start..target_end]
                             .trim()
@@ -495,23 +523,13 @@ fn push_paragraph_or_images(raw: &str, is_streaming_tail: bool, out: &mut Vec<Md
                         seg_start = i;
                         continue;
                     } else if is_streaming_tail {
-                        let before = raw[seg_start..i].trim();
-                        if !before.is_empty() {
-                            out.push(MdBlock::Paragraph {
-                                spans: parse_inlines(before, false),
-                            });
-                        }
+                        push_text_or_sub(&raw[seg_start..i], false, out);
                         out.push(MdBlock::StreamingPending);
                         return;
                     }
                 }
             } else if is_streaming_tail {
-                let before = raw[seg_start..i].trim();
-                if !before.is_empty() {
-                    out.push(MdBlock::Paragraph {
-                        spans: parse_inlines(before, false),
-                    });
-                }
+                push_text_or_sub(&raw[seg_start..i], false, out);
                 out.push(MdBlock::StreamingPending);
                 return;
             }
@@ -520,12 +538,7 @@ fn push_paragraph_or_images(raw: &str, is_streaming_tail: bool, out: &mut Vec<Md
         i += ch.len_utf8();
     }
 
-    let tail = raw[seg_start..].trim();
-    if !tail.is_empty() {
-        out.push(MdBlock::Paragraph {
-            spans: parse_inlines(tail, is_streaming_tail),
-        });
-    }
+    push_text_or_sub(&raw[seg_start..], is_streaming_tail, out);
 }
 
 fn is_html_block_closed(trimmed: &str) -> bool {
@@ -1445,5 +1458,24 @@ mod tests {
                 MdBlock::Checkbox { line_index: 1, checked: true, spans: text("inner"), depth: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn sub_credit_line_parses_with_clickable_link() {
+        let md = "![Red kite](~/.chat/abc/magic/3f9c.jpg)\n<sub>\"Red Kite\" by J. Smith, CC BY 2.0 · [source](https://flickr.com/photos/123)</sub>\n";
+        let blocks = parse_markdown(md, false);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(matches!(&blocks[0], MdBlock::Image { alt, src } if alt == "Red kite" && src == "~/.chat/abc/magic/3f9c.jpg"));
+        let MdBlock::Sub { spans } = &blocks[1] else {
+            panic!("expected MdBlock::Sub, got {:?}", blocks[1]);
+        };
+        assert!(spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::WebLink { label, url } if label == "source" && url == "https://flickr.com/photos/123"
+        )), "{spans:?}");
+
+        // Standalone <sub> paragraph also parses as MdBlock::Sub, not an HTML code block.
+        let solo = parse_markdown("<sub>Public domain · [source](https://commons.wikimedia.org/wiki/File:X.jpg)</sub>\n", false);
+        assert!(matches!(&solo[0], MdBlock::Sub { .. }), "{solo:?}");
     }
 }

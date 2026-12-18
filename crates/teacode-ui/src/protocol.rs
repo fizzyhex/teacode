@@ -343,6 +343,60 @@ pub struct DaemonSettingsInfo {
     /// Where the daemon keeps memory (`<TEACODE_HOME>/memory`), for "Open memory folder".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_dir: Option<String>,
+    /// Web search backend configuration (SearXNG URL or peer, donsetch, none/auto, opt-in mesh sharing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchSettingsInfo>,
+    /// Magic images (Openverse stock photo illustration). Secrets never leave the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_images: Option<MagicImagesInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchSettingsInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searxng_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_searxng: Option<bool>,
+}
+
+fn default_magic_licence() -> String {
+    "any".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagicImagesInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub has_key: bool,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default = "default_magic_licence")]
+    pub licence: String,
+    #[serde(default = "default_true")]
+    pub hide_sensitive: bool,
+}
+
+impl Default for MagicImagesInfo {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            has_key: false,
+            verified: false,
+            licence: default_magic_licence(),
+            hide_sensitive: true,
+        }
+    }
 }
 
 /// An app icon option: one of the nine variants (`crate::app_icon::GROUPS`) in a form.

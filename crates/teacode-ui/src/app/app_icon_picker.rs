@@ -19,6 +19,14 @@ impl TeaCodeApp {
         if let Some(icon) = &settings.app_icon {
             app_icon::apply(cx, icon);
         }
+        let next_searxng = settings
+            .web_search
+            .as_ref()
+            .and_then(|w| w.searxng_url.clone())
+            .unwrap_or_default();
+        if self.devices_ui.searxng_url_input.read(cx).value() != next_searxng {
+            self.devices_ui.searxng_url_input.update(cx, |i, cx| i.set_value(&next_searxng, cx));
+        }
         self.devices_ui.settings = settings;
         cx.notify();
     }

@@ -7,7 +7,9 @@ export const MAGIC_IMAGE_PREFIX = "✨";
 export const MAX_ORIGINAL_LONG_SIDE = 1600;
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB safety cap
 export const MAGIC_RESOLVE_CONCURRENCY = 4;
-export const MAGIC_ITEM_TIMEOUT_MS = 8000;
+export const MAGIC_ITEM_TIMEOUT_MS = 5000;
+export const ORIGINAL_DOWNLOAD_TIMEOUT_MS = 3500;
+export const THUMBNAIL_HEAD_START_MS = 1200;
 
 export interface MagicImageMatch {
   /** Full match string, e.g. `![Red kite](✨red kite flying)` */
@@ -230,7 +232,7 @@ export function inferImageExtension(contentType: string | null, image: Openverse
   return "jpg";
 }
 
-/** Download an image into `<sessionChatDir>/magic/<hash>.<ext>`, falling back to Openverse's thumbnail proxy. */
+/** Download an image into `<sessionChatDir>/magic/<hash>.<ext>`, racing slow original hosts against Openverse's thumbnail proxy. */
 export async function downloadMagicImage(
   image: OpenverseImageResult,
   opts: {
@@ -238,29 +240,27 @@ export async function downloadMagicImage(
     displayPrefix: string;
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
+    originalTimeoutMs?: number;
+    headStartMs?: number;
   },
 ): Promise<{ filePath: string; displayPath: string } | null> {
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? MAGIC_ITEM_TIMEOUT_MS;
+  const thumbTimeoutMs = opts.timeoutMs ?? MAGIC_ITEM_TIMEOUT_MS;
+  const originalTimeoutMs = opts.originalTimeoutMs ?? Math.min(ORIGINAL_DOWNLOAD_TIMEOUT_MS, thumbTimeoutMs);
+  const headStartMs = opts.headStartMs ?? THUMBNAIL_HEAD_START_MS;
 
   const longSide = Math.max(image.width ?? 0, image.height ?? 0);
-  const candidates: string[] = [];
-  const hasThumbnail = typeof image.thumbnail === "string" && /^https?:\/\//i.test(image.thumbnail);
+  const hasThumbnail =
+    typeof image.thumbnail === "string" &&
+    /^https?:\/\//i.test(image.thumbnail) &&
+    image.thumbnail !== image.url;
 
-  // Very large originals (>1600px) use Openverse's thumbnail proxy since native scaling isn't installed.
-  if (longSide > MAX_ORIGINAL_LONG_SIDE && hasThumbnail) {
-    candidates.push(image.thumbnail!);
-    candidates.push(image.url);
-  } else {
-    candidates.push(image.url);
-    if (hasThumbnail && image.thumbnail !== image.url) {
-      candidates.push(image.thumbnail!);
-    }
-  }
-
-  for (const candidateUrl of candidates) {
+  const fetchOne = async (
+    candidateUrl: string,
+    limitMs: number,
+  ): Promise<{ buf: Buffer; ct: string | null } | null> => {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), limitMs);
     try {
       const res = await fetchImpl(candidateUrl, {
         headers: {
@@ -269,29 +269,80 @@ export async function downloadMagicImage(
         },
         signal: ctrl.signal,
       });
-      if (!res.ok) continue;
+      if (!res.ok) return null;
       const ct = res.headers.get("content-type");
-      if (ct && !ct.toLowerCase().startsWith("image/")) continue;
+      if (ct && !ct.toLowerCase().startsWith("image/")) return null;
       const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) continue;
-
-      const ext = inferImageExtension(ct, image);
-      const hash = createHash("sha256").update(buf).digest("hex").slice(0, 16);
-      const magicDir = join(opts.sessionChatDir, "magic");
-      await mkdir(magicDir, { recursive: true });
-      const fileName = `${hash}.${ext}`;
-      const filePath = join(magicDir, fileName);
-      await writeFile(filePath, buf);
-      const displayPath = `${opts.displayPrefix.replace(/\/+$/, "")}/magic/${fileName}`;
-      return { filePath, displayPath };
+      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
+      return { buf, ct };
     } catch {
-      // Try next candidate
+      return null;
     } finally {
       clearTimeout(timer);
     }
+  };
+
+  let fetched: { buf: Buffer; ct: string | null } | null = null;
+
+  // Very large originals (>1600px) prefer Openverse's thumbnail proxy first.
+  if (longSide > MAX_ORIGINAL_LONG_SIDE && hasThumbnail) {
+    fetched = await fetchOne(image.thumbnail!, thumbTimeoutMs);
+    if (!fetched) fetched = await fetchOne(image.url, originalTimeoutMs);
+  } else if (hasThumbnail) {
+    // Give the original host a short head start; if it's slow or fails, race it against Openverse's thumbnail proxy.
+    fetched = await new Promise<{ buf: Buffer; ct: string | null } | null>((resolve) => {
+      let settled = false;
+      let pending = 1;
+      let thumbStarted = false;
+      let headStartTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (val: { buf: Buffer; ct: string | null } | null) => {
+        if (settled) return;
+        if (val) {
+          settled = true;
+          if (headStartTimer) clearTimeout(headStartTimer);
+          resolve(val);
+          return;
+        }
+        pending--;
+        if (!thumbStarted) {
+          startThumb();
+        } else if (pending <= 0) {
+          settled = true;
+          if (headStartTimer) clearTimeout(headStartTimer);
+          resolve(null);
+        }
+      };
+
+      const startThumb = () => {
+        if (settled || thumbStarted) return;
+        thumbStarted = true;
+        if (headStartTimer) {
+          clearTimeout(headStartTimer);
+          headStartTimer = null;
+        }
+        pending++;
+        void fetchOne(image.thumbnail!, thumbTimeoutMs).then(finish);
+      };
+
+      headStartTimer = setTimeout(startThumb, headStartMs);
+      void fetchOne(image.url, originalTimeoutMs).then(finish);
+    });
+  } else {
+    fetched = await fetchOne(image.url, originalTimeoutMs);
   }
 
-  return null;
+  if (!fetched) return null;
+
+  const ext = inferImageExtension(fetched.ct, image);
+  const hash = createHash("sha256").update(fetched.buf).digest("hex").slice(0, 16);
+  const magicDir = join(opts.sessionChatDir, "magic");
+  await mkdir(magicDir, { recursive: true });
+  const fileName = `${hash}.${ext}`;
+  const filePath = join(magicDir, fileName);
+  await writeFile(filePath, fetched.buf);
+  const displayPath = `${opts.displayPrefix.replace(/\/+$/, "")}/magic/${fileName}`;
+  return { filePath, displayPath };
 }
 
 /** Build the informational failure note sent to the agent when one or more magic images fail. */

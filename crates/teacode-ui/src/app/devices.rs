@@ -9,8 +9,9 @@ use gpui::{canvas, hsla, linear_color_stop, linear_gradient, point, px, size, Bo
 
 use super::*;
 use crate::protocol::{
-    AuthorKind, ClientKind, DaemonSettingsInfo, DeviceInfo, OpenAICompatEndpointInfo, PairingCode,
-    PeerInfo, PeerInstallProgress, PeerLinkState, RemoteServeStatus,
+    AuthorKind, ClientKind, DaemonSettingsInfo, DeviceInfo, MagicImagesInfo,
+    OpenAICompatEndpointInfo, PairingCode, PeerInfo, PeerInstallProgress, PeerLinkState,
+    RemoteServeStatus, WebSearchSettingsInfo,
 };
 
 /// Verbatim warning shown before generating a pairing code or linking a peer.
@@ -38,6 +39,14 @@ pub(super) enum PairingUiState {
     Requesting,
     Active(PairingCode),
     Completed(DeviceInfo),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MagicImagesUiMode {
+    #[default]
+    None,
+    EnterKey,
+    RegisterKey,
 }
 
 pub(super) struct DevicesUiState {
@@ -79,15 +88,31 @@ pub(super) struct DevicesUiState {
     pub app_icon_open: bool,
     /// The form its grid shows, once picked (else the icon's own): a form the icon lacks only shows the variants that have it.
     pub app_icon_view: Option<crate::protocol::AppIconForm>,
+    /// Web search local SearXNG URL input.
+    pub searxng_url_input: Entity<TextInput>,
+    /// Magic images key setup UI state.
+    pub magic_mode: MagicImagesUiMode,
+    pub magic_client_id_input: Entity<TextInput>,
+    pub magic_client_secret_input: Entity<TextInput>,
+    pub magic_reg_name_input: Entity<TextInput>,
+    pub magic_reg_email_input: Entity<TextInput>,
+    pub magic_status: Option<String>,
+    pub magic_busy: bool,
 }
 
 impl DevicesUiState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         rename_input: Entity<TextInput>,
         link_code_input: Entity<TextInput>,
         endpoint_name_input: Entity<TextInput>,
         endpoint_url_input: Entity<TextInput>,
         endpoint_key_input: Entity<TextInput>,
+        searxng_url_input: Entity<TextInput>,
+        magic_client_id_input: Entity<TextInput>,
+        magic_client_secret_input: Entity<TextInput>,
+        magic_reg_name_input: Entity<TextInput>,
+        magic_reg_email_input: Entity<TextInput>,
     ) -> Self {
         Self {
             open: false,
@@ -114,6 +139,8 @@ impl DevicesUiState {
                 app_icon: None,
                 memory: false,
                 memory_dir: None,
+                web_search: None,
+                magic_images: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -130,6 +157,14 @@ impl DevicesUiState {
             endpoint_rename_error: None,
             app_icon_open: false,
             app_icon_view: None,
+            searxng_url_input,
+            magic_mode: MagicImagesUiMode::None,
+            magic_client_id_input,
+            magic_client_secret_input,
+            magic_reg_name_input,
+            magic_reg_email_input,
+            magic_status: None,
+            magic_busy: false,
         }
     }
 }
@@ -149,6 +184,9 @@ pub(super) struct DevicesSheetSnapshot {
     pub endpoint_error: Option<String>,
     /// The App icon picker is expanded.
     pub app_icon_open: bool,
+    pub magic_mode: MagicImagesUiMode,
+    pub magic_status: Option<String>,
+    pub magic_busy: bool,
 }
 
 /// An endpoint's display name as the daemon keeps it: trimmed, 1-40 characters, no control characters.
@@ -692,6 +730,84 @@ impl TeaCodeApp {
         cx.notify();
     }
 
+    pub(super) fn set_magic_images(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
+        let cur = self.devices_ui.settings.magic_images.get_or_insert_with(MagicImagesInfo::default);
+        if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
+            cur.enabled = enabled;
+        }
+        if let Some(licence) = patch.get("licence").and_then(|v| v.as_str()) {
+            cur.licence = licence.to_string();
+        }
+        if let Some(hide) = patch.get("hideSensitive").and_then(|v| v.as_bool()) {
+            cur.hide_sensitive = hide;
+        }
+        if patch.get("clearKey").and_then(|v| v.as_bool()) == Some(true) {
+            cur.has_key = false;
+            cur.verified = false;
+        }
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call("settings.set", "settings.set", json!({ "magicImages": patch }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_magic_images_key(&mut self, cx: &mut Context<Self>) {
+        let client_id = self.devices_ui.magic_client_id_input.read(cx).value().trim().to_string();
+        let client_secret = self.devices_ui.magic_client_secret_input.read(cx).value().trim().to_string();
+        if client_id.is_empty() || client_secret.is_empty() {
+            self.devices_ui.magic_status = Some("Enter both client ID and client secret.".into());
+            cx.notify();
+            return;
+        }
+        self.devices_ui.magic_status = None;
+        self.devices_ui.magic_mode = MagicImagesUiMode::None;
+        self.devices_ui.magic_client_id_input.update(cx, |i, cx| i.clear(cx));
+        self.devices_ui.magic_client_secret_input.update(cx, |i, cx| i.clear(cx));
+        self.set_magic_images(
+            json!({ "clientId": client_id, "clientSecret": client_secret }),
+            cx,
+        );
+    }
+
+    pub(super) fn register_magic_images_key(&mut self, cx: &mut Context<Self>) {
+        let name = self.devices_ui.magic_reg_name_input.read(cx).value().trim().to_string();
+        let email = self.devices_ui.magic_reg_email_input.read(cx).value().trim().to_string();
+        if name.is_empty() || email.is_empty() {
+            self.devices_ui.magic_status = Some("Enter an app name and email address.".into());
+            cx.notify();
+            return;
+        }
+        self.devices_ui.magic_status = None;
+        self.devices_ui.magic_busy = true;
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call(
+                "magicImages.register",
+                "magicImages.register",
+                json!({ "name": name, "email": email }),
+            );
+        } else {
+            self.devices_ui.magic_busy = false;
+            self.devices_ui.magic_mode = MagicImagesUiMode::None;
+            self.devices_ui.magic_status = Some("Check your email and click the link from Openverse.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_web_search(&mut self, next: WebSearchSettingsInfo, cx: &mut Context<Self>) {
+        self.devices_ui.settings.web_search = Some(next.clone());
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call("settings.set", "settings.set", json!({ "webSearch": next }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_searxng_url(&mut self, cx: &mut Context<Self>) {
+        let raw = self.devices_ui.searxng_url_input.read(cx).value().trim().to_string();
+        let mut next = self.devices_ui.settings.web_search.clone().unwrap_or_default();
+        next.searxng_url = if raw.is_empty() { None } else { Some(raw) };
+        self.set_web_search(next, cx);
+    }
+
     pub(super) fn set_available_to_devices(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.devices_ui.settings.available_to_devices = enabled;
         if !mesh_demo::is_demo_mesh() {
@@ -1166,6 +1282,19 @@ impl TeaCodeApp {
                         self.adopt_settings(settings, cx);
                     }
                 }
+                "magicImages.register" => {
+                    self.devices_ui.magic_busy = false;
+                    self.devices_ui.magic_mode = MagicImagesUiMode::None;
+                    self.devices_ui.magic_reg_email_input.update(cx, |i, cx| i.clear(cx));
+                    self.devices_ui.magic_status =
+                        Some("Check your email and click the link from Openverse.".into());
+                    if let Some(settings_val) = val.get("settings").cloned() {
+                        if let Ok(settings) = serde_json::from_value::<DaemonSettingsInfo>(settings_val) {
+                            self.adopt_settings(settings, cx);
+                        }
+                    }
+                    cx.notify();
+                }
                 "devices.rename" | "devices.revoke" => {}
                 _ => {}
             },
@@ -1176,6 +1305,9 @@ impl TeaCodeApp {
                     self.devices_ui.pairing = PairingUiState::Idle;
                 } else if tag == "peers.list" || tag == "peers.discover" {
                     self.devices_ui.peers_loading = false;
+                } else if tag == "magicImages.register" {
+                    self.devices_ui.magic_busy = false;
+                    self.devices_ui.magic_status = Some(err.clone());
                 }
                 if is_not_implemented(&err) {
                     if tag.starts_with("peer") {
@@ -1208,6 +1340,9 @@ impl TeaCodeApp {
             adding_endpoint: self.devices_ui.adding_endpoint,
             endpoint_error: self.devices_ui.endpoint_error.clone(),
             app_icon_open: self.devices_ui.app_icon_open,
+            magic_mode: self.devices_ui.magic_mode,
+            magic_status: self.devices_ui.magic_status.clone(),
+            magic_busy: self.devices_ui.magic_busy,
         };
         Some(self.render_devices_sheet_panel(&snap, true, presence, cx))
     }
@@ -1394,6 +1529,504 @@ impl TeaCodeApp {
                                 ))
                                 .into_any_element(),
                         )
+                    })
+                    .child({
+                        // Magic images: Openverse stock photos via ![caption](✨words).
+                        let magic = snap.settings.magic_images.clone().unwrap_or_default();
+                        let enabled = magic.enabled;
+                        let has_key = magic.has_key;
+                        let verified = magic.verified;
+                        let licence = magic.licence.clone();
+                        let hide_sensitive = magic.hide_sensitive;
+                        let mode = snap.magic_mode;
+                        let status_line = if has_key {
+                            if verified {
+                                "Openverse key active."
+                            } else {
+                                "Waiting for email confirmation — anonymous limit (10 searches/day) applies until confirmed."
+                            }
+                        } else {
+                            "No Openverse key yet (anonymous limit is 10 searches/day)."
+                        };
+                        let pill = |id: String, label: &'static str, selected: bool| {
+                            div()
+                                .id(SharedString::from(id))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .text_size(px(11.0))
+                                .border_1()
+                                .border_color(if selected {
+                                    colors::ACCENT_LEAF()
+                                } else {
+                                    colors::BORDER_SUBTLE()
+                                })
+                                .bg(if selected {
+                                    tint(colors::ACCENT_LEAF(), 0.16)
+                                } else {
+                                    colors::BG_ELEVATED()
+                                })
+                                .text_color(if selected {
+                                    colors::TEXT_PRIMARY()
+                                } else {
+                                    colors::TEXT_SECONDARY()
+                                })
+                                .cursor_pointer()
+                                .child(label)
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(setting(
+                                "Magic images",
+                                toggle_switch(
+                                    SharedString::from(format!("{id_pfx}-magic-toggle")),
+                                    enabled,
+                                    live,
+                                    Some("Agents can illustrate replies with openly licensed Openverse photos"),
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        this.set_magic_images(json!({ "enabled": !enabled }), cx);
+                                    }),
+                                )
+                                .into_any_element(),
+                            ))
+                            .when(enabled, |d| {
+                                d.pb(px(6.0))
+                                    .pl(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(colors::TEXT_MUTED())
+                                            .child(status_line),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                sheet_button(
+                                                    SharedString::from(format!("{id_pfx}-magic-enter-key")),
+                                                    None,
+                                                    if has_key { "Replace key" } else { "I have a key" },
+                                                    ActionTone::Secondary,
+                                                    live,
+                                                )
+                                                .when(live, |b| {
+                                                    b.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                        this.devices_ui.magic_status = None;
+                                                        this.devices_ui.magic_mode = if mode == MagicImagesUiMode::EnterKey {
+                                                            MagicImagesUiMode::None
+                                                        } else {
+                                                            MagicImagesUiMode::EnterKey
+                                                        };
+                                                        cx.notify();
+                                                    }))
+                                                }),
+                                            )
+                                            .child(
+                                                sheet_button(
+                                                    SharedString::from(format!("{id_pfx}-magic-get-key")),
+                                                    None,
+                                                    "Get a key",
+                                                    ActionTone::Secondary,
+                                                    live,
+                                                )
+                                                .when(live, |b| {
+                                                    b.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                        this.devices_ui.magic_status = None;
+                                                        this.devices_ui.magic_mode = if mode == MagicImagesUiMode::RegisterKey {
+                                                            MagicImagesUiMode::None
+                                                        } else {
+                                                            MagicImagesUiMode::RegisterKey
+                                                        };
+                                                        cx.notify();
+                                                    }))
+                                                }),
+                                            )
+                                            .when(has_key, |row| {
+                                                row.child(
+                                                    sheet_button(
+                                                        SharedString::from(format!("{id_pfx}-magic-remove-key")),
+                                                        None,
+                                                        "Remove key",
+                                                        ActionTone::Secondary,
+                                                        live,
+                                                    )
+                                                    .when(live, |b| {
+                                                        b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                            this.set_magic_images(json!({ "clearKey": true }), cx);
+                                                        }))
+                                                    }),
+                                                )
+                                            }),
+                                    )
+                                    .when(mode == MagicImagesUiMode::EnterKey, |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(self.devices_ui.magic_client_id_input.clone())
+                                                .child(self.devices_ui.magic_client_secret_input.clone())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            sheet_button(
+                                                                SharedString::from(format!("{id_pfx}-magic-save-key")),
+                                                                None,
+                                                                "Save key",
+                                                                ActionTone::Primary,
+                                                                live,
+                                                            )
+                                                            .when(live, |b| {
+                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                    this.save_magic_images_key(cx);
+                                                                }))
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            sheet_button(
+                                                                SharedString::from(format!("{id_pfx}-magic-cancel-key")),
+                                                                None,
+                                                                "Cancel",
+                                                                ActionTone::Secondary,
+                                                                live,
+                                                            )
+                                                            .when(live, |b| {
+                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                    this.devices_ui.magic_mode = MagicImagesUiMode::None;
+                                                                    cx.notify();
+                                                                }))
+                                                            }),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .when(mode == MagicImagesUiMode::RegisterKey, |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(self.devices_ui.magic_reg_name_input.clone())
+                                                .child(self.devices_ui.magic_reg_email_input.clone())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            sheet_button(
+                                                                SharedString::from(format!("{id_pfx}-magic-reg-submit")),
+                                                                None,
+                                                                if snap.magic_busy { "Registering…" } else { "Register" },
+                                                                ActionTone::Primary,
+                                                                live && !snap.magic_busy,
+                                                            )
+                                                            .when(live && !snap.magic_busy, |b| {
+                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                    this.register_magic_images_key(cx);
+                                                                }))
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            sheet_button(
+                                                                SharedString::from(format!("{id_pfx}-magic-reg-cancel")),
+                                                                None,
+                                                                "Cancel",
+                                                                ActionTone::Secondary,
+                                                                live,
+                                                            )
+                                                            .when(live, |b| {
+                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                    this.devices_ui.magic_mode = MagicImagesUiMode::None;
+                                                                    cx.notify();
+                                                                }))
+                                                            }),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(snap.magic_status.clone(), |col, msg| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(colors::TEXT_SECONDARY())
+                                                .child(msg),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(colors::TEXT_SECONDARY())
+                                                    .child("Licence"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        pill(
+                                                            format!("{id_pfx}-magic-lic-any"),
+                                                            "Any open",
+                                                            licence == "any",
+                                                        )
+                                                        .when(live, |b| {
+                                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                this.set_magic_images(json!({ "licence": "any" }), cx);
+                                                            }))
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        pill(
+                                                            format!("{id_pfx}-magic-lic-comm"),
+                                                            "Commercial",
+                                                            licence == "commercial",
+                                                        )
+                                                        .when(live, |b| {
+                                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                this.set_magic_images(json!({ "licence": "commercial" }), cx);
+                                                            }))
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        pill(
+                                                            format!("{id_pfx}-magic-lic-cc0"),
+                                                            "No credit",
+                                                            licence == "cc0",
+                                                        )
+                                                        .when(live, |b| {
+                                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                                this.set_magic_images(json!({ "licence": "cc0" }), cx);
+                                                            }))
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(colors::TEXT_SECONDARY())
+                                                    .child("Hide sensitive images"),
+                                            )
+                                            .child(toggle_switch(
+                                                SharedString::from(format!("{id_pfx}-magic-sensitive-toggle")),
+                                                hide_sensitive,
+                                                live,
+                                                Some("Send mature=false to Openverse"),
+                                                cx.listener(move |this, _ev, _w, cx| {
+                                                    this.set_magic_images(
+                                                        json!({ "hideSensitive": !hide_sensitive }),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
+                                    )
+                            })
+                    })
+                    .child({
+                        // Web search: backend (Auto / SearXNG / donsetch / None), SearXNG URL or peer, share toggle.
+                        let ws = snap.settings.web_search.clone().unwrap_or_default();
+                        let backend = ws.backend.clone().unwrap_or_else(|| "auto".to_string());
+                        let peer_id = ws.peer_id.clone();
+                        let searxng_url = ws.searxng_url.clone();
+                        let share_searxng = ws.share_searxng == Some(true);
+                        let linked_peers: Vec<(String, String)> = snap
+                            .peers
+                            .iter()
+                            .filter(|p| p.state == PeerLinkState::Linked)
+                            .map(|p| (p.device_id.clone(), p.name.clone()))
+                            .collect();
+                        let show_searxng = backend != "donsetch" && backend != "none";
+                        let ws_pill = |id: String, label: String, selected: bool| {
+                            div()
+                                .id(SharedString::from(id))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .text_size(px(11.0))
+                                .border_1()
+                                .border_color(if selected {
+                                    colors::ACCENT_LEAF()
+                                } else {
+                                    colors::BORDER_SUBTLE()
+                                })
+                                .bg(if selected {
+                                    tint(colors::ACCENT_LEAF(), 0.16)
+                                } else {
+                                    colors::BG_ELEVATED()
+                                })
+                                .text_color(if selected {
+                                    colors::TEXT_PRIMARY()
+                                } else {
+                                    colors::TEXT_SECONDARY()
+                                })
+                                .cursor_pointer()
+                                .child(label)
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(setting(
+                                "Web search",
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(
+                                        [
+                                            ("auto", "Auto"),
+                                            ("searxng", "SearXNG"),
+                                            ("donsetch", "donsetch"),
+                                            ("none", "None"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(val, label)| {
+                                            let ws_clone = ws.clone();
+                                            ws_pill(
+                                                format!("{id_pfx}-ws-backend-{val}"),
+                                                label.to_string(),
+                                                backend == val,
+                                            )
+                                            .when(live, |b| {
+                                                b.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    let mut next = ws_clone.clone();
+                                                    next.backend = Some(val.to_string());
+                                                    this.set_web_search(next, cx);
+                                                }))
+                                            })
+                                        }),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .when(show_searxng, |d| {
+                                let ws_for_local = ws.clone();
+                                let ws_for_share = ws.clone();
+                                d.pb(px(6.0))
+                                    .pl(px(4.0))
+                                    .when(!linked_peers.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(colors::TEXT_SECONDARY())
+                                                        .child("SearXNG source"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            ws_pill(
+                                                                format!("{id_pfx}-ws-src-local"),
+                                                                "Local URL".to_string(),
+                                                                peer_id.is_none(),
+                                                            )
+                                                            .when(live, |b| {
+                                                                b.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                                    let mut next = ws_for_local.clone();
+                                                                    next.peer_id = None;
+                                                                    this.set_web_search(next, cx);
+                                                                }))
+                                                            }),
+                                                        )
+                                                        .children(linked_peers.iter().map(|(pid, pname)| {
+                                                            let pid_c = pid.clone();
+                                                            let ws_c = ws.clone();
+                                                            ws_pill(
+                                                                format!("{id_pfx}-ws-src-{pid}"),
+                                                                pname.clone(),
+                                                                peer_id.as_deref() == Some(pid.as_str()),
+                                                            )
+                                                            .when(live, |b| {
+                                                                b.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                                    let mut next = ws_c.clone();
+                                                                    next.peer_id = Some(pid_c.clone());
+                                                                    this.set_web_search(next, cx);
+                                                                }))
+                                                            })
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .when(peer_id.is_none(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(div().flex_1().min_w_0().child(self.devices_ui.searxng_url_input.clone()))
+                                                .child(
+                                                    sheet_button(
+                                                        SharedString::from(format!("{id_pfx}-ws-save-url")),
+                                                        None,
+                                                        "Save",
+                                                        ActionTone::Secondary,
+                                                        live,
+                                                    )
+                                                    .when(live, |b| {
+                                                        b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                            this.save_searxng_url(cx);
+                                                        }))
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                                    .when(peer_id.is_none() && searxng_url.is_some(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(colors::TEXT_SECONDARY())
+                                                        .child("Share SearXNG with linked devices"),
+                                                )
+                                                .child(toggle_switch(
+                                                    SharedString::from(format!("{id_pfx}-ws-share-toggle")),
+                                                    share_searxng,
+                                                    live,
+                                                    Some("Allow linked mesh devices to search through this device's SearXNG"),
+                                                    cx.listener(move |this, _ev, _w, cx| {
+                                                        let mut next = ws_for_share.clone();
+                                                        next.share_searxng = if !share_searxng { Some(true) } else { None };
+                                                        this.set_web_search(next, cx);
+                                                    }),
+                                                )),
+                                        )
+                                    })
+                            })
                     })
                     .when(cfg!(target_os = "windows"), |d| {
                         d.child(setting(
