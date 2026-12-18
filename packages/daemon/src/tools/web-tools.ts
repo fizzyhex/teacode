@@ -19,6 +19,42 @@ export interface WebSearchOptions {
 export interface WebSearchResult {
   backend: "searxng" | "donsetch";
   output: string;
+  /**
+   * The result URLs the search engine returned (the infobox's official URL
+   * and the results shown, in order): what a sandboxed session's search
+   * grants are made from. Never URLs from snippets or pages.
+   */
+  urls: string[];
+}
+
+/** The infobox's official URL and the results `formatSearxngResults` shows, in order. */
+export function pickSearxngResults(
+  data: SearxngResponse,
+  limit = 8,
+): { officialUrl: string | null; items: Array<SearxngResultItem & { cleanUrl: string }> } {
+  const box = Array.isArray(data.infoboxes) ? data.infoboxes[0] : undefined;
+  const rawOfficial = box && (box.infobox || box.content) ? box.urls?.find((u) => u.url)?.url : undefined;
+  const officialUrl = rawOfficial ? sanitizeSearchResultUrl(rawOfficial) : null;
+  const seenUrls = new Set<string>();
+  const items: Array<SearxngResultItem & { cleanUrl: string }> = [];
+  for (const r of data.results ?? []) {
+    const url = r.url ? sanitizeSearchResultUrl(r.url) : null;
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    items.push({ ...r, cleanUrl: url });
+    if (items.length >= limit) break;
+  }
+  return { officialUrl, items };
+}
+
+/** The result URLs of a donsetch search's text output: its `URL:` lines, else every http(s) URL on a line of its own. */
+export function donsetchResultUrls(output: string): string[] {
+  const urls: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const m = /^\s*(?:\[?w?\d+\]?[.)]?\s*)?(?:URL:\s*)?<?(https?:\/\/[^\s>]+)>?\s*$/i.exec(line);
+    if (m) urls.push(m[1]!);
+  }
+  return [...new Set(urls)];
 }
 
 export interface WebFetchOptions {
@@ -164,8 +200,7 @@ export function formatSearxngResults(
       const boxLines: string[] = [];
       if (box.infobox) boxLines.push(`Summary: ${box.infobox.trim()}`);
       if (box.content) boxLines.push(cleanSnippet(box.content, 400));
-      const rawOfficial = box.urls?.find((u) => u.url)?.url;
-      const officialUrl = rawOfficial ? sanitizeSearchResultUrl(rawOfficial) : null;
+      const officialUrl = pickSearxngResults(data, limit).officialUrl;
       if (officialUrl) {
         const ref = registerUrl ? `[${registerUrl(officialUrl)}] ` : "";
         boxLines.push(`URL: ${ref}${officialUrl}`);
@@ -174,15 +209,7 @@ export function formatSearxngResults(
     }
   }
 
-  const seenUrls = new Set<string>();
-  const items: Array<SearxngResultItem & { cleanUrl: string }> = [];
-  for (const r of data.results ?? []) {
-    const url = r.url ? sanitizeSearchResultUrl(r.url) : null;
-    if (!url || seenUrls.has(url)) continue;
-    seenUrls.add(url);
-    items.push({ ...r, cleanUrl: url });
-    if (items.length >= limit) break;
-  }
+  const { items } = pickSearxngResults(data, limit);
 
   if (items.length > 0) {
     const formatted = items.map((r, i) => {
@@ -244,9 +271,11 @@ function finalizeSearxngResponse(
   ) {
     throw new Error(`SearXNG returned 0 results (${data.unresponsive_engines.length} upstream engines throttled)`);
   }
+  const picked = pickSearxngResults(data, limit);
   return {
     backend: "searxng",
     output,
+    urls: [...(picked.officialUrl ? [picked.officialUrl] : []), ...picked.items.map((i) => i.cleanUrl)],
   };
 }
 
@@ -356,9 +385,11 @@ export async function executeWebSearch(opts: WebSearchOptions): Promise<WebSearc
     throw new Error(`donsetch search failed: ${errText}`);
   }
 
+  const output = res.stdout.trim() || "(no search results)";
   return {
     backend: "donsetch",
-    output: res.stdout.trim() || "(no search results)",
+    output,
+    urls: donsetchResultUrls(output),
   };
 }
 
@@ -436,7 +467,8 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
       throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);
     }
     const contentType = res.headers.get("content-type") ?? "";
-    const finalUrl = res.url || current;
+    // A pinned request's own URL names the address, not the site.
+    const finalUrl = opts.pin ? current : res.url || current;
     const raw = await res.text();
     const isHtml = contentType.toLowerCase().includes("html");
     const rawMarkdown = isHtml ? extractReadableMarkdown(raw, { url: finalUrl, maxChars: 64_000 }) : raw.trim();

@@ -15,13 +15,14 @@ itself is listed below, so you can see exactly what leaves your machine.
 | **Update check** (installed releases on Windows only; not builds from source) | `api.github.com/repos/fizzyhex/teacode/releases/latest` | A plain GET with the `User-Agent: teacode-update-check` header. No identifier, token or installed version. | Once when the daemon starts, then at most every 12 hours. |
 | **uBlock Origin Lite** for the built-in browser (desktop app, Windows) | `api.github.com/repos/uBlockOrigin/uBOL-home/releases/latest`, then the release zip from `github.com` | A plain GET through Windows' `curl.exe` (its default User-Agent). No identifier or token. | At most once a day, from when the desktop app starts. |
 | **Agent CLI version check** (for agent CLIs you installed through npm) | `registry.npmjs.org/<package>/latest` | The package name, with `User-Agent: teacode`. | When teacode lists models, at most every 6 hours per CLI. |
+| **Favicons of sites your agents open** (the icons beside web search, web fetch and browser cards, and Discord's coloured stand-ins) | The site itself: its `/favicon.ico`, else its home page and the icon that page names. Never a third-party favicon service. | A plain GET with a browser User-Agent. No identifier, token or page address. Only for sites a web search returned or an agent already opened; never an address on your own network. | Once per site, kept in `~/.teacode/favicons/` for 30 days (a site without an icon is tried again after a day). |
 
 To find out what is installed and signed in, teacode also runs the agent CLIs you
 have installed (Claude Code, Codex and so on). Those programs may contact their own
 vendors while they do; that is the vendor's software, under its own privacy terms.
 
-None of these requests carries anything about you or your work. GitHub and npm see
-your IP address, as with any download.
+None of these requests carries anything about you or your work. GitHub, npm and the
+sites whose icons are fetched see your IP address, as with any download.
 
 ## Only when you use it
 

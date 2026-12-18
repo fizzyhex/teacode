@@ -594,6 +594,21 @@ export const ToolReviewSchema = z.object({
 });
 export type ToolReview = z.infer<typeof ToolReviewSchema>;
 
+/**
+ * How a sandboxed session's site was approved: on the default list, returned by a
+ * `tc web_search` this turn ("Open sites from web results without asking"), or by a person.
+ */
+export const SiteViaSchema = z.enum(["default", "search", "person"]);
+export type SiteVia = z.infer<typeof SiteViaSchema>;
+
+/** A site a tool card names: shown as a favicon chip (`GET /favicon/<host>`). */
+export const ToolSiteSchema = z.object({
+  host: z.string(),
+  /** Sandboxed sessions only: how it was approved. */
+  via: SiteViaSchema.optional(),
+});
+export type ToolSite = z.infer<typeof ToolSiteSchema>;
+
 export const ToolRunInfoSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -635,6 +650,12 @@ export const ToolRunInfoSchema = z.object({
    * agent's own commands, a teacode shell started in the background).
    */
   canBackground: z.boolean().optional(),
+  /**
+   * The sites a web_search returned, or a web_fetch or browser call opened, in
+   * every session (favicon chips beside the card). In a sandboxed session each
+   * also says how it was approved.
+   */
+  sites: z.array(ToolSiteSchema).max(64).optional(),
 });
 export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
 
@@ -1588,11 +1609,12 @@ export const RemoteSettingsPatchSchema = z
     memory: z.boolean().optional(),
     webSearch: WebSearchSettingsSchema.optional(),
     magicImages: RemoteMagicImagesSetSchema.optional(),
+    openSearchResults: z.boolean().optional(),
   })
   .strict();
 export type RemoteSettingsPatch = z.infer<typeof RemoteSettingsPatchSchema>;
 /** The `settings.set` keys `RemoteSettingsPatchSchema` allows. */
-export const REMOTE_SETTINGS_KEYS = ["memory", "webSearch", "magicImages"] as const;
+export const REMOTE_SETTINGS_KEYS = ["memory", "webSearch", "magicImages", "openSearchResults"] as const;
 
 /** `settings.get` / `settings.updated`. */
 export const DaemonSettingsInfoSchema = z.object({
@@ -1626,6 +1648,11 @@ export const DaemonSettingsInfoSchema = z.object({
   webSearch: WebSearchSettingsSchema.optional(),
   /** Magic images (Openverse stock photo illustration). Secret never leaves the daemon. */
   magicImages: MagicImagesInfoSchema.optional(),
+  /**
+   * "Open sites from web results without asking": in a sandboxed session, the sites a
+   * `tc web_search` returned open without an ask until the turn ends. Default on; missing (an older daemon): on.
+   */
+  openSearchResults: z.boolean().optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -2397,6 +2424,7 @@ export const RpcMethods = {
     memory: z.boolean().optional(),
     webSearch: WebSearchSettingsSchema.optional(),
     magicImages: MagicImagesSetSchema.optional(),
+    openSearchResults: z.boolean().optional(),
   }),
 
   /** Register a new Openverse API key on behalf of the owner (`POST /v1/auth_tokens/register/`). */

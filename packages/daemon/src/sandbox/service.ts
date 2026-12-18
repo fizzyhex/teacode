@@ -16,6 +16,14 @@
 // a folder grant, which is what refreshes its 7-day idle clock, an expired one
 // stops at once, and a "turn" answer ends with the turn without telling the
 // worker. The cost is one local round trip per new connection to such a host.
+//
+// Search grants (owner, 2026-12-18): the hosts a `tc web_search` returned in a
+// sandboxed session open without an ask for the daemon's own fetches and
+// navigation (checkNetwork) until the turn ends, unless the owner turned "Open
+// sites from web results without asking" off. Only the search's own results
+// grant (grantSearchResults, fed by the daemon's search backend, never by the
+// agent or a fetched page), and the caller's private-network refusal (vetHost)
+// runs before any of this.
 
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -23,6 +31,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { addUntrustedGitRoots } from "../git/git.ts";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/paths.ts";
+import { readSettings } from "../storage/settings.ts";
 import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { DEFAULT_NETWORK_ALLOWLIST, DEFAULT_NETWORK_SUMMARY, onDefaultAllowlist } from "./allowlist.ts";
@@ -169,6 +178,8 @@ export interface SandboxServiceDeps {
   daemonUrl(): string | undefined;
   /** The shell commands run in: bash (Git Bash on Windows). Null: none fit. */
   shell(): string | null;
+  /** "Open sites from web results without asking" (default: settings.json's `openSearchResults`). */
+  openSearchResults?: () => boolean;
   /** Test seams. */
   availability?: () => Promise<SandboxAvailability>;
   transport?: (sessionId: string, policy: WorkerPolicy, workerEnv: Record<string, string>) => WorkerTransport;
@@ -203,6 +214,26 @@ function isInside(child: string, parent: string): boolean {
   return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep) || (process.platform !== "win32" && c.startsWith(`${p}/`));
 }
 
+/** The http(s) hosts (lower case, no trailing dot) and ports of some result URLs, in order, once each. */
+export function searchResultHosts(urls: readonly string[]): Array<{ host: string; port: number }> {
+  const out = new Map<string, { host: string; port: number }>();
+  for (const raw of urls) {
+    let u: URL;
+    try {
+      u = new URL(raw.trim());
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "https:" && u.protocol !== "http:") continue;
+    if (u.username || u.password) continue;
+    const host = u.hostname.toLowerCase().replace(/\.$/, "");
+    if (!host) continue;
+    const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    if (!out.has(`${host}:${port}`)) out.set(`${host}:${port}`, { host, port });
+  }
+  return [...out.values()];
+}
+
 export class SandboxService implements SandboxControl {
   private asker: NetworkAsker | null = null;
   private grantsDb: SandboxGrantsStore | null = null;
@@ -212,6 +243,8 @@ export class SandboxService implements SandboxControl {
   private staged: Promise<{ srtWin: string | null; runtime: StagedRuntime | null }> | null = null;
   /** sessionId -> "host:port" answered "just this turn". */
   private readonly turnGrants = new Map<string, Set<string>>();
+  /** sessionId -> "host:port" a `tc web_search` returned this turn (see the top of this file). */
+  private readonly searchGrants = new Map<string, Set<string>>();
   /** Asks waiting on a person, by "session|host|port" (one card per destination at a time). */
   private readonly pendingAsks = new Map<string, { sessionId: string; inTurn: boolean; promise: Promise<NetworkAnswer>; cancel: (reason: string) => void }>();
   private readonly python: SharedPython | null;
@@ -652,12 +685,66 @@ export class SandboxService implements SandboxControl {
    * browser, a web fetch): the same policy its commands get. The default
    * allowlist, else its folder grants, "just this turn" answers, and an ask.
    */
-  async checkNetwork(sessionId: string, host: string, port: number): Promise<{ allow: true } | { allow: false; reason: string }> {
+  async checkNetwork(
+    sessionId: string,
+    host: string,
+    port: number,
+  ): Promise<{ allow: true; via: "default" | "search" | "person" } | { allow: false; reason: string }> {
     const h = host.toLowerCase().replace(/\.$/, "");
-    if (onDefaultAllowlist(h)) return { allow: true };
+    if (onDefaultAllowlist(h)) return { allow: true, via: "default" };
     const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
-    if (!meta?.cwd || meta.cwd.trim() === "~") return { allow: false, reason: `this sandboxed session has no folder yet, so ${h} can't be approved for it` };
-    return this.handleAsk(sessionId, resolve(resolveCwd(meta.cwd)), h, port);
+    if (!meta?.cwd || meta.cwd.trim() === "~") {
+      if (this.searchGranted(sessionId, h, port)) return { allow: true, via: "search" };
+      return { allow: false, reason: `this sandboxed session has no folder yet, so ${h} can't be approved for it` };
+    }
+    const cwd = resolve(resolveCwd(meta.cwd));
+    // A person's grant first: using a folder grant keeps it alive.
+    if (this.personGranted(sessionId, cwd, h, port)) return { allow: true, via: "person" };
+    if (this.searchGranted(sessionId, h, port)) return { allow: true, via: "search" };
+    const answer = await this.handleAsk(sessionId, cwd, h, port);
+    return answer.allow ? { allow: true, via: "person" } : answer;
+  }
+
+  private personGranted(sessionId: string, cwd: string, h: string, port: number): boolean {
+    try {
+      if (this.grants().use(cwd, h, port)) return true;
+    } catch (err) {
+      this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return this.turnGrants.get(sessionId)?.has(`${h}:${port}`) === true;
+  }
+
+  /** "Open sites from web results without asking" is on (the default). */
+  openSearchResults(): boolean {
+    if (this.deps.openSearchResults) return this.deps.openSearchResults();
+    try {
+      return readSettings(this.deps.home).openSearchResults;
+    } catch {
+      return true;
+    }
+  }
+
+  private searchGranted(sessionId: string, h: string, port: number): boolean {
+    return this.openSearchResults() && this.searchGrants.get(sessionId)?.has(`${h}:${port}`) === true;
+  }
+
+  /**
+   * The result URLs a `tc web_search` of the session returned (from the
+   * daemon's search backend only): their hosts open for the rest of the turn,
+   * on the result's own port and on 80 and 443 (http to https redirects); a
+   * `www.` host also covers the bare name and the other way round. Returns
+   * the hosts granted, or none when the setting is off.
+   */
+  grantSearchResults(sessionId: string, urls: readonly string[]): string[] {
+    const hosts = searchResultHosts(urls);
+    if (hosts.length === 0 || !this.openSearchResults()) return [];
+    let set = this.searchGrants.get(sessionId);
+    if (!set) this.searchGrants.set(sessionId, (set = new Set()));
+    for (const { host, port } of hosts) {
+      const names = host.startsWith("www.") ? [host, host.slice(4)] : [host, `www.${host}`];
+      for (const n of names) for (const p of new Set([port, 80, 443])) set.add(`${n}:${p}`);
+    }
+    return [...new Set(hosts.map((x) => x.host))];
   }
 
   /**
@@ -706,6 +793,7 @@ export class SandboxService implements SandboxControl {
   onTurnEnded(sessionId: string): void {
     if (this.deps.isTurnRunning(sessionId)) return;
     this.turnGrants.delete(sessionId);
+    this.searchGrants.delete(sessionId);
     for (const pending of [...this.pendingAsks.values()]) {
       if (pending.sessionId === sessionId && pending.inTurn) pending.cancel("the turn ended before anyone answered");
     }
@@ -733,6 +821,7 @@ export class SandboxService implements SandboxControl {
     this.hosts.delete(sessionId);
     live?.host.stop();
     this.turnGrants.delete(sessionId);
+    this.searchGrants.delete(sessionId);
     for (const pending of [...this.pendingAsks.values()]) {
       if (pending.sessionId === sessionId) pending.cancel("the session's sandbox stopped");
     }
@@ -826,7 +915,7 @@ export class SandboxService implements SandboxControl {
       `- Network: ${DEFAULT_NETWORK_SUMMARY}, and teacode itself, are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
       python,
       ...tools,
-      "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only), `tc browser` is off (use web fetch), MCP servers are off, and so is teacode memory (`tc memory`). Subagents and `tc switch` take only models that run on teacode's tools.",
+      `- teacode's own tools keep to the same limits: files they open for you (\`tc tab open\`, captures, images you attach) must be in your folders, web fetches follow the same network rules (http and https only${this.openSearchResults() ? "; the sites a `tc web_search` returned open to `tc web_fetch` without asking until your turn ends" : ""}), \`tc browser\` is off (use web fetch), MCP servers are off, and so is teacode memory (\`tc memory\`). Subagents and \`tc switch\` take only models that run on teacode's tools.`,
       ...(process.platform === "win32"
         ? ["- Tools on Windows' own TLS stack (System32 curl.exe, Invoke-WebRequest, .NET) can't make HTTPS requests here: use Python, Node or Git Bash's curl."]
         : []),

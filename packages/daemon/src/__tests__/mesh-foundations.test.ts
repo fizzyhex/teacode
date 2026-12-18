@@ -339,10 +339,19 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
       appIcon: { variant: "riso-green-orange", form: "detailed" },
       memory: false,
       memoryDir: join(home, "memory"),
+      // Magic images are always described, off with their defaults until the owner turns them on.
+      magicImages: { enabled: false, hasKey: false, verified: false, licence: "any", hideSensitive: true },
+      // "Open sites from web results without asking" is on by default.
+      openSearchResults: true,
     });
     // Memory is a plain switch, saved like the rest.
     expect((await o.call<DaemonSettingsInfo>("settings.set", { memory: true })).memory).toBe(true);
     expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8")).memory).toBe(true);
+    // So is opening search results; only "off" is written down.
+    expect((await o.call<DaemonSettingsInfo>("settings.set", { openSearchResults: false })).openSearchResults).toBe(false);
+    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8")).openSearchResults).toBe(false);
+    expect((await o.call<DaemonSettingsInfo>("settings.set", { openSearchResults: true })).openSearchResults).toBe(true);
+    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8")).openSearchResults).toBeUndefined();
 
     const set = await o.call<DaemonSettingsInfo>("settings.set", {
       availableToDevices: true,

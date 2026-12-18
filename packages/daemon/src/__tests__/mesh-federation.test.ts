@@ -1089,12 +1089,14 @@ describe("settings on a linked device", () => {
         memory: true,
         webSearch: { backend: "searxng", searxngUrl: "http://127.0.0.1:8888" },
         magicImages: { enabled: true, licence: "cc0", hideSensitive: false },
+        openSearchResults: false,
       },
     });
     expect(info).toMatchObject({
       memory: true,
       webSearch: { backend: "searxng", searxngUrl: "http://127.0.0.1:8888" },
       magicImages: { enabled: true, licence: "cc0", hideSensitive: false },
+      openSearchResults: false,
     });
     await seen;
     const onBeta = await b.owner.call<DaemonSettingsInfo>("settings.get");

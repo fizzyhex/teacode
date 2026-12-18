@@ -760,6 +760,28 @@ export class DaemonRpcServer implements UiCommandRouter {
       });
     }
 
+    // A site's favicon for the chips beside web cards (tools/favicons.ts): fetched by the
+    // daemon from the site itself, only for sites a card named. Any signed-in client.
+    if (url.pathname.startsWith("/favicon/")) {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+      }
+      if (!this.principalForToken(bearerToken(req), gateway)) {
+        return new Response("Sign in to see this icon.", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+      }
+      let host: string;
+      try {
+        host = decodeURIComponent(url.pathname.slice("/favicon/".length));
+      } catch {
+        return notFound();
+      }
+      const png = await this.engine.favicons.icon(host).catch(() => null);
+      if (!png) return new Response("No icon.", { status: 404, headers: { "Cache-Control": "no-store" } });
+      return new Response(req.method === "HEAD" ? null : png, {
+        headers: { "Content-Type": "image/png", "Cache-Control": "private, max-age=86400" },
+      });
+    }
+
     if (url.pathname.startsWith("/files/")) {
       // A linked device's session (`/files/@<device>/<id>/<ref>`, the id
       // URL-encoded or not): that device's transcript names the file and its
@@ -2197,8 +2219,10 @@ export class DaemonRpcServer implements UiCommandRouter {
           memory?: boolean;
           webSearch?: WebSearchSettings;
           magicImages?: MagicImagesSettings;
+          openSearchResults?: boolean;
         } = {};
         if (typeof params.memory === "boolean") patch.memory = params.memory;
+        if (typeof params.openSearchResults === "boolean") patch.openSearchResults = params.openSearchResults;
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);

@@ -6,6 +6,8 @@ export interface CachedSearch {
   output: string;
   backend: string;
   cachedAt: number;
+  /** The result URLs the search engine returned (WebSearchResult.urls). */
+  urls?: string[];
 }
 
 export interface CachedPage {
@@ -144,7 +146,7 @@ export class WebEvidenceStore {
   }
 
   /** Look up a cached search result if still fresh. */
-  getCachedSearch(sessionId: string, query: string, limit: number, now = Date.now()): { output: string; backend: string } | null {
+  getCachedSearch(sessionId: string, query: string, limit: number, now = Date.now()): { output: string; backend: string; urls: string[] } | null {
     const ev = this.sessions.get(sessionId);
     if (!ev) return null;
     const hit = ev.searches.get(normalizeQueryKey(query, limit));
@@ -152,12 +154,13 @@ export class WebEvidenceStore {
     return {
       backend: `${hit.backend} (cached)`,
       output: `[cached ${formatCacheAge(hit.cachedAt, now)}]\n\n${hit.output}`,
+      urls: hit.urls ?? [],
     };
   }
 
-  putSearch(sessionId: string, query: string, limit: number, output: string, backend: string, now = Date.now()): void {
+  putSearch(sessionId: string, query: string, limit: number, output: string, backend: string, now = Date.now(), urls: string[] = []): void {
     const ev = this.getOrCreate(sessionId);
-    ev.searches.set(normalizeQueryKey(query, limit), { query, limit, output, backend, cachedAt: now });
+    ev.searches.set(normalizeQueryKey(query, limit), { query, limit, output, backend, cachedAt: now, urls });
     this.recordToolOutputUrls(sessionId, output);
   }
 

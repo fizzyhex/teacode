@@ -71,6 +71,12 @@ export interface DaemonSettings {
   /** Magic images (Openverse stock photos). Secret stays in settings.json (0600) and is never sent to clients. */
   magicImages?: MagicImagesSettings;
   /**
+   * "Open sites from web results without asking" (Devices -> This device): in a sandboxed
+   * session, the sites a `tc web_search` returned open without an ask until the turn ends
+   * (sandbox/service.ts). On by default; kept as `openSearchResults: false` when off.
+   */
+  openSearchResults: boolean;
+  /**
    * The Discord bot (`discord.configure`). The token stays in this file (0600): it is
    * never sent to clients and never put in an agent's environment.
    */
@@ -358,6 +364,7 @@ export function readSettings(home: string): DaemonSettings {
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
     memory: raw.memory === true,
+    openSearchResults: raw.openSearchResults !== false,
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
     ...(webSearch ? { webSearch } : {}),
     ...(magicImages ? { magicImages } : {}),
@@ -422,6 +429,8 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
     if (cleaned) next.webSearch = cleaned;
     else delete next.webSearch;
   }
+  // On is the default: only "off" is written down.
+  if (patch.openSearchResults === true) delete next.openSearchResults;
   if (patch.magicImages !== undefined) {
     const cleaned = parseMagicImages(patch.magicImages);
     if (cleaned) next.magicImages = cleaned;
@@ -502,6 +511,7 @@ export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = 
         }
       : {}),
     memory: s.memory,
+    openSearchResults: s.openSearchResults,
     ...(extra.memoryDir ? { memoryDir: extra.memoryDir } : {}),
     ...(s.webSearch ? { webSearch: s.webSearch as WebSearchSettingsInfo } : {}),
     magicImages: {

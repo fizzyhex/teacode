@@ -126,6 +126,8 @@ import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch, type SearxngResponse } from "../tools/web-tools.ts";
 import { WebEvidenceStore } from "../tools/web-evidence.ts";
+import { FaviconService, urlHost } from "../tools/favicons.ts";
+import { searchResultHosts } from "../sandbox/service.ts";
 import { executeReadFile } from "../tools/file-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
 import {
@@ -155,7 +157,7 @@ import { Approvals } from "../approvals/approvals.ts";
 import { chooseBrowserBackend } from "../browser/backend.ts";
 import { defaultHeadlessBrowsers, type HeadlessBrowsers } from "../browser/headless.ts";
 import { AnthropicGateway } from "../approvals/anthropic-gateway.ts";
-import type { ApprovalsConfig } from "@teacode/protocol";
+import type { ApprovalsConfig, SiteVia, ToolSite } from "@teacode/protocol";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
@@ -362,6 +364,8 @@ export class SessionEngine {
   readonly memory: MemoryService;
   /** Per-device Openverse client for `![caption](✨words)` magic images. */
   readonly magicImages: OpenverseClient;
+  /** Favicons of the sites tool cards name (tools/favicons.ts), for the apps' chips and Discord's stand-ins. */
+  readonly favicons: FaviconService;
   private readonly resolvingMagicPaths = new Set<string>();
   readonly shells: ShellManager;
   /** Sandboxed sessions (sandbox/): their workers, network grants and kept write grants. */
@@ -500,6 +504,7 @@ export class SessionEngine {
       memory?: MemoryService;
       /** Override Openverse client for tests. */
       magicImages?: OpenverseClient;
+      favicons?: FaviconService;
       /** The headless browsers (tests: a fake launcher). */
       headless?: HeadlessBrowsers;
     } = {},
@@ -509,6 +514,7 @@ export class SessionEngine {
     this.memory =
       opts.memory ?? new MemoryService({ home: teacodeHome(), sessionsRoot: () => absoluteSessionsRoot(defaultSessionsRoot()) });
     this.magicImages = opts.magicImages ?? new OpenverseClient({ home: teacodeHome() });
+    this.favicons = opts.favicons ?? new FaviconService({ dir: join(teacodeHome(), "favicons"), resolve: (h) => this.sandboxResolver(h) });
     this.store.setSectionTransform((sessionId, content, transformOpts) =>
       this.resolveSectionMagicImages(sessionId, content, transformOpts.subagentId),
     );
@@ -939,16 +945,29 @@ export class SessionEngine {
    * allowlist, folder and turn grants, else a person is asked).
    */
   async sandboxUrlRefusal(sessionId: string, url: string, opts: { allowBlank: boolean; force?: boolean }): Promise<string | null> {
-    if (!opts.force && !(await this.sandbox.isSandboxed(sessionId))) return null;
+    return (await this.sandboxUrlCheck(sessionId, url, opts)).refusal;
+  }
+
+  /**
+   * sandboxUrlRefusal, and when it may load: how its host was approved (the
+   * default list, a search's results, or a person). No `via`: not sandboxed, or a blank page.
+   */
+  async sandboxUrlCheck(
+    sessionId: string,
+    url: string,
+    opts: { allowBlank: boolean; force?: boolean },
+  ): Promise<{ refusal: string | null; via?: SiteVia }> {
+    if (!opts.force && !(await this.sandbox.isSandboxed(sessionId))) return { refusal: null };
     const verdict = classifySandboxUrl(url, { allowBlank: opts.allowBlank });
-    if (!verdict.ok) return verdict.reason;
-    if (verdict.blank) return null;
-    // A name that resolves to this machine or a private network is refused before anyone is asked.
+    if (!verdict.ok) return { refusal: verdict.reason };
+    if (verdict.blank) return { refusal: null };
+    // A name that resolves to this machine or a private network is refused before anyone is
+    // asked, and before any grant counts (a search can return such a name too).
     // (Web fetches also connect to the vetted address itself: runWebFetch's `pin`.)
     const vetted = await vetHost(verdict.host, this.sandboxResolver);
-    if (!vetted.ok) return `Not opened: ${vetted.reason}`;
+    if (!vetted.ok) return { refusal: `Not opened: ${vetted.reason}` };
     const answer = await this.sandbox.checkNetwork(sessionId, verdict.host, verdict.port);
-    return answer.allow ? null : `Not opened: ${answer.reason}.`;
+    return answer.allow ? { refusal: null, via: answer.via } : { refusal: `Not opened: ${answer.reason}.` };
   }
 
   /** Why a sandboxed session can't hand work to `model`; null when it can (or the session isn't sandboxed). */
@@ -979,6 +998,8 @@ export class SessionEngine {
     sizeBytes?: number;
     output?: string;
     memoryUndo?: ToolRunInfo["memoryUndo"];
+    /** The sites the call opened or a search returned (favicon chips; see ToolRunInfo.sites). */
+    sites?: ToolSite[];
   }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string; note?: string }> {
     await this.closeStepText(opts.sessionId, opts.subagentId);
     const id = `tc-${randomUUID().slice(0, 8)}`;
@@ -1049,7 +1070,10 @@ export class SessionEngine {
       startedAt: now,
       finishedAt: now,
       ...(opts.memoryUndo ? { memoryUndo: opts.memoryUndo } : {}),
+      ...(opts.sites?.length ? { sites: opts.sites } : {}),
     };
+    // Their icons are fetched now (only ever for sites a card names), for the chips and Discord.
+    if (opts.sites?.length) this.favicons.allow(opts.sites.map((s) => s.host));
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
     this.emit({ type: "tool.finished", sessionId: opts.sessionId, tool: info, subagentId: opts.subagentId });
@@ -1513,6 +1537,7 @@ export class SessionEngine {
           status: "completed",
           detail: cached.backend,
           output: cached.output,
+          sites: await this.searchSites(opts.sessionId, cached.urls),
         });
         return { output: cached.output, backend: cached.backend };
       }
@@ -1532,7 +1557,7 @@ export class SessionEngine {
         peerSearch,
         registerUrl: (u) => this.webEvidence.registerUrl(opts.sessionId, u),
       });
-      this.webEvidence.putSearch(opts.sessionId, query, limit, res.output, res.backend);
+      this.webEvidence.putSearch(opts.sessionId, query, limit, res.output, res.backend, Date.now(), res.urls);
       await this.reportCliToolEvent({
         sessionId: opts.sessionId,
         subagentId: opts.subagentId,
@@ -1542,6 +1567,7 @@ export class SessionEngine {
         status: "completed",
         detail: res.backend,
         output: res.output,
+        sites: await this.searchSites(opts.sessionId, res.urls),
       });
       return { output: res.output, backend: res.backend };
     } catch (err) {
@@ -1558,6 +1584,18 @@ export class SessionEngine {
       });
       return { output: msg, isError: true };
     }
+  }
+
+  /**
+   * A search's result hosts as chips. In a sandboxed session they are also its
+   * search grants for the rest of the turn ("Open sites from web results
+   * without asking"): only here, from the daemon's own search backend's results.
+   */
+  private async searchSites(sessionId: string, urls: readonly string[]): Promise<ToolSite[]> {
+    const hosts = [...new Set(searchResultHosts(urls).map((h) => h.host))];
+    if (!(await this.sandbox.isSandboxed(sessionId))) return hosts.map((host) => ({ host }));
+    const granted = new Set(this.sandbox.grantSearchResults(sessionId, urls));
+    return hosts.map((host) => (granted.has(host) ? { host, via: "search" as const } : { host }));
   }
 
   async runWebFetch(opts: {
@@ -1580,8 +1618,16 @@ export class SessionEngine {
       targetUrl = resolvedRef;
     }
 
-    const refusedUrl = await this.sandboxUrlRefusal(opts.sessionId, targetUrl, { allowBlank: false, force: opts.sandboxed });
-    if (refusedUrl) return { output: refusedUrl, isError: true, statusCode: 403 };
+    const firstCheck = await this.sandboxUrlCheck(opts.sessionId, targetUrl, { allowBlank: false, force: opts.sandboxed });
+    if (firstCheck.refusal) return { output: firstCheck.refusal, isError: true, statusCode: 403 };
+    // The site it ends up on (redirects included) and how that was approved, for the card's chip.
+    let lastHost = urlHost(targetUrl);
+    let lastVia = firstCheck.via;
+    const siteOf = (finalUrl?: string): ToolSite[] => {
+      const host = (finalUrl && urlHost(finalUrl)) || lastHost;
+      if (!host) return [];
+      return [lastVia && host === lastHost ? { host, via: lastVia } : { host }];
+    };
 
     let title = targetUrl;
     try {
@@ -1603,6 +1649,7 @@ export class SessionEngine {
         status: "completed",
         detail: opts.focus ? `${cached.backend} (${opts.focus})` : cached.backend,
         output: cached.output,
+        sites: siteOf(),
       });
       return { output: cached.output, backend: cached.backend };
     }
@@ -1614,7 +1661,14 @@ export class SessionEngine {
         focus: opts.focus,
         ...(sandboxed
           ? {
-              checkUrl: (next: string) => this.sandboxUrlRefusal(opts.sessionId, next, { allowBlank: false, force: true }),
+              checkUrl: async (next: string) => {
+                const check = await this.sandboxUrlCheck(opts.sessionId, next, { allowBlank: false, force: true });
+                if (!check.refusal) {
+                  lastHost = urlHost(next);
+                  lastVia = check.via;
+                }
+                return check.refusal;
+              },
               // Each hop connects to the address it was vetted at (no DNS rebinding in between).
               pin: (host: string) => vetHost(host, this.sandboxResolver),
             }
@@ -1631,6 +1685,7 @@ export class SessionEngine {
         status: "completed",
         detail: opts.focus ? `${res.backend} (${opts.focus})` : res.backend,
         output: res.output,
+        sites: siteOf(res.url),
       });
       return { output: res.output, backend: res.backend };
     } catch (err) {
@@ -6073,12 +6128,15 @@ export class SessionEngine {
             ? `browser capture${mediaKind === "video" ? " (video)" : ""}`
             : `browser ${opts.action}`;
 
+    // The page it opened, as a chip (a sandboxed session has no browser, so no approval to mark).
+    const pageHost = (opts.action === "new" || opts.action === "page") && typeof resObj.url === "string" ? urlHost(resObj.url) : null;
     const reported = await this.reportCliToolEvent({
       sessionId: opts.sessionId,
       subagentId: opts.subagentId,
       parentToolId: opts.parentToolId,
       tool: "browser",
       title: titleSummary,
+      ...(pageHost ? { sites: [{ host: pageHost }] } : {}),
       status: "completed",
       path: mediaPath,
       imagePath: mediaKind === "image" ? mediaPath : undefined,
