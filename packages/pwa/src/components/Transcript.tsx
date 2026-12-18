@@ -43,6 +43,7 @@ import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFo
 import { groupReplies, sectionByline, type ReplyGroup } from "../lib/section-author.ts";
 import { ReplyCard, type ReplyPart } from "./ReplyCard.tsx";
 import { AskCard } from "./AskCard.tsx";
+import { SiteChips } from "./SiteChips.tsx";
 import { TipNote } from "./TipNote.tsx";
 import { shownDeviceTip } from "../state/tips.ts";
 import { Icon, type IconName } from "./Icon.tsx";
@@ -554,6 +555,8 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
 
         {hasDetails && <Icon name="caret-down" class="tool-chevron icon-xs" />}
       </button>
+
+      <SiteChips tool={tool} />
 
       {expanded && hasDetails && (
         <div class="tool-details">

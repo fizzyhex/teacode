@@ -81,6 +81,8 @@ export type {
   SubagentStatus,
   TipInfo,
   ToolRunInfo,
+  ToolSite,
+  SiteVia,
   ToolRunStatus,
   TurnInfo,
   TurnPerf,

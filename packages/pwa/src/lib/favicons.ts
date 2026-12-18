@@ -1,0 +1,82 @@
+// Favicon chips beside web_search, web_fetch and browser cards (owner,
+// 2026-12-18). The daemon fetches each icon from the site itself and serves it
+// at `GET /favicon/<host>` (the CSP allows images from 'self', blob: and data:
+// only, and a third-party favicon service would learn every site agents open);
+// it comes as a blob URL here. A missing icon is a letter tile.
+
+import type { ToolRunInfo, ToolSite } from "./protocol.ts";
+import { resolveDaemonEndpoints } from "./routing.ts";
+
+/** Chips shown before the rest become "+N". */
+export const MAX_SITE_CHIPS = 8;
+
+const WEB_TOOLS = new Set(["web_search", "web_fetch", "browser"]);
+
+/** The chips a card shows: its sites, for the web tools only. */
+export function toolSites(tool: Pick<ToolRunInfo, "tool" | "sites">): ToolSite[] {
+  return WEB_TOOLS.has(tool.tool) ? (tool.sites ?? []) : [];
+}
+
+/** How a host reads on its chip: without `www.`. */
+export function siteLabel(host: string): string {
+  return host.replace(/^www\./, "");
+}
+
+/** The letter on a site's tile when it has no icon. */
+export function siteLetter(host: string): string {
+  const label = siteLabel(host);
+  return (label.match(/[a-z0-9]/i)?.[0] ?? "?").toUpperCase();
+}
+
+/** A tile colour for a host, stable per host (hue from its name). */
+export function siteTileHue(host: string): number {
+  let h = 0;
+  for (const ch of siteLabel(host)) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return h;
+}
+
+/** How a sandboxed session's site was approved, as its chip says it. */
+export function viaLabel(via: ToolSite["via"]): string | null {
+  switch (via) {
+    case "search":
+      return "from search";
+    case "person":
+      return "approved by a person";
+    case "default":
+      return "on the default list";
+    default:
+      return null;
+  }
+}
+
+/** The line before a card's chips. */
+export function chipsCaption(tool: Pick<ToolRunInfo, "tool" | "sites">): string {
+  const sites = toolSites(tool);
+  if (tool.tool === "web_search") return sites.some((s) => s.via === "search") ? "Opened for this turn:" : "Results from:";
+  return tool.tool === "browser" ? "Opened:" : "Read from:";
+}
+
+const cache = new Map<string, string | null>();
+const inflight = new Map<string, Promise<string | null>>();
+
+/** The icon's blob URL, or null when the daemon has none. Cached for the page's life. */
+export function fetchFavicon(host: string, token: string): Promise<string | null> {
+  if (cache.has(host)) return Promise.resolve(cache.get(host)!);
+  const pending = inflight.get(host);
+  if (pending) return pending;
+  const p = (async () => {
+    try {
+      const { httpBase } = resolveDaemonEndpoints();
+      const res = await fetch(`${httpBase}/favicon/${encodeURIComponent(host)}`, { headers: { Authorization: `Bearer ${token}` } });
+      const url = res.ok ? URL.createObjectURL(await res.blob()) : null;
+      cache.set(host, url);
+      return url;
+    } catch {
+      return null;
+    } finally {
+      inflight.delete(host);
+    }
+  })();
+  inflight.set(host, p);
+  return p;
+}

@@ -16,6 +16,7 @@ import {
   setAvailableToDevices,
   setMagicImages,
   setMemory,
+  setOpenSearchResults,
   setRemoteSettings,
   setWebSearch,
 } from "../state/store.ts";
@@ -160,6 +161,12 @@ export function DeviceSettingsGroups({
   // Every change goes to the device being configured: here, or over the mesh.
   const changeMemory = (on: boolean) =>
     remote ? void setRemoteSettings(remote.id, { memory: on }, { ...settings, memory: on }) : void setMemory(on);
+  // On unless turned off (an older daemon that doesn't say: on, as it never asked differently).
+  const openResults = settings.openSearchResults !== false;
+  const changeOpenResults = (on: boolean) =>
+    remote
+      ? void setRemoteSettings(remote.id, { openSearchResults: on }, { ...settings, openSearchResults: on })
+      : void setOpenSearchResults(on);
   const changeWebSearch = (next: WebSearch) =>
     remote ? void setRemoteSettings(remote.id, { webSearch: next }, { ...settings, webSearch: next }) : void setWebSearch(next);
   const changeMagic = (patch: MagicPatch) => {
@@ -245,6 +252,20 @@ export function DeviceSettingsGroups({
                     />
                   )}
                 </>
+              )}
+              {backend !== "none" && (settings.openSearchResults !== undefined || !remote) && (
+                <SettingRow
+                  nested
+                  title="Open sites from web results without asking"
+                  sub="Sandboxed sessions open the sites a search found, until the turn ends."
+                  control={
+                    <Switch
+                      on={openResults}
+                      label="Open sites from web results without asking"
+                      onToggle={() => changeOpenResults(!openResults)}
+                    />
+                  }
+                />
               )}
             </SettingRow>
           )}

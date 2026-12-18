@@ -1679,6 +1679,91 @@ button:disabled {
   transition: background var(--dur-fast) var(--ease-out);
 }
 
+/* Favicon chips: the sites a web card searched or opened (SiteChips.tsx). */
+.site-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 0 10px 8px 32px;
+  font-size: 12px;
+}
+
+.site-chips-caption {
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.site-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  max-width: 220px;
+  padding: 0 8px 0 4px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+}
+
+.site-chip-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  image-rendering: auto;
+}
+
+.site-chip-letter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.site-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.site-chip-via {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* How a sandboxed session's site was approved: a coloured ring. */
+.site-chip-search {
+  border-color: color-mix(in srgb, var(--accent-blue) 45%, transparent);
+}
+
+.site-chip-person {
+  border-color: color-mix(in srgb, var(--accent-green) 45%, transparent);
+}
+
+.site-chip-default {
+  border-color: color-mix(in srgb, var(--text-muted) 60%, transparent);
+}
+
+.site-chip-more {
+  padding: 0 8px;
+  color: var(--text-muted);
+}
+
+/* Narrow screens: the domain is the chip's tooltip. */
+@media (max-width: 480px) {
+  .site-chip-name,
+  .site-chip-via {
+    display: none;
+  }
+  .site-chip {
+    padding: 0 3px;
+  }
+}
+
 .tool-summary:disabled {
   opacity: 1;
 }

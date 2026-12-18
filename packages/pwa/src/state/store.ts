@@ -1393,6 +1393,20 @@ export async function setMemory(enabled: boolean): Promise<void> {
   }
 }
 
+/** "Open sites from web results without asking" on this device. */
+export async function setOpenSearchResults(on: boolean): Promise<void> {
+  const before = daemonSettings.value;
+  daemonSettings.value = { ...before, openSearchResults: on };
+  if (isDemoMesh()) return;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { openSearchResults: on });
+    if (res) daemonSettings.value = res;
+  } catch (err) {
+    daemonSettings.value = before;
+    if (!isNotImplementedError(err)) showToast(err instanceof Error ? err.message : "Could not update setting.");
+  }
+}
+
 export async function setWebSearch(webSearch: NonNullable<DaemonSettingsInfo["webSearch"]>): Promise<void> {
   const before = daemonSettings.value;
   daemonSettings.value = { ...before, webSearch };

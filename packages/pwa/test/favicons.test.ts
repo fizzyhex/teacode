@@ -1,0 +1,36 @@
+import { describe, expect, test } from "bun:test";
+import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel } from "../src/lib/favicons.ts";
+
+describe("favicon chips", () => {
+  const sites = [{ host: "www.bbc.co.uk", via: "search" as const }, { host: "tamarcrossings.org.uk" }];
+
+  test("only web_search, web_fetch and browser cards have chips", () => {
+    expect(toolSites({ tool: "web_search", sites })).toHaveLength(2);
+    expect(toolSites({ tool: "web_fetch", sites })).toHaveLength(2);
+    expect(toolSites({ tool: "browser", sites })).toHaveLength(2);
+    expect(toolSites({ tool: "bash", sites })).toEqual([]);
+    expect(toolSites({ tool: "web_fetch" })).toEqual([]);
+  });
+
+  test("captions: a sandboxed search's results are opened for the turn; an owner's are just results", () => {
+    expect(chipsCaption({ tool: "web_search", sites })).toBe("Opened for this turn:");
+    expect(chipsCaption({ tool: "web_search", sites: [{ host: "a.example" }] })).toBe("Results from:");
+    expect(chipsCaption({ tool: "web_fetch", sites })).toBe("Read from:");
+    expect(chipsCaption({ tool: "browser", sites })).toBe("Opened:");
+  });
+
+  test("how each site was approved", () => {
+    expect(viaLabel("search")).toBe("from search");
+    expect(viaLabel("person")).toBe("approved by a person");
+    expect(viaLabel("default")).toBe("on the default list");
+    expect(viaLabel(undefined)).toBeNull();
+  });
+
+  test("labels and letter tiles", () => {
+    expect(siteLabel("www.bbc.co.uk")).toBe("bbc.co.uk");
+    expect(siteLetter("www.bbc.co.uk")).toBe("B");
+    expect(siteLetter("-.example")).toBe("E");
+    expect(siteTileHue("bbc.co.uk")).toBe(siteTileHue("www.bbc.co.uk"));
+    expect(siteTileHue("a.example")).toBeGreaterThanOrEqual(0);
+  });
+});
