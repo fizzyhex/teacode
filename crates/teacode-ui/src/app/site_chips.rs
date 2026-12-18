@@ -1,7 +1,8 @@
 //! Favicon chips under web_search, web_fetch and browser cards (owner,
 //! 2026-12-18), as in the PWA (`packages/pwa/src/components/SiteChips.tsx`).
 //! The daemon fetches each site's icon from the site itself and serves it at
-//! `GET /favicon/<host>`; each is fetched once, in the background, and kept for
+//! `GET /favicon/<host>` (a linked device's session's sites at
+//! `/favicon/@<device>/<host>`, which the daemon gets from that device); each is fetched once, in the background, and kept for
 //! the window's life. A missing icon is a letter tile, and an icon that is
 //! mostly dark on a transparent background (`X-Teacode-Icon-Backing: light`)
 //! sits on a small light square. In a sandboxed session
@@ -99,23 +100,33 @@ pub(super) fn wants_backing(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| k == "x-teacode-icon-backing" && v.eq_ignore_ascii_case("light"))
 }
 
-/// The host's icon (and whether it wants a light backing) when it's here; starts fetching it the first time it's asked about.
-fn icon_for(host: &str) -> Option<(Arc<gpui::Image>, bool)> {
+/// Where a card's site's icon comes from: `/favicon/<host>`, or for a linked
+/// device's session (`@<device>/<id>`) `/favicon/@<device>/<host>`, which the
+/// daemon gets from that device over the mesh link. The same as the PWA's.
+pub(super) fn favicon_path(host: &str, session_id: &str) -> String {
+    match session_id.strip_prefix('@').and_then(|rest| rest.split_once('/')).map(|(device, _)| device).filter(|d| !d.is_empty()) {
+        Some(device) => format!("/favicon/{}", encode(&format!("@{device}/{host}"))),
+        None => format!("/favicon/{}", encode(host)),
+    }
+}
+
+/// The icon at `path` (and whether it wants a light backing) when it's here; starts fetching it the first time it's asked about.
+fn icon_for(path: &str) -> Option<(Arc<gpui::Image>, bool)> {
     let mut map = icons().lock().unwrap_or_else(|e| e.into_inner());
-    match map.get(host) {
+    match map.get(path) {
         Some(Icon16::Ready(img, backing)) => return Some((img.clone(), *backing)),
         Some(Icon16::Loading) => return None,
         Some(Icon16::Missing(at)) if at.elapsed() < RETRY_AFTER => return None,
         _ => {}
     }
-    map.insert(host.to_string(), Icon16::Loading);
-    let host = host.to_string();
+    map.insert(path.to_string(), Icon16::Loading);
+    let path = path.to_string();
     std::thread::spawn(move || {
-        let got = super::session_files::daemon_get_with_headers(&format!("/favicon/{}", encode(&host)))
+        let got = super::session_files::daemon_get_with_headers(&path)
             .filter(|(b, _)| b.starts_with(b"\x89PNG"))
             .map(|(b, headers)| Icon16::Ready(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, b)), wants_backing(&headers)));
         let mut map = icons().lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(host, got.unwrap_or_else(|| Icon16::Missing(Instant::now())));
+        map.insert(path, got.unwrap_or_else(|| Icon16::Missing(Instant::now())));
         CHANGED.store(true, Ordering::Release);
     });
     None
@@ -125,7 +136,7 @@ fn hsl(h: u32, s: f32, l: f32) -> gpui::Hsla {
     gpui::hsla(h as f32 / 360.0, s, l, 1.0)
 }
 
-fn site_chip(site: &ToolSite, show_via: bool) -> AnyElement {
+fn site_chip(site: &ToolSite, show_via: bool, session_id: &str) -> AnyElement {
     let via = via_label(site);
     let ring = match site.via.as_deref() {
         Some("search") => tint(colors::ACCENT_BLUE(), 0.45),
@@ -133,7 +144,7 @@ fn site_chip(site: &ToolSite, show_via: bool) -> AnyElement {
         Some("default") => tint(colors::TEXT_MUTED(), 0.6),
         _ => colors::BORDER_SUBTLE(),
     };
-    let icon_el: AnyElement = match icon_for(&site.host) {
+    let icon_el: AnyElement = match icon_for(&favicon_path(&site.host, session_id)) {
         // A dark icon on a transparent background would vanish on the chip: a light square behind it.
         Some((image, true)) => div()
             .size(px(14.0))
@@ -199,7 +210,7 @@ pub(super) fn render_site_chips(t: &ToolRunInfo) -> Option<AnyElement> {
             .items_center()
             .gap(px(5.0))
             .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(chips_caption(t)))
-            .children(sites.iter().take(MAX_SITE_CHIPS).map(|s| site_chip(s, show_via)))
+            .children(sites.iter().take(MAX_SITE_CHIPS).map(|s| site_chip(s, show_via, &t.session_id)))
             .when(more > 0, |d| {
                 let rest = sites[MAX_SITE_CHIPS..].iter().map(|s| s.host.as_str()).collect::<Vec<_>>().join(", ");
                 d.child(
@@ -251,6 +262,12 @@ mod tests {
         }))
         .unwrap();
         assert!(tool_sites(&old).is_empty());
+    }
+
+    #[test]
+    fn a_linked_devices_session_gets_its_icons_from_that_device() {
+        assert_eq!(favicon_path("github.com", "s1"), "/favicon/github.com");
+        assert_eq!(favicon_path("github.com", "@dev-coi-sim/s1"), "/favicon/%40dev-coi-sim%2Fgithub.com");
     }
 
     #[test]

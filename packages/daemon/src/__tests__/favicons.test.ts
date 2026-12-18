@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodePng, needsLightBacking } from "../discord/emoji/standins.ts";
 import type { HostResolver } from "../sandbox/limits.ts";
-import { decodeDib, drawIcon, encodePng, FaviconService, iconLinks, isFaviconHost } from "../tools/favicons.ts";
+import { decodeDib, drawIcon, encodePng, FaviconService, faviconPeerRequest, iconLinks, isFaviconHost } from "../tools/favicons.ts";
 
 const root = mkdtempSync(join(tmpdir(), "teacode-favicons-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -161,5 +161,44 @@ describe("light backing", () => {
     delete meta.backing;
     writeFileSync(join(dir, "dark.example.json"), JSON.stringify(meta));
     expect((await service(dir, {}).iconInfo("dark.example"))?.backing).toBe(true);
+  });
+});
+
+describe("a linked device's sites", () => {
+  test("from that device, kept here; never fetched from the site by this daemon", async () => {
+    const dir = join(root, "peer");
+    const seen: string[] = [];
+    let now = 1_000;
+    const svc = new FaviconService({
+      dir,
+      resolve: publicResolver,
+      now: () => now,
+      fetch: async (url) => {
+        seen.push(url);
+        return new Response("nope", { status: 404 });
+      },
+    });
+    const asked: string[] = [];
+    const peer = async (host: string) => (asked.push(host), discPng([24, 23, 23]));
+    const got = await svc.fromPeer("dark.example", peer);
+    expect(got?.backing).toBe(true);
+    expect(asked).toEqual(["dark.example"]);
+    // Fresh: the copy here, the device isn't asked again.
+    expect(await svc.fromPeer("dark.example", peer)).not.toBeNull();
+    expect(asked).toHaveLength(1);
+    // Stale and the device unreachable: the old copy, and still no fetch from the site.
+    now += 31 * 24 * 60 * 60 * 1000;
+    expect(await svc.fromPeer("dark.example", async () => null)).not.toBeNull();
+    // Not a PNG from the device: nothing kept.
+    expect(await svc.fromPeer("other.example", async () => new TextEncoder().encode("<html>"))).toBeNull();
+    expect(seen).toEqual([]);
+  });
+
+  test("the route's device form", () => {
+    expect(faviconPeerRequest("github.com")).toBeNull();
+    expect(faviconPeerRequest("@dev-coi-sim/GitHub.com")).toEqual({ deviceId: "dev-coi-sim", host: "github.com" });
+    expect(faviconPeerRequest("@dev/a/b")).toBe("bad");
+    expect(faviconPeerRequest("@/github.com")).toBe("bad");
+    expect(faviconPeerRequest("@dev/..")).toBe("bad");
   });
 });

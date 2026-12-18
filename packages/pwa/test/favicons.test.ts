@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel, wantsBacking } from "../src/lib/favicons.ts";
+import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel, wantsBacking, faviconPath } from "../src/lib/favicons.ts";
 
 describe("favicon chips", () => {
   const sites = [{ host: "www.bbc.co.uk", via: "search" as const }, { host: "tamarcrossings.org.uk" }];
@@ -34,6 +34,12 @@ describe("favicon chips", () => {
     expect(siteLetter("-.example")).toBe("E");
     expect(siteTileHue("bbc.co.uk")).toBe(siteTileHue("www.bbc.co.uk"));
     expect(siteTileHue("a.example")).toBeGreaterThanOrEqual(0);
+  });
+
+  test("a linked device's session's icons come from that device, through this daemon", () => {
+    expect(faviconPath("github.com", "s1")).toBe("/favicon/github.com");
+    expect(faviconPath("github.com")).toBe("/favicon/github.com");
+    expect(faviconPath("github.com", "@dev-coi-sim/s1")).toBe(`/favicon/${encodeURIComponent("@dev-coi-sim/github.com")}`);
   });
 
   test("a light backing only when the daemon asks for one", () => {

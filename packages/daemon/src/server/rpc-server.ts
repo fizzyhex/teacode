@@ -61,7 +61,7 @@ import {
   type MagicImagesSettings,
   type WebSearchSettings,
 } from "../storage/settings.ts";
-import { BACKING_HEADER } from "../tools/favicons.ts";
+import { BACKING_HEADER, faviconPeerRequest, type FaviconIcon } from "../tools/favicons.ts";
 import { fetchSearxngJson, resolveSearxngUrl } from "../tools/web-tools.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize, levelAtLeast, preauthAllowed, ruleFor } from "../auth/authorization.ts";
@@ -763,20 +763,34 @@ export class DaemonRpcServer implements UiCommandRouter {
 
     // A site's favicon for the chips beside web cards (tools/favicons.ts): fetched by the
     // daemon from the site itself, only for sites a card named. Any signed-in client.
+    // `/favicon/@<device>/<host>`: a linked device's session's site, from that device's
+    // daemon over the mesh link (it opened the site, so it has the icon); a copy is
+    // kept here. Peer sessions are the owner's alone, so that form is too.
     if (url.pathname.startsWith("/favicon/")) {
       if (req.method !== "GET" && req.method !== "HEAD") {
         return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
       }
-      if (!this.principalForToken(bearerToken(req), gateway)) {
+      const principal = this.principalForToken(bearerToken(req), gateway);
+      if (!principal) {
         return new Response("Sign in to see this icon.", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
       }
-      let host: string;
+      let rest: string;
       try {
-        host = decodeURIComponent(url.pathname.slice("/favicon/".length));
+        rest = decodeURIComponent(url.pathname.slice("/favicon/".length));
       } catch {
         return notFound();
       }
-      const icon = await this.engine.favicons.iconInfo(host).catch(() => null);
+      const peer = faviconPeerRequest(rest);
+      if (peer === "bad") return notFound();
+      let icon: FaviconIcon | null;
+      if (peer && peer.deviceId !== this.device.id) {
+        if (principal.kind !== "owner") return notFound();
+        icon = await this.engine.favicons
+          .fromPeer(peer.host, (host) => this.mesh.fetchPeerFavicon(peer.deviceId, host))
+          .catch(() => null);
+      } else {
+        icon = await this.engine.favicons.iconInfo(peer ? peer.host : rest).catch(() => null);
+      }
       if (!icon) return new Response("No icon.", { status: 404, headers: { "Cache-Control": "no-store" } });
       return new Response(req.method === "HEAD" ? null : icon.png, {
         headers: {

@@ -70,27 +70,38 @@ export function wantsBacking(headers: Pick<Headers, "get">): boolean {
   return headers.get("X-Teacode-Icon-Backing")?.trim().toLowerCase() === "light";
 }
 
+/**
+ * Where a card's site's icon comes from: this daemon's `/favicon/<host>`, or
+ * for a linked device's session (`@<device>/<id>`) `/favicon/@<device>/<host>`,
+ * which this daemon gets from that device over the mesh link.
+ */
+export function faviconPath(host: string, sessionId?: string): string {
+  const device = /^@([^/]+)\//.exec(sessionId ?? "")?.[1];
+  return `/favicon/${encodeURIComponent(device ? `@${device}/${host}` : host)}`;
+}
+
 const cache = new Map<string, FaviconLook | null>();
 const inflight = new Map<string, Promise<FaviconLook | null>>();
 
 /** The icon's blob URL and look, or null when the daemon has none. Cached for the page's life. */
-export function fetchFavicon(host: string, token: string): Promise<FaviconLook | null> {
-  if (cache.has(host)) return Promise.resolve(cache.get(host)!);
-  const pending = inflight.get(host);
+export function fetchFavicon(host: string, token: string, sessionId?: string): Promise<FaviconLook | null> {
+  const path = faviconPath(host, sessionId);
+  if (cache.has(path)) return Promise.resolve(cache.get(path)!);
+  const pending = inflight.get(path);
   if (pending) return pending;
   const p = (async () => {
     try {
       const { httpBase } = resolveDaemonEndpoints();
-      const res = await fetch(`${httpBase}/favicon/${encodeURIComponent(host)}`, { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(`${httpBase}${path}`, { headers: { Authorization: `Bearer ${token}` } });
       const look = res.ok ? { url: URL.createObjectURL(await res.blob()), backing: wantsBacking(res.headers) } : null;
-      cache.set(host, look);
+      cache.set(path, look);
       return look;
     } catch {
       return null;
     } finally {
-      inflight.delete(host);
+      inflight.delete(path);
     }
   })();
-  inflight.set(host, p);
+  inflight.set(path, p);
   return p;
 }

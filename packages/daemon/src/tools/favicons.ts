@@ -12,6 +12,9 @@
 //  - Kept in `~/.teacode/favicons/<host>.png`, 32×32 (a small icon scaled up
 //    nearest-neighbour), with `<host>.json` holding its stand-in colour, for
 //    30 days; an icon that couldn't be had is tried again after a day.
+//  - A linked device's session's sites come from that device's daemon
+//    (`/favicon/@<device>/<host>`, owner only, over the mesh link: `fromPeer`),
+//    and a copy is kept here like any other.
 //  - The PWA (CSP `img-src 'self' blob: data:`) and the desktop load them
 //    from `GET /favicon/<host>`; a missing one is a letter tile there. An icon
 //    that is mostly dark on a transparent background comes with
@@ -52,6 +55,18 @@ export interface FaviconIcon {
 }
 
 export const BACKING_HEADER = "X-Teacode-Icon-Backing";
+
+/**
+ * `@<device>/<host>` (a linked device's session's site) -> its parts; null for a
+ * plain host; "bad" for a device form that doesn't parse.
+ */
+export function faviconPeerRequest(rest: string): { deviceId: string; host: string } | null | "bad" {
+  if (!rest.startsWith("@")) return null;
+  const m = /^@([A-Za-z0-9_-]{1,128})\/([^/]+)$/.exec(rest);
+  if (!m) return "bad";
+  const host = normaliseHost(m[2]!);
+  return isFaviconHost(host) ? { deviceId: m[1]!, host } : "bad";
+}
 
 /** A host name a favicon may be kept under: letters, digits, dots and dashes. */
 export function isFaviconHost(host: string): boolean {
@@ -147,6 +162,12 @@ export class FaviconService {
       m = await this.ensure(h).catch(() => m ?? null);
       if (!m) return null;
     }
+    return this.kept(h, m);
+  }
+
+  /** The icon kept on disk for a host, without fetching anything; null when there is none. */
+  private kept(h: string, meta: FaviconMeta): FaviconIcon | null {
+    let m = meta;
     if (m.missing) return null;
     let png: Uint8Array<ArrayBuffer>;
     try {
@@ -171,6 +192,36 @@ export class FaviconService {
       }
     }
     return { png, backing: m.backing === true };
+  }
+
+  /**
+   * A linked device's session's site: the copy kept here while fresh, else the
+   * icon from that device (`get`, over the mesh link), kept here too; else the
+   * stale copy. Never fetched from the site by this daemon.
+   */
+  async fromPeer(raw: string, get: (host: string) => Promise<Uint8Array | null>): Promise<FaviconIcon | null> {
+    const h = normaliseHost(raw);
+    if (!isFaviconHost(h)) return null;
+    const kept = this.readMeta(h);
+    if (kept && this.fresh(h) && !kept.missing) return this.kept(h, kept);
+    const got = await get(h).catch(() => null);
+    if (got && isPng(got)) {
+      try {
+        const img = decodePng(got);
+        if (img.width > 0 && img.width <= 256 && img.height > 0 && img.height <= 256) {
+          const meta: FaviconMeta = { colour: pickStandin(img), fetchedAt: this.now(), backing: needsLightBacking(img) };
+          mkdirSync(this.opts.dir, { recursive: true });
+          writeFileSync(this.pngPath(h), got);
+          writeFileSync(this.metaPath(h), JSON.stringify(meta));
+          this.meta.set(h, meta);
+          for (const fn of this.listeners) fn(h, meta);
+          return { png: new Uint8Array(got), backing: meta.backing === true };
+        }
+      } catch (err) {
+        this.opts.log?.(`favicon ${h} from a linked device: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return kept ? this.kept(h, kept) : null;
   }
 
   private pngPath(h: string): string {

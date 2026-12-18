@@ -870,6 +870,20 @@ export class MeshService {
     }
   }
 
+  /** A site's favicon from a linked device's daemon (`GET /favicon/<host>` there); null when it has none or can't be reached. */
+  async fetchPeerFavicon(deviceId: string, host: string): Promise<Uint8Array | null> {
+    const link = this.store.get(deviceId) ? this.links.get(deviceId) : undefined;
+    if (!link?.isOpen) return null;
+    try {
+      const res = await link.fetchHttp(`/favicon/${encodeURIComponent(host)}`, { method: "GET", signal: AbortSignal.timeout(15_000) });
+      if (res.status !== 200) return null;
+      const body = new Uint8Array(await res.arrayBuffer());
+      return body.length > 0 && body.length <= 512 * 1024 ? body : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** A peer's event, re-emitted here with the namespaced session id. */
   private relay(deviceId: string, ev: DaemonEvent): void {
     if (ev.type === "models.updated") {

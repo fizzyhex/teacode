@@ -27,6 +27,7 @@ import {
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
+import { encodePng, FaviconService } from "../tools/favicons.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { daemonIdentity } from "../mesh/device-identity.ts";
@@ -169,6 +170,8 @@ async function makeDaemon(
           opts.sessionsRoot ? { sessionsRoot: () => opts.sessionsRoot! } : {},
         ),
         registry,
+        // Each daemon keeps its own favicons (both run in this one process).
+        favicons: new FaviconService({ dir: join(home, "favicons"), resolve: async () => [{ address: "93.184.216.34", family: 4 }] }),
       }),
   );
   const server = new DaemonRpcServer(engine, {
@@ -986,6 +989,41 @@ describe("path chips on a linked device", () => {
     const gone = await get(`/files/${encodeURIComponent(`@dev-nowhere/${session.id}`)}/${ref}`);
     expect(gone.status).toBe(502);
     expect(await gone.json()).toEqual({ reason: "unreachable" });
+  });
+});
+
+describe("favicons on a linked device", () => {
+  test("a peer session's chip icon comes from that device's daemon, owner only; a copy is kept here", async () => {
+    const [a, b] = await linkedPair();
+    // Beta opened the site, so it has the icon (a dark one on a transparent background).
+    const w = 16;
+    const rgba = new Uint8Array(w * w * 4);
+    for (let i = 0; i < w * w; i++) if (i % w > 3 && i % w < 12) rgba.set([20, 20, 24, 255], i * 4);
+    const png = encodePng(w, w, rgba);
+    await b.engine.favicons.fromPeer("github.com", async () => png);
+    const ownerToken = a.server.access.getOwnerToken();
+    const httpOf = (d: Daemon) => d.url.replace(/^ws/, "http").replace(/\/ws$/, "");
+    const get = (path: string, token = ownerToken) => fetch(`${httpOf(a)}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+
+    // Alpha never opened it: its own route has nothing.
+    expect((await get("/favicon/github.com")).status).toBe(404);
+    const viaPeer = `/favicon/${encodeURIComponent(`@${b.id}/github.com`)}`;
+    const res = await get(viaPeer);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Teacode-Icon-Backing")).toBe("light");
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(png);
+    // A copy is kept here: alpha's own route serves it now, and with beta gone too.
+    expect((await get("/favicon/github.com")).status).toBe(200);
+    await stopDaemon(b);
+    expect((await get(viaPeer)).status).toBe(200);
+    // Owner only: a guest of a local session never reaches a linked device; no token: sign in.
+    const mine = await a.owner.call<SessionSummary>("session.create", {});
+    const { token: guest } = await a.owner.call<{ token: string }>("invite.create", { sessionId: mine.id, level: "drive" });
+    expect((await get(`/favicon/${encodeURIComponent(`@${b.id}/other.example`)}`, guest)).status).toBe(404);
+    expect((await get(viaPeer, "")).status).toBe(401);
+    // An unlinked device: none. A malformed one: not found.
+    expect((await get(`/favicon/${encodeURIComponent("@dev-nowhere/other.example")}`)).status).toBe(404);
+    expect((await get(`/favicon/${encodeURIComponent("@bad/id/x")}`)).status).toBe(404);
   });
 });
 
