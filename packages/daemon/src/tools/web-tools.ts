@@ -1,4 +1,5 @@
 import { spawn } from "bun";
+import { extractReadableMarkdown } from "./web-extract.ts";
 
 export interface WebSearchOptions {
   query: string;
@@ -259,44 +260,16 @@ function validateHttpUrl(rawUrl: string): URL {
 }
 
 /**
- * Lightweight HTML-to-Markdown/text fallback when `donsetch` is not installed.
+ * HTML-to-Markdown extractor using linkedom + Readability (with `<main>` fallback).
  */
-export function htmlToReadableText(html: string): string {
-  let text = html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "\n")
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "\n")
-    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl: string, inner: string) => {
-      return `\n${"#".repeat(Number(lvl))} ${inner.replace(/<[^>]+>/g, "").trim()}\n`;
-    })
-    .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, inner: string) => {
-      const label = inner.replace(/<[^>]+>/g, "").trim();
-      return label ? `[${label}](${href})` : href;
-    })
-    .replace(/<li\b[^>]*>/gi, "\n- ")
-    .replace(/<(?:p|div|section|article|br|tr|blockquote|pre)\b[^>]*>/gi, "\n")
-    .replace(/<\/(?:p|div|section|article|tr|blockquote|pre)>/gi, "\n")
-    .replace(/<[^>]+>/g, "");
-
-  text = text
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  return text;
+export function htmlToReadableText(html: string, opts?: { url?: string; focus?: string; maxChars?: number }): string {
+  return extractReadableMarkdown(html, opts);
 }
 
 export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchResult> {
   const parsed = validateHttpUrl(opts.url);
   const url = parsed.toString();
-  const maxChars = opts.maxChars ?? 24_000;
+  const maxChars = opts.maxChars ?? (opts.focus?.trim() ? 12_000 : 16_000);
   const timeoutMs = opts.timeoutMs ?? 30_000;
 
   // 1. Prefer `donsetch fetch` when installed (supports `--focus` and stealth escalation)
@@ -327,8 +300,10 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
   const checked = Boolean(opts.checkUrl || opts.pin);
   try {
     const headers = {
-      "user-agent": "TeaCode-Researcher/0.1 (+https://github.com/teacode)",
+      "user-agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       accept: "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8",
+      "accept-language": "en-GB,en;q=0.9",
     };
     const get = async (target: string) => {
       if (!opts.pin) return fetch(target, { signal: controller.signal, headers, redirect: checked ? "manual" : "follow" });
@@ -366,12 +341,15 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
       throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);
     }
     const contentType = res.headers.get("content-type") ?? "";
+    const finalUrl = res.url || current;
     const raw = await res.text();
-    const cleaned = contentType.toLowerCase().includes("html") ? htmlToReadableText(raw) : raw.trim();
+    const cleaned = contentType.toLowerCase().includes("html")
+      ? extractReadableMarkdown(raw, { url: finalUrl, focus: opts.focus, maxChars })
+      : raw.trim();
     const output = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}\n\n[truncated]` : cleaned;
     return {
       backend: "fetch",
-      url,
+      url: finalUrl,
       output: output || "(empty response)",
     };
   } finally {

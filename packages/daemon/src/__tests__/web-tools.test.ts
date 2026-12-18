@@ -106,3 +106,54 @@ describe("web-tools SearXNG backend & settings", () => {
     }
   });
 });
+
+import { extractReadableMarkdown } from "../tools/web-extract.ts";
+
+describe("web-extract DOM Markdown extraction", () => {
+  it("strips nav/footer/cookie chrome, preserves tables, dl lists, and resolves relative links", () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Otto Torquay</title></head>
+        <body>
+          <nav><a href="/home">Home</a><a href="/login">Sign in</a></nav>
+          <div id="onetrust-banner-sdk">Accept all cookies</div>
+          <main>
+            <h1>Otto</h1>
+            <p>Waterfront dining on the marina. See our <a href="/menu">menu</a>.</p>
+            <dl><dt>Location</dt><dd>Torquay Marina, TQ2 5EQ</dd><dt>Phone</dt><dd>01803 302366</dd></dl>
+            <table>
+              <tr><th>Day</th><th>Hours</th></tr>
+              <tr><td>Sunday</td><td>9am - 8pm</td></tr>
+            </table>
+          </main>
+          <footer>Copyright 2026 All rights reserved</footer>
+        </body>
+      </html>`;
+
+    const md = extractReadableMarkdown(html, { url: "https://ottotorquay.co.uk/about" });
+    expect(md).toContain("# Otto");
+    expect(md).toContain("[menu](https://ottotorquay.co.uk/menu)");
+    expect(md).toContain("**Location**: Torquay Marina, TQ2 5EQ");
+    expect(md).toContain("| Day | Hours |");
+    expect(md).toContain("| Sunday | 9am - 8pm |");
+    expect(md).not.toContain("Sign in");
+    expect(md).not.toContain("Accept all cookies");
+    expect(md).not.toContain("Copyright 2026");
+  });
+
+  it("filters long pages to relevant sections when --focus is supplied", () => {
+    const filler = "Lorem ipsum dolor sit amet consectetur adipiscing elit. ".repeat(60);
+    const html = `<html><head><title>Venue Guide</title></head><body><main>
+      <h1>Venue Guide</h1>
+      <h2>History</h2><p>${filler}</p>
+      <h2>Accessibility</h2><p>${filler}</p>
+      <h2>Sunday Opening Hours</h2><p>Open Sundays 9am to 8pm with wood-fired pizza from 1pm.</p>
+      <h2>Careers</h2><p>${filler}</p>
+    </main></body></html>`;
+
+    const focused = extractReadableMarkdown(html, { focus: "Sunday opening hours", maxChars: 2000 });
+    expect(focused).toContain("Sunday Opening Hours");
+    expect(focused).toContain("9am to 8pm");
+    expect(focused.length).toBeLessThanOrEqual(2020);
+  });
+});

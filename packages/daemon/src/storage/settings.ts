@@ -131,7 +131,8 @@ export function settingsPath(home: string): string {
 
 function readRaw(home: string): Record<string, unknown> {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(settingsPath(home), "utf8"));
+    const rawText = readFileSync(settingsPath(home), "utf8").replace(/^\uFEFF/, "");
+    const parsed: unknown = JSON.parse(rawText);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
   } catch {
     // Missing or unreadable: defaults.
