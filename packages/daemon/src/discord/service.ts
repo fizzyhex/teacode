@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   ChannelType,
   GatewayDispatchEvents,
+  GatewayIntentBits,
   InteractionResponseType,
   InteractionType,
   MessageFlags,
@@ -15,6 +16,7 @@ import {
   type APIInteraction,
   type GatewayDispatchPayload,
   type GatewayMessageCreateDispatchData,
+  type GatewayMessageReactionAddDispatchData,
 } from "discord-api-types/v10";
 import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput, ModelInfo } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
@@ -58,6 +60,15 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGES = 4;
 const DISCORD_MEDIA_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
+/** The owner's reaction that gives a picture's poster one prompt, and the bot's that says it did. */
+const COIN = "\u{1FA99}";
+const PASS_GIVEN = "\u2705";
+
+/** A message showing a picture: an image attachment, or an image or gif embed (a pasted link). */
+function hasPicture(msg: { attachments?: readonly APIAttachment[]; embeds?: readonly { type?: string; image?: unknown; thumbnail?: unknown }[] }): boolean {
+  const attached = (msg.attachments ?? []).some((a) => a.content_type?.startsWith("image/") || IMAGE_EXT.test(a.filename));
+  return attached || (msg.embeds ?? []).some((e) => e.type === "image" || e.type === "gifv" || Boolean(e.image));
+}
 
 /** A picture's type from its first bytes, or undefined when it isn't one teacode knows. */
 export function sniffImage(b: Uint8Array): string | undefined {
@@ -262,7 +273,7 @@ export class DiscordService {
     void this.queue(async () => {
       const r = this.running;
       if (!r) return;
-      const wanted = GATEWAY_INTENTS | (this.automations?.intents() ?? 0);
+      const wanted = this.intents();
       if (r.gateway.intents === wanted) return;
       const old = r.gateway;
       r.gateway = this.gatewayFor(() => r, r.settings.token, r.rest.rest, wanted);
@@ -270,6 +281,11 @@ export class DiscordService {
       if (this.running !== r) return void (await r.gateway.destroy());
       r.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
     });
+  }
+
+  /** The bot's intents, the reactions coin passes need (when on), and the automations'. */
+  private intents(): number {
+    return GATEWAY_INTENTS | (this.coinPasses() ? GatewayIntentBits.GuildMessageReactions : 0) | (this.automations?.intents() ?? 0);
   }
 
   private gatewayFor(running: () => Running, token: string, rest: DiscordRest["rest"], intents: number): Gateway {
@@ -319,6 +335,7 @@ export class DiscordService {
     const kept = {
       ...(before?.automationsEnabled === false ? { automationsEnabled: false } : {}),
       ...(before?.guestModels?.length ? { guestModels: before.guestModels } : {}),
+      ...(before?.coinPasses ? { coinPasses: true } : {}),
     };
     writeSettings(this.opts.home, {
       discord: {
@@ -350,6 +367,20 @@ export class DiscordService {
     writeSettings(this.opts.home, { discord: { ...rest, ...(list.length > 0 ? { guestModels: list } : {}) } });
     this.deps?.settingsChanged?.();
     return this.status();
+  }
+
+  /** Whether the owner's 🪙 on a picture gives its poster one prompt. */
+  coinPasses(): boolean {
+    return readSettings(this.opts.home).discord?.coinPasses === true;
+  }
+
+  /** `/teacode coins`: turn coin passes on or off (the gateway then asks for reactions, or stops). */
+  setCoinPasses(on: boolean): void {
+    const d = readSettings(this.opts.home).discord;
+    if (!d) throw new Error("No Discord bot is set up yet.");
+    const { coinPasses: _old, ...rest } = d;
+    writeSettings(this.opts.home, { discord: { ...rest, ...(on ? { coinPasses: true } : {}) } });
+    this.refreshIntents();
   }
 
   status(): DiscordStatus {
@@ -442,7 +473,7 @@ export class DiscordService {
     const restClient = createRest(this.api, settings.token);
     const rest = new DiscordRest(restClient);
     const store = new DiscordStore(join(this.opts.home, "discord.db"));
-    const access = new DiscordAccess(store, () => settings.ownerIds);
+    const access = new DiscordAccess(store, () => settings.ownerIds, this.opts.now);
     const running: Running = {
       settings,
       rest,
@@ -505,7 +536,7 @@ export class DiscordService {
         tickMs: this.opts.progressTickMs,
       }),
       commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
-      gateway: this.gatewayFor(() => running, settings.token, restClient, GATEWAY_INTENTS | (this.automations?.intents() ?? 0)),
+      gateway: this.gatewayFor(() => running, settings.token, restClient, this.intents()),
     };
     this.running = running;
     // Network asks of sandboxed sessions become cards here.
@@ -610,6 +641,9 @@ export class DiscordService {
       case GatewayDispatchEvents.MessageCreate:
         void this.track(this.onMessage(r, p.d)).catch((err: unknown) => this.log(`discord: message failed: ${describe(err)}`));
         return;
+      case GatewayDispatchEvents.MessageReactionAdd:
+        void this.track(this.onReaction(r, p.d)).catch((err: unknown) => this.log(`discord: reaction failed: ${describe(err)}`));
+        return;
       case GatewayDispatchEvents.InteractionCreate:
         void this.track(this.onInteraction(r, p.d)).catch((err: unknown) =>
           this.log(`discord: interaction failed: ${describe(err)}`),
@@ -618,6 +652,19 @@ export class DiscordService {
       default:
         return;
     }
+  }
+
+  /**
+   * The owner's 🪙 on a picture (coin passes on): its poster may send one prompt within five
+   * minutes. The bot's ✅ on the picture is all that says so.
+   */
+  private async onReaction(r: Running, d: GatewayMessageReactionAddDispatchData): Promise<void> {
+    if (d.emoji.id || d.emoji.name !== COIN || !d.guild_id || !this.coinPasses()) return;
+    if (!r.access.isOwner(d.user_id)) return;
+    const msg = await r.rest.message(d.channel_id, d.message_id).catch(() => null);
+    if (!msg || msg.author.bot || msg.webhook_id || r.access.isOwner(msg.author.id) || !hasPicture(msg)) return;
+    r.access.grantPass(msg.author.id, d.guild_id);
+    await r.rest.react(d.channel_id, d.message_id, PASS_GIVEN);
   }
 
   private async onMessage(r: Running, msg: GatewayMessageCreateDispatchData): Promise<void> {
@@ -629,7 +676,7 @@ export class DiscordService {
     if (msg.type !== MessageType.Default && msg.type !== MessageType.Reply) return;
 
     const guildId = msg.guild_id ?? null;
-    const speaker = r.access.speaker(msg.author, guildId, msg.member);
+    const speaker = r.access.speaker(msg.author, guildId, msg.member, { pass: true });
     if (!speaker) return;
     // A thread still waiting on its start buttons takes any message: it picks for the user.
     const waiting = r.store.threadChoice(msg.channel_id) !== null;
@@ -721,6 +768,9 @@ export class DiscordService {
     const friend = given.speaker.level === "friend";
     if (friend && !this.sandbox()) return void (await this.quietNote(r, given.trigger, `nothing was sent: ${NO_SANDBOX}`));
     const { sessionId, speaker, text, trigger } = opts;
+    // A coin pass buys one prompt: the first message to get here spends it, any other is dropped.
+    // Redirected (to their sandboxed copy), the spent pass follows it there.
+    if (speaker.pass && !r.access.spendPass(trigger.userId, sessionId, redirected)) return;
     const attachments = opts.attachments ?? [];
     const noFollowUp = Boolean(opts.noFollowUp);
     // No model of its own (no mention given, none typed first): the one `/session model` picked, like the PWA's chip.
@@ -1119,6 +1169,8 @@ export class DiscordService {
         revokeGrant: (cwd, host, port) => this.sandbox()?.revokeGrant?.(cwd, host, port) ?? false,
       },
       setGuestModels: (keys) => void this.setGuestModels(keys),
+      coinPasses: () => this.coinPasses(),
+      setCoinPasses: (on) => this.setCoinPasses(on),
       answerOnly: (given) =>
         new InteractionOutlet({
           rest: running().rest,
@@ -1229,6 +1281,7 @@ export class DiscordService {
         if (e.subagentId) return;
         const t = this.turns.get(e.sessionId);
         if (t?.turnId === e.turnId) this.turns.delete(e.sessionId);
+        r.access.passTurnFinished(e.sessionId);
         r.progress.finished(e.sessionId, e.turnId);
         const failed = Boolean(e.error) && !e.stopped;
         const answer = (): Promise<void> => this.finishTurn(r, e, t, r.presence.finish(e.sessionId, failed));

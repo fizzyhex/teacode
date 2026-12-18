@@ -17,6 +17,20 @@ export type SpeakerLevel = "owner" | "friend";
 export interface Speaker {
   author: Author;
   level: SpeakerLevel;
+  /** Speaking on a coin pass (the owner's 🪙 on their picture): one prompt, spent when it's sent. */
+  pass?: true;
+}
+
+/** How long a coin pass waits to be used. */
+export const COIN_PASS_MS = 5 * 60_000;
+/** How long a spent pass keeps its session open to its holder (the turn's cards, tc discord), at most. */
+const SPENT_PASS_MS = 60 * 60_000;
+
+interface CoinPass {
+  guildId: string;
+  expiresAt: number;
+  /** The session its one prompt went to, and when. */
+  spent?: { sessionId: string; at: number };
 }
 
 /** The command catalog's level a speaker meets: a friend may chat and drive. */
@@ -38,11 +52,58 @@ export function avatarUrl(user: UserLike): string | undefined {
 export class DiscordAccess {
   /** Each guest's roles per guild, as last seen on a message (role grants need them later, e.g. for `tc switch`). */
   private readonly roles = new Map<string, readonly string[]>();
+  /** Coin passes by Discord user id (in memory: a restart drops them). */
+  private readonly passes = new Map<string, CoinPass>();
 
   constructor(
     private readonly store: DiscordStore,
     private readonly ownerIds: () => readonly string[],
+    private readonly now: () => number = Date.now,
   ) {}
+
+  /** The owner's 🪙: one prompt in this server, to be sent within COIN_PASS_MS. Replaces an unspent one. */
+  grantPass(userId: string, guildId: string): void {
+    const held = this.passes.get(userId);
+    if (held?.spent && this.now() - held.spent.at < SPENT_PASS_MS) return;
+    this.passes.set(userId, { guildId, expiresAt: this.now() + COIN_PASS_MS });
+  }
+
+  /** Whether the user holds an unspent, unexpired pass for this server. */
+  private passOpen(userId: string, guildId: string | null): boolean {
+    const pass = this.passes.get(userId);
+    if (!pass || pass.spent) return false;
+    if (pass.expiresAt <= this.now()) {
+      this.passes.delete(userId);
+      return false;
+    }
+    return pass.guildId === guildId;
+  }
+
+  /**
+   * Spend the user's pass on a prompt to the session; false: none left (a second message raced
+   * the first). `moving`: the spent prompt went on to another session (their sandboxed copy).
+   */
+  spendPass(userId: string, sessionId: string, moving = false): boolean {
+    const pass = this.passes.get(userId);
+    if (moving && pass?.spent) {
+      pass.spent.sessionId = sessionId;
+      return true;
+    }
+    if (!pass || pass.spent || pass.expiresAt <= this.now()) return false;
+    pass.spent = { sessionId, at: this.now() };
+    return true;
+  }
+
+  /** The session's turn finished: passes spent there are used up. */
+  passTurnFinished(sessionId: string): void {
+    for (const [userId, pass] of this.passes) if (pass.spent?.sessionId === sessionId) this.passes.delete(userId);
+  }
+
+  /** The prompt a pass bought is still running in this session. */
+  private passIn(userId: string, sessionId: string): boolean {
+    const spent = this.passes.get(userId)?.spent;
+    return Boolean(spent && spent.sessionId === sessionId && this.now() - spent.at < SPENT_PASS_MS);
+  }
 
   /** The Discord app's own owner (or team member): never changed from here. */
   ownsApp(userId: string): boolean {
@@ -54,8 +115,11 @@ export class DiscordAccess {
     return this.ownerIds().includes(userId) || this.store.isOwnerMarked(userId);
   }
 
-  /** The author a message from `user` is sent as, or null to ignore it. */
-  speaker(user: UserLike, guildId: string | null, member?: MemberLike | null): Speaker | null {
+  /**
+   * The author a message from `user` is sent as, or null to ignore it. `pass`: a coin pass
+   * counts (messages only; the caller spends it with spendPass when it sends the prompt).
+   */
+  speaker(user: UserLike, guildId: string | null, member?: MemberLike | null, opts?: { pass?: boolean }): Speaker | null {
     const base = {
       name: displayName(user, member),
       via: "discord" as const,
@@ -66,14 +130,18 @@ export class DiscordAccess {
     const roles = member?.roles ?? [];
     if (guildId) this.roles.set(`${guildId}:${user.id}`, roles);
     const level = this.store.accessLevel(guildId, user.id, roles);
-    if (!level || level === "none") return null;
-    return { author: { id: `${DISCORD_AUTHOR_PREFIX}${user.id}`, kind: "guest", ...base }, level: "friend" };
+    const author: Author = { id: `${DISCORD_AUTHOR_PREFIX}${user.id}`, kind: "guest", ...base };
+    if (!level || level === "none") {
+      return opts?.pass && this.passOpen(user.id, guildId) ? { author, level: "friend", pass: true } : null;
+    }
+    return { author, level: "friend" };
   }
 
   /** The user's level in a session: the best it has in any channel, thread or DM bound to it (or, for their own personal session, its channel). */
   levelIn(userId: string, sessionId: string, roles?: { guildId: string | null; roles: readonly string[] }): SpeakerLevel | null {
     if (this.isOwner(userId)) return "owner";
-    let best: SpeakerLevel | null = null;
+    // A coin pass's prompt: its holder counts as a friend there until the turn ends.
+    let best: SpeakerLevel | null = this.passIn(userId, sessionId) ? "friend" : null;
     // A personal session is bound to no scope: it counts as its channel's (for its own user only).
     const personal = this.store.personalOf(sessionId);
     const scopes: { guildId: string | null }[] = this.store.scopesOf(sessionId);

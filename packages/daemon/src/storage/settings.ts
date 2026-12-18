@@ -84,6 +84,8 @@ export interface DiscordSettings {
    * first is their default. Unset or empty: just the daemon's default chat model.
    */
   guestModels?: string[];
+  /** The owner's 🪙 on someone's picture gives them one prompt (5 minutes to use it). Owner-only toggle; absent: off. */
+  coinPasses?: boolean;
 }
 
 function parseDiscord(raw: unknown): DiscordSettings | undefined {
@@ -109,6 +111,7 @@ function parseDiscord(raw: unknown): DiscordSettings | undefined {
     enabled: r.enabled === true,
     ...(r.automationsEnabled === false ? { automationsEnabled: false } : {}),
     ...(guestModels.length > 0 ? { guestModels } : {}),
+    ...(r.coinPasses === true ? { coinPasses: true } : {}),
   };
 }
 

@@ -760,6 +760,11 @@ export class DiscordCommands {
       await this.host.engine.approvals.setMode({ mode });
       return void (await r.note(`-# Approvals: ${mode === "auto" ? "auto review" : mode}`));
     }
+    if (p.sub === "coins") {
+      const on = bool(p, "on") === true;
+      this.host.setCoinPasses(on);
+      return void (await r.note(on ? "-# Coins on" : "-# Coins off"));
+    }
     if (p.group === "models") return this.guestModels(r, p);
     if (p.group === "sandbox") return this.sandbox.command(r, p);
     if (p.group !== "access") return;
