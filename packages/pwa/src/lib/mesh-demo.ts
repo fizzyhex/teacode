@@ -65,6 +65,28 @@ export const DEMO_PAIRED_DEVICES: DeviceInfo[] = [
   },
 ];
 
+/** Linked demo devices' settings, as `peer.settings.get` would bring them (secrets as has-flags only). */
+export const DEMO_REMOTE_SETTINGS: Record<string, DaemonSettingsInfo> = {
+  "dev-coi-sim": {
+    approvals: false,
+    licensing: null,
+    availableToDevices: true,
+    endpoints: [{ id: "strata", name: "Strata (GPU)", baseUrl: "http://127.0.0.1:8080/v1", hasApiKey: true }],
+    memory: true,
+    webSearch: { backend: "searxng", searxngUrl: "http://127.0.0.1:8888", shareSearxng: true },
+    magicImages: { enabled: true, hasKey: true, verified: true, licence: "commercial", hideSensitive: true },
+  },
+  "dev-macbook": {
+    approvals: false,
+    licensing: null,
+    availableToDevices: true,
+    endpoints: [],
+    memory: false,
+    webSearch: { backend: "auto" },
+    magicImages: { enabled: false, hasKey: false, verified: false, licence: "any", hideSensitive: true },
+  },
+};
+
 export const DEMO_PEERS: PeerInfo[] = [
   {
     deviceId: "dev-coi-sim",

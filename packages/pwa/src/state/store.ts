@@ -23,6 +23,7 @@ import {
   DEMO_MCP_SERVERS,
   DEMO_PAIRED_DEVICES,
   DEMO_PEERS,
+  DEMO_REMOTE_SETTINGS,
   DEMO_REMOTE_MODELS,
   DEMO_SESSIONS,
   DEMO_SETTINGS,
@@ -54,6 +55,7 @@ import type {
   PeerInstallProgress,
   PermissionRequest,
   Principal,
+  RemoteSettingsPatch,
   ScheduleState,
   ScheduleTrigger,
   SessionDetail,
@@ -126,6 +128,16 @@ export const thisDevice = computed(() => thisDeviceOf(daemonIdentity.value, host
 setDeviceLabelSource(() => deviceLookup(thisDevice.value, isOwner.value ? peers.value : []));
 /** The device a pill opened Devices on, marked in the sheet. */
 export const devicesFocus = signal<string | null>(null);
+/** The device whose settings the Devices sheet shows: null for this one, else a linked device's id. */
+export const devicesSelected = signal<string | null>(null);
+/** A linked device's settings, as it last answered (`peer.settings.get` / `.set`). */
+export interface RemoteSettingsState {
+  deviceId: string;
+  status: "loading" | "ready" | "error";
+  settings?: DaemonSettingsInfo;
+  error?: string;
+}
+export const remoteSettings = signal<RemoteSettingsState | null>(null);
 export const mcpServers = signal<McpServerInfo[]>([]);
 export const mcpLoading = signal<boolean>(false);
 export const mcpNotImplemented = signal<boolean>(false);
@@ -596,6 +608,12 @@ function handleDaemonEvent(event: DaemonEvent): void {
   if (event.type === "peers.updated") {
     peers.value = event.peers;
     peersLoading.value = false;
+    // A device that went offline or was unlinked can't be configured from here any more.
+    const selected = devicesSelected.value;
+    if (selected && !event.peers.some((p) => p.deviceId === selected && p.state === "linked")) {
+      devicesSelected.value = null;
+      remoteSettings.value = null;
+    }
     return;
   }
 
@@ -1144,6 +1162,9 @@ export async function renameSession(id: string, title: string): Promise<void> {
 export function openDevicesSheet(focusDevice: string | null = null): void {
   if (!isOwner.value) return;
   devicesFocus.value = focusDevice;
+  // The sheet opens on this device; a linked one is a tap on the mesh away.
+  devicesSelected.value = null;
+  remoteSettings.value = null;
   mcpSheetOpen.value = false;
   approvalsSheetOpen.value = false;
   runOnSheetOpen.value = false;
@@ -1429,6 +1450,63 @@ export async function registerMagicImagesKey(name: string, email: string): Promi
     const message = err instanceof Error ? err.message : "Could not register Openverse key.";
     showToast(message);
     return { ok: false, error: message };
+  }
+}
+
+/**
+ * Show `deviceId`'s settings in the Devices sheet (null: this device's). A linked
+ * device is asked over the mesh; what it says replaces the sheet's rows.
+ */
+export async function selectDevicesTarget(deviceId: string | null): Promise<void> {
+  devicesSelected.value = deviceId;
+  if (!deviceId) {
+    remoteSettings.value = null;
+    return;
+  }
+  if (isDemoMesh()) {
+    const demo = DEMO_REMOTE_SETTINGS[deviceId];
+    remoteSettings.value = demo
+      ? { deviceId, status: "ready", settings: structuredClone(demo) }
+      : { deviceId, status: "error", error: "That device isn't linked." };
+    return;
+  }
+  const kept = remoteSettings.value?.deviceId === deviceId ? remoteSettings.value.settings : undefined;
+  remoteSettings.value = { deviceId, status: "loading", ...(kept ? { settings: kept } : {}) };
+  try {
+    const settings = await rpc.call<DaemonSettingsInfo>("peer.settings.get", { deviceId });
+    if (devicesSelected.value === deviceId) remoteSettings.value = { deviceId, status: "ready", settings };
+  } catch (err) {
+    if (devicesSelected.value !== deviceId) return;
+    const error =
+      err instanceof RpcError && err.code === -32601
+        ? "This device's teacode can't change other devices' settings yet."
+        : err instanceof Error
+          ? err.message
+          : "Couldn't reach that device.";
+    remoteSettings.value = { deviceId, status: "error", error };
+  }
+}
+
+/**
+ * Change a linked device's settings (`peer.settings.set`): switches and choices only,
+ * shown at once as `shown`, put back if the device refuses.
+ */
+export async function setRemoteSettings(deviceId: string, patch: RemoteSettingsPatch, shown: DaemonSettingsInfo): Promise<boolean> {
+  const before = remoteSettings.value;
+  if (before?.deviceId !== deviceId) return false;
+  remoteSettings.value = { ...before, settings: shown };
+  if (isDemoMesh()) {
+    DEMO_REMOTE_SETTINGS[deviceId] = structuredClone(shown);
+    return true;
+  }
+  try {
+    const settings = await rpc.call<DaemonSettingsInfo>("peer.settings.set", { deviceId, patch });
+    if (remoteSettings.value?.deviceId === deviceId) remoteSettings.value = { deviceId, status: "ready", settings };
+    return true;
+  } catch (err) {
+    if (remoteSettings.value?.deviceId === deviceId) remoteSettings.value = before;
+    showToast(err instanceof Error ? err.message : "Could not change that device's settings.");
+    return false;
   }
 }
 

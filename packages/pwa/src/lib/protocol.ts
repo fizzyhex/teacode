@@ -24,6 +24,7 @@ export type {
   DaemonEvent,
   DaemonIdentity,
   DaemonSettingsInfo,
+  RemoteSettingsPatch,
   DeliveryState,
   DeviceInfo,
   DiscordConfigureResult,
