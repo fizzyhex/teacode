@@ -67,20 +67,20 @@ describe("magic-images parser & credit formatting", () => {
     expect(found[1]!.query).toBe("kynance cove cornwall");
   });
 
-  test("formats CC BY and CC0/PDM credit lines accurately", () => {
+  test("formats compact credit lines with title linked to source", () => {
     const ccBy: OpenverseImageResult = {
       url: "https://example.com/kite.jpg",
-      title: "Red Kite",
-      creator: "J. Smith",
+      title: "Red Kite - Milvus milvus",
+      creator: "Alan Saunders",
       license: "by",
       license_version: "2.0",
       foreign_landing_url: "https://flickr.com/photos/123",
     };
     expect(formatCreditLine(ccBy)).toBe(
-      '<sub>"Red Kite" by J. Smith, CC BY 2.0 · [source](https://flickr.com/photos/123)</sub>',
+      '<sub>["Red Kite - Milvus milvus"](https://flickr.com/photos/123) by Alan Saunders</sub>',
     );
 
-    const cc0: OpenverseImageResult = {
+    const cc0Titled: OpenverseImageResult = {
       url: "https://example.com/cove.jpg",
       title: "Kynance Cove",
       creator: "Someone",
@@ -88,15 +88,15 @@ describe("magic-images parser & credit formatting", () => {
       license_version: "1.0",
       foreign_landing_url: "https://commons.wikimedia.org/wiki/File:Kynance.jpg",
     };
-    expect(formatCreditLine(cc0)).toBe(
-      "<sub>Public domain · [source](https://commons.wikimedia.org/wiki/File:Kynance.jpg)</sub>",
+    expect(formatCreditLine(cc0Titled)).toBe(
+      '<sub>["Kynance Cove"](https://commons.wikimedia.org/wiki/File:Kynance.jpg) by Someone</sub>',
     );
 
-    const pdmNoUrl: OpenverseImageResult = {
+    const pdmNoTitle: OpenverseImageResult = {
       url: "https://example.com/old.jpg",
       license: "pdm",
     };
-    expect(formatCreditLine(pdmNoUrl)).toBe("<sub>Public domain</sub>");
+    expect(formatCreditLine(pdmNoTitle)).toBe("<sub>Public domain</sub>");
   });
 });
 
@@ -351,7 +351,7 @@ describe("magic-images rewrite, download, thumbnail fallback & italic-free failu
     expect(downloadedUrls[0]).toBe("https://api.openverse.org/v1/images/99/thumb/");
     expect(res.content).toMatch(/!\[Red kite circling\]\(~\/\.chat\/abc123\/magic\/[a-f0-9]{16}\.png\)/);
     expect(res.content).toContain(
-      '<sub>"Red Kite" by J. Smith, CC BY 2.0 · [source](https://flickr.com/photos/99)</sub>',
+      '<sub>["Red Kite"](https://flickr.com/photos/99) by J. Smith</sub>',
     );
     const savedName = /magic\/([a-f0-9]{16}\.png)/.exec(res.content)![1]!;
     expect(existsSync(join(chatDir, "magic", savedName))).toBe(true);

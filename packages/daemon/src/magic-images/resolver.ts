@@ -168,40 +168,30 @@ export function findMagicImages(markdown: string): MagicImageMatch[] {
 /** Format the credit line (`<sub>...</sub>`) for an Openverse image result. */
 export function formatCreditLine(image: OpenverseImageResult): string {
   const licence = (image.license ?? "").trim().toLowerCase();
-  const version = (image.license_version ?? "").trim();
   const sourceUrl =
     typeof image.foreign_landing_url === "string" && /^https?:\/\//i.test(image.foreign_landing_url)
       ? image.foreign_landing_url.trim()
       : null;
-  const sourceLink = sourceUrl ? `[source](${sourceUrl})` : null;
 
-  if (licence === "cc0" || licence === "pdm") {
-    return sourceLink ? `<sub>Public domain · ${sourceLink}</sub>` : `<sub>Public domain</sub>`;
-  }
-
-  const parts: string[] = [];
   const title = cleanCreditText(image.title);
   const creator = cleanCreditText(image.creator);
+  const linked = (label: string) =>
+    sourceUrl ? `[${label.replace(/[\[\]]/g, "\\$&")}](${sourceUrl})` : label;
 
-  if (title && creator) {
-    parts.push(`"${title}" by ${creator}`);
-  } else if (title) {
-    parts.push(`"${title}"`);
-  } else if (creator) {
-    parts.push(`Photo by ${creator}`);
+  if (title) {
+    const titled = linked(`"${title}"`);
+    return creator ? `<sub>${titled} by ${creator}</sub>` : `<sub>${titled}</sub>`;
   }
 
-  if (licence) {
-    const ccLabel = `CC ${licence.toUpperCase()}${version ? ` ${version}` : ""}`;
-    if (parts.length > 0) {
-      parts[parts.length - 1] = `${parts[parts.length - 1]}, ${ccLabel}`;
-    } else {
-      parts.push(ccLabel);
-    }
+  if (licence === "cc0" || licence === "pdm") {
+    return `<sub>${linked("Public domain")}</sub>`;
   }
 
-  const head = parts.join(" ").trim() || "Openverse image";
-  return sourceLink ? `<sub>${head} · ${sourceLink}</sub>` : `<sub>${head}</sub>`;
+  if (creator) {
+    return `<sub>${linked("Photo")} by ${creator}</sub>`;
+  }
+
+  return `<sub>${linked("Openverse")}</sub>`;
 }
 
 function cleanCreditText(value: string | null | undefined): string {
