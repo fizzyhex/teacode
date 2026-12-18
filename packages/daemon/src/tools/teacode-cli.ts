@@ -63,9 +63,9 @@ Tools:
   mcp <list [server]|describe <tool>|call <tool> [json]>
       Use the tools of the user's MCP servers.
   web_search <query> [--limit N]
-      Search the web (returns titles, URLs, and snippets).
-  web_fetch <url> [--focus <topic>]
-      Fetch a webpage as readable Markdown.
+      Search the web (returns ref IDs like [w1], titles, URLs, and snippets).
+  web_fetch <url|ref> [--focus <topic>]
+      Fetch a webpage (by URL or search ref like w1) as readable Markdown.
   memory <save|list|show|search|delete> [args...]
       Memory that persists across sessions, when the user turned it on (tc memory --help).
 
@@ -112,9 +112,9 @@ Wake/trigger the agent with a <note> message. Reads stdin if no positional messa
   mcp: MCP_HELP,
   memory: MEMORY_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
-Search the web and return ranked titles, URLs, and snippets (default limit: 8, max: 20).`,
-  web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
-Fetch a webpage as readable Markdown (optional --focus narrows extraction to relevant sections).`,
+Search the web and return ranked ref IDs ([w1], [w2], ...), titles, URLs, and snippets (default limit: 8, max: 20).`,
+  web_fetch: `Usage: teacode web_fetch <url|ref> [--ref <wN>] [--focus <topic>]
+Fetch a webpage as readable Markdown by URL or session ref ID (e.g. \`tc web_fetch w1 --focus "hours"\`).`,
 };
 
 async function readStdinIfPiped(): Promise<string | null> {
@@ -816,13 +816,17 @@ async function cmdWebFetch(args: string[]): Promise<void> {
       focus = args[++i];
     } else if (a.startsWith("--focus=")) {
       focus = a.slice("--focus=".length);
+    } else if (a === "--ref" || a === "-r") {
+      url = args[++i] ?? "";
+    } else if (a.startsWith("--ref=")) {
+      url = a.slice("--ref=".length);
     } else if (!url) {
       url = a;
     }
   }
 
   if (!url) {
-    throw new Error("Missing URL. Usage: teacode web_fetch <url> [--focus <topic>]");
+    throw new Error("Missing URL or ref. Usage: teacode web_fetch <url|ref> [--focus <topic>]");
   }
 
   if (!DAEMON_HTTP || !SESSION_ID) {

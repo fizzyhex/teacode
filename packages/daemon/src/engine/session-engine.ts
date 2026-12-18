@@ -103,6 +103,7 @@ import {
   stepLimitNote,
   tabHelpNote,
   thinkingOnlyNote,
+  unseenUrlsNote,
   userCheckboxToggledNote,
   userScriptRanNote,
   withFilePaths,
@@ -120,6 +121,7 @@ import { AgentTokens } from "../auth/agent-tokens.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
+import { WebEvidenceStore } from "../tools/web-evidence.ts";
 import { executeReadFile } from "../tools/file-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
 import {
@@ -1402,6 +1404,8 @@ export class SessionEngine {
     return false;
   }
 
+  private readonly webEvidence = new WebEvidenceStore();
+
   async runWebSearch(opts: {
     sessionId: string;
     query: string;
@@ -1409,10 +1413,37 @@ export class SessionEngine {
     subagentId?: string;
     parentToolId?: string;
   }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
-    const title = opts.query.trim().slice(0, 80) || "web_search";
+    const query = opts.query.trim();
+    const limit =
+      typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0
+        ? Math.min(Math.floor(opts.limit), 20)
+        : 8;
+    const title = query.slice(0, 80) || "web_search";
+
+    const cached = this.webEvidence.getCachedSearch(opts.sessionId, query, limit);
+    if (cached) {
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "web_search",
+        title,
+        status: "completed",
+        detail: cached.backend,
+        output: cached.output,
+      });
+      return { output: cached.output, backend: cached.backend };
+    }
+
     const searxngUrl = readSettings(teacodeHome()).webSearch?.searxngUrl;
     try {
-      const res = await executeWebSearch({ query: opts.query, limit: opts.limit, searxngUrl });
+      const res = await executeWebSearch({
+        query,
+        limit,
+        searxngUrl,
+        registerUrl: (u) => this.webEvidence.registerUrl(opts.sessionId, u),
+      });
+      this.webEvidence.putSearch(opts.sessionId, query, limit, res.output, res.backend);
       await this.reportCliToolEvent({
         sessionId: opts.sessionId,
         subagentId: opts.subagentId,
@@ -1448,21 +1479,49 @@ export class SessionEngine {
     parentToolId?: string;
     sandboxed?: boolean;
   }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
-    const refusedUrl = await this.sandboxUrlRefusal(opts.sessionId, opts.url, { allowBlank: false, force: opts.sandboxed });
+    let targetUrl = opts.url.trim();
+    if (/^\[?w\d+\]?$/i.test(targetUrl)) {
+      const resolvedRef = this.webEvidence.resolveRef(opts.sessionId, targetUrl);
+      if (!resolvedRef) {
+        return {
+          output: `Unknown web reference "${targetUrl}". Run \`tc web_search\` first or pass a full http(s) URL.`,
+          isError: true,
+        };
+      }
+      targetUrl = resolvedRef;
+    }
+
+    const refusedUrl = await this.sandboxUrlRefusal(opts.sessionId, targetUrl, { allowBlank: false, force: opts.sandboxed });
     if (refusedUrl) return { output: refusedUrl, isError: true, statusCode: 403 };
 
-    let title = opts.url.trim();
+    let title = targetUrl;
     try {
-      const u = new URL(opts.url.trim());
+      const u = new URL(targetUrl);
       title = `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 80);
     } catch {
-      title = opts.url.trim().slice(0, 80) || "web_fetch";
+      title = targetUrl.slice(0, 80) || "web_fetch";
+    }
+
+    const cached = this.webEvidence.getCachedPage(opts.sessionId, targetUrl, { focus: opts.focus });
+    if (cached) {
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "web_fetch",
+        title,
+        path: cached.url,
+        status: "completed",
+        detail: opts.focus ? `${cached.backend} (${opts.focus})` : cached.backend,
+        output: cached.output,
+      });
+      return { output: cached.output, backend: cached.backend };
     }
 
     try {
       const sandboxed = opts.sandboxed || (await this.sandbox.isSandboxed(opts.sessionId));
       const res = await executeWebFetch({
-        url: opts.url,
+        url: targetUrl,
         focus: opts.focus,
         ...(sandboxed
           ? {
@@ -1472,6 +1531,7 @@ export class SessionEngine {
             }
           : {}),
       });
+      this.webEvidence.putPage(opts.sessionId, targetUrl, res.url, res.rawMarkdown ?? res.output, res.backend);
       await this.reportCliToolEvent({
         sessionId: opts.sessionId,
         subagentId: opts.subagentId,
@@ -1492,7 +1552,7 @@ export class SessionEngine {
         parentToolId: opts.parentToolId,
         tool: "web_fetch",
         title,
-        path: opts.url,
+        path: targetUrl,
         status: "failed",
         detail: msg,
         output: msg,
@@ -3962,6 +4022,7 @@ export class SessionEngine {
     const maxSteps = maxTurnSteps();
     let stepLimitHit = false;
     let lastStepRanTools = false;
+    let unseenUrlNudged = false;
     /** Replies streamed but not yet written; the turn's end writes what is left. */
     const openSections = new OpenSections();
     const replyAuthor = sectionAuthorOf(resolved);
@@ -4350,6 +4411,23 @@ export class SessionEngine {
           continue;
         }
 
+        if (
+          !unseenUrlNudged &&
+          !nativeAgent &&
+          completedToolCalls.length === 0 &&
+          !turnError &&
+          !abortController.signal.aborted &&
+          assistantText.trim() &&
+          this.webEvidence.hasWebEvidence(sessionId)
+        ) {
+          const unseen = this.webEvidence.findUnseenUrls(sessionId, assistantText);
+          if (unseen.length > 0) {
+            unseenUrlNudged = true;
+            await this.injectNote(sessionId, unseenUrlsNote(unseen), opts.subagentId);
+            continue;
+          }
+        }
+
         if (completedToolCalls.length === 0 || turnError || abortController.signal.aborted) {
           break;
         }
@@ -4451,6 +4529,7 @@ export class SessionEngine {
             });
             const readMedia = this.pendingToolMedia.get(res.tool.id);
             this.pendingToolMedia.delete(res.tool.id);
+            this.webEvidence.recordToolOutputUrls(sessionId, res.outputForAgent);
             await this.store.appendLog(
               sessionId,
               {

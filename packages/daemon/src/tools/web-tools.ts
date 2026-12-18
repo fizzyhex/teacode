@@ -7,6 +7,8 @@ export interface WebSearchOptions {
   timeoutMs?: number;
   /** Configured SearXNG base URL (falls back to `TEACODE_SEARXNG_URL` env var). */
   searxngUrl?: string;
+  /** Optional callback to assign short session reference IDs (e.g. "w1") to result URLs. */
+  registerUrl?: (url: string) => string;
 }
 
 export interface WebSearchResult {
@@ -38,6 +40,8 @@ export interface WebFetchResult {
   backend: "donsetch" | "fetch";
   url: string;
   output: string;
+  /** Full cleaned markdown (pre-focus) for per-session caching. */
+  rawMarkdown?: string;
 }
 
 export function resolveDonsetchBinary(): string | null {
@@ -84,7 +88,11 @@ function cleanSnippet(raw: string, maxLen = 320): string {
   return `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-export function formatSearxngResults(data: SearxngResponse, limit = 8): string {
+export function formatSearxngResults(
+  data: SearxngResponse,
+  limit = 8,
+  registerUrl?: (url: string) => string,
+): string {
   const sections: string[] = [];
 
   if (Array.isArray(data.answers) && data.answers.length > 0) {
@@ -103,7 +111,10 @@ export function formatSearxngResults(data: SearxngResponse, limit = 8): string {
       if (box.infobox) boxLines.push(`Summary: ${box.infobox.trim()}`);
       if (box.content) boxLines.push(cleanSnippet(box.content, 400));
       const officialUrl = box.urls?.find((u) => u.url)?.url;
-      if (officialUrl) boxLines.push(`URL: ${officialUrl}`);
+      if (officialUrl) {
+        const ref = registerUrl ? `[${registerUrl(officialUrl)}] ` : "";
+        boxLines.push(`URL: ${ref}${officialUrl}`);
+      }
       if (boxLines.length > 0) sections.push(boxLines.join("\n"));
     }
   }
@@ -122,9 +133,10 @@ export function formatSearxngResults(data: SearxngResponse, limit = 8): string {
     const formatted = items.map((r, i) => {
       const title = cleanSnippet(r.title ?? r.url ?? "(untitled)", 160);
       const url = r.url!.trim();
+      const prefix = registerUrl ? `[${registerUrl(url)}]` : `${i + 1}.`;
       const snippet = r.content ? cleanSnippet(r.content, 320) : "";
       const date = r.publishedDate ? r.publishedDate.trim().slice(0, 10) : "";
-      const lines = [`${i + 1}. ${title}`, `   URL: ${url}`];
+      const lines = [`${prefix} ${title}`, `   URL: ${url}`];
       if (date) lines.push(`   Date: ${date}`);
       if (snippet) lines.push(`   ${snippet}`);
       return lines.join("\n");
@@ -135,7 +147,13 @@ export function formatSearxngResults(data: SearxngResponse, limit = 8): string {
   return sections.join("\n\n").trim() || "(no search results)";
 }
 
-async function executeSearxngSearch(baseUrl: string, query: string, limit: number, timeoutMs: number): Promise<WebSearchResult> {
+async function executeSearxngSearch(
+  baseUrl: string,
+  query: string,
+  limit: number,
+  timeoutMs: number,
+  registerUrl?: (url: string) => string,
+): Promise<WebSearchResult> {
   const endpoint = new URL(`${baseUrl}/search`);
   endpoint.searchParams.set("q", query);
   endpoint.searchParams.set("format", "json");
@@ -157,7 +175,7 @@ async function executeSearxngSearch(baseUrl: string, query: string, limit: numbe
     const data = (await res.json()) as SearxngResponse;
     return {
       backend: "searxng",
-      output: formatSearxngResults(data, limit),
+      output: formatSearxngResults(data, limit, registerUrl),
     };
   } finally {
     clearTimeout(timer);
@@ -217,7 +235,7 @@ export async function executeWebSearch(opts: WebSearchOptions): Promise<WebSearc
 
   if (searxngUrl) {
     try {
-      return await executeSearxngSearch(searxngUrl, query, limit, timeoutMs);
+      return await executeSearxngSearch(searxngUrl, query, limit, timeoutMs, opts.registerUrl);
     } catch (err) {
       if (!donsetchBin) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -271,33 +289,13 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
   const url = parsed.toString();
   const maxChars = opts.maxChars ?? (opts.focus?.trim() ? 12_000 : 16_000);
   const timeoutMs = opts.timeoutMs ?? 30_000;
+  const checked = Boolean(opts.checkUrl || opts.pin);
 
-  // 1. Prefer `donsetch fetch` when installed (supports `--focus` and stealth escalation)
-  const bin = opts.checkUrl || opts.pin ? null : resolveDonsetchBinary();
-  if (bin) {
-    const args = [bin, "fetch", url];
-    if (opts.focus?.trim()) {
-      args.push("--focus", opts.focus.trim());
-    }
-    try {
-      const res = await runSubprocess(args, timeoutMs);
-      if (res.exitCode === 0 && res.stdout.trim().length > 0) {
-        const out = res.stdout.trim();
-        return {
-          backend: "donsetch",
-          url,
-          output: out.length > maxChars ? `${out.slice(0, maxChars)}\n\n[truncated]` : out,
-        };
-      }
-    } catch {
-      // Fall through to native fetch fallback
-    }
-  }
-
-  // 2. Native Bun fetch fallback
+  // 1. Native Bun fetch + linkedom/Readability DOM extraction first (fast, supports --focus,
+  // preserves tables/definition lists/absolute links, and respects sandbox checkUrl/pin).
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const checked = Boolean(opts.checkUrl || opts.pin);
+  let nativeErr: unknown = null;
   try {
     const headers = {
       "user-agent":
@@ -325,7 +323,6 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
     // Checked redirects: each hop goes through the caller's check (and is pinned again).
     for (let hops = 0; checked && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
       if (hops >= 5) throw new Error(`Too many redirects fetching ${url}`);
-      // Relative to the URL asked for (a pinned response's own url names the address).
       const next = new URL(res.headers.get("location")!, current).toString();
       const nextParsed = validateHttpUrl(next);
       const refused = opts.checkUrl ? await opts.checkUrl(nextParsed.toString()) : null;
@@ -343,16 +340,44 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
     const contentType = res.headers.get("content-type") ?? "";
     const finalUrl = res.url || current;
     const raw = await res.text();
-    const cleaned = contentType.toLowerCase().includes("html")
-      ? extractReadableMarkdown(raw, { url: finalUrl, focus: opts.focus, maxChars })
-      : raw.trim();
+    const isHtml = contentType.toLowerCase().includes("html");
+    const rawMarkdown = isHtml ? extractReadableMarkdown(raw, { url: finalUrl, maxChars: 64_000 }) : raw.trim();
+    const cleaned = isHtml ? extractReadableMarkdown(raw, { url: finalUrl, focus: opts.focus, maxChars }) : raw.trim();
     const output = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}\n\n[truncated]` : cleaned;
     return {
       backend: "fetch",
       url: finalUrl,
       output: output || "(empty response)",
+      rawMarkdown: rawMarkdown || "(empty response)",
     };
+  } catch (err) {
+    nativeErr = err;
   } finally {
     clearTimeout(timer);
   }
+
+  // 2. Fallback to `donsetch fetch` when installed and unsandboxed (helps on 403/429 bot walls).
+  const bin = checked ? null : resolveDonsetchBinary();
+  if (bin) {
+    const args = [bin, "fetch", url];
+    if (opts.focus?.trim()) {
+      args.push("--focus", opts.focus.trim());
+    }
+    try {
+      const res = await runSubprocess(args, timeoutMs);
+      if (res.exitCode === 0 && res.stdout.trim().length > 0) {
+        const out = res.stdout.trim();
+        return {
+          backend: "donsetch",
+          url,
+          output: out.length > maxChars ? `${out.slice(0, maxChars)}\n\n[truncated]` : out,
+          rawMarkdown: out,
+        };
+      }
+    } catch {
+      // Rethrow original native error below
+    }
+  }
+
+  throw nativeErr;
 }

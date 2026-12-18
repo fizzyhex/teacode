@@ -30,8 +30,8 @@ Agents have \`bash\`. Inside the \`bash\` environment, the \`teacode\` CLI (shor
 - \`tc ask '<json>'\`: ask the user 1-4 multiple-choice questions in a card and wait for the answers (\`tc ask --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for wide or multi-page web research; defaults to parent model and medium effort)
-- \`tc web_search <query> [--limit N]\`: search the web (returns titles, URLs, and snippets)
-- \`tc web_fetch <url> [--focus <topic>]\`: fetch a webpage as readable Markdown
+- \`tc web_search <query> [--limit N]\`: search the web (returns ref IDs like \`[w1]\`, titles, URLs, and snippets)
+- \`tc web_fetch <url|ref> [--focus <topic>]\`: fetch a webpage (by URL or search ref like \`w1\`) as readable Markdown
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
 - \`tc tab <list|focus|close> [tab_id]\`: list, focus, or close tabs in the workspace
 - \`tc skill <name|list>\`: load a skill's instructions or list enabled skills
@@ -180,8 +180,8 @@ export const RESEARCHER_SYSTEM_PROMPT = `You are a dedicated web research agent.
 Agents have \`bash\` (with \`teacode\` / \`tc\` CLI on PATH) and web research capabilities:
 - If you have built-in web search/fetch tools (e.g. \`search_web\`, \`google_web_search\`, \`web_search\`, \`web_fetch\`), prefer them directly.
 - Inside \`bash\`, you have web research CLI tools:
-  - \`tc web_search <query> [--limit N]\`: search the web (returns titles, URLs, and snippets)
-  - \`tc web_fetch <url> [--focus <topic>]\`: fetch a webpage as readable Markdown
+  - \`tc web_search <query> [--limit N]\`: search the web (returns ref IDs like \`[w1]\`, titles, URLs, and snippets)
+  - \`tc web_fetch <url|ref> [--focus <topic>]\`: fetch a webpage (by URL or search ref like \`w1\`) as readable Markdown
 - You can also use \`tc read <path>\` to inspect local project files (e.g. versions, configs) when helpful for your research.
 
 Guidelines:
@@ -274,6 +274,14 @@ export function shellYieldNote(shellId: string, others: RunningShellLine[] = [])
 /** The model's reply was only thinking: the one hidden re-prompt before the turn ends. */
 export function thinkingOnlyNote(): string {
   return formatNote("Continue: call a tool or reply to the user.");
+}
+
+/** Helpful non-guardrail note when a reply cites URLs that never appeared in tool outputs. */
+export function unseenUrlsNote(urls: string[]): string {
+  const list = urls.slice(0, 5).join(", ");
+  return formatNote(
+    `These URL(s) in your reply did not appear in tool outputs this session: ${list}. You can verify them with \`tc web_fetch\` or update your reply if needed.`,
+  );
 }
 
 /**

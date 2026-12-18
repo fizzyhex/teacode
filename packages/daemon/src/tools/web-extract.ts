@@ -247,7 +247,7 @@ function domToMarkdown(root: any, baseUrl?: string): string {
   return normalizeMarkdown(renderNode(root, baseUrl, 0));
 }
 
-function applyFocusFilter(markdown: string, focus: string, maxChars: number): string {
+export function applyFocusFilter(markdown: string, focus: string, maxChars: number): string {
   const cleanFocus = focus.trim();
   if (!cleanFocus || markdown.length <= Math.min(3_500, maxChars)) {
     return markdown;
