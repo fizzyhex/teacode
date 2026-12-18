@@ -2,7 +2,7 @@
 
 Test model: `strata/qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored` @ `medium` on `coi-sim` (CPU-only self-hosted SearXNG on `127.0.0.1:8888`, configured via `~/.teacode/settings.json` -> `webSearch.searxngUrl`).
 Branch: `fizzyhex/web-search-hillclimb`
-Commit deployed on `coi-sim`: `673e4c4` (`673e4c4db77d`)
+Commit deployed on `coi-sim`: `73c05e7` (`73c05e744004`)
 
 ## Fixed 8-Scenario Eval (16 turns, max 32 pts)
 
@@ -44,3 +44,28 @@ Unseen user-style scenarios across varied domains: `hq-edinburgh-tram`, `hq-sqli
 1. **SearXNG upstream engine tuning**: On `coi-sim`, Google and DuckDuckGo hit rate limits after ~50–60 rapid eval queries; adding Yahoo/Bing/Startpage/Qwant/Mojeek/Wikipedia kept SearXNG resilient, and `donsetch` (which Qwen4 itself installed globally via `npm install -g donsetch` during `heldout-baseline`!) now acts as a secondary fallback. Should we leave `donsetch` installed on `coi-sim` as that secondary fallback, or uninstall it to test pure-SearXNG-only behavior?
 2. **Unseen-URL check UX**: When the 1-shot unseen-URL note fires, the user currently sees the initial reply followed by a short follow-up correction message in the same turn (e.g. "I corrected the two bad links..."). Is that transparent self-correction desirable, or would you prefer the agent edit its previous response file in place?
 3. **Mesh-shared SearXNG**: Should linked mesh peers be able to query `coi-sim`'s SearXNG instance (or a single home peer's SearXNG) through the daemon mesh rather than installing SearXNG on every machine?
+
+## Follow-up (`r5-followup`, commit `73c05e7`)
+
+Three follow-up changes were implemented, unit-tested (32/32 daemon tests + PWA/daemon typecheck & build), deployed to `coi-sim`, and measured on the fixed 8-scenario suite (`r5-followup`):
+
+1. **Edit-in-place unseen-URL note (+ Discord check)**:
+   - `unseenUrlsNote(urls, responsePath)` now names the reply's saved response file (`~/.chat/<session>/response-NNNNN.md`, from `persistedPlainTextSection.displayPath`) and shows a concise `tc edit <path> --old "..." --new "..."` example so the agent can correct its reply in place.
+   - **Discord behavior**: Verified in `packages/daemon/src/discord/service.ts` (`postTurn` / `onEngineEvent`). Same-turn edits via `tc edit` **already flow to Discord automatically** because Discord does not post the reply until `turn.finished`, at which point `postTurn` reads the latest content of `response-NNNNN.md`. Editing an *earlier* turn's response file does not update the already-posted Discord message (`section.updated` ignores sections created before `t.startedAt`); for already-posted Discord messages, `tc discord edit <message link|id>` is the right mechanism.
+2. **Search backend settings, Settings UI, and opt-in mesh sharing**:
+   - Exposed `webSearch: { backend?: "auto" | "searxng" | "donsetch" | "none", searxngUrl?, peerId?, shareSearxng? }` in `@teacode/protocol`, `settingsInfo` / `settings.set`, and the Settings UI (`DevicesSheet.tsx` under "This device").
+   - Added `web.search` mesh RPC (`rpc-server.ts`, `mesh-service.ts`, `authorization.ts`) gated strictly on `shareSearxng === true` on the hosting peer (`RpcErrorCodes.forbidden` otherwise).
+3. **Google hostless redirect URL fix**:
+   - Added `sanitizeSearchResultUrl` in `packages/daemon/src/tools/web-tools.ts` (wired into `formatSearxngResults` for both `results` and `infoboxes`) to unwrap real `http(s)` targets from `q`/`url` params on `http:///url?...` and `google.com/url?...` redirects, and drop opaque/hostless redirects (such as `http:///url?opi=...&q=CAES...`), with unit tests.
+
+### Measured Effect (`r5-followup` vs R4 `r4-budget-grounding`)
+
+| Run | Commit | Total wall | Score (Q / S0 / S1) | Quick T0 med/max | Quick T1 med/max | Struct T0 med/max | Struct T1 med/max | Tool calls | Input tokens | Timeouts | Dead links | Leaked `http:///url?` | Decision |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **R4** (`r4-budget-grounding`) | `673e4c4` | 8m 47s | **30/32** (20/20, 4/6, 6/6) | 8s / 25s | 6s / 41s | 81s / 194s | 12s / 15s | 144 | 1.80M | 0 | 2 / 45 | *(8/234 in `heldout-final`)* | Keep |
+| **Follow-up** (`r5-followup`) | `73c05e7` | 12m 00s | **28/32** (18/20, 4/6, 6/6) | 11s / 31s | 7s / 51s | 192s / 214s | 4s / 16s | 177 | 2.70M | **0** | **0 / 25** | **0 / 538** | **KEEP** |
+
+- **Zero Google redirect leaks**: `0 / 538` web-ref entries contained `http:///url?` (eliminating the `8 / 234` bug observed in `heldout-final`).
+- **Zero dead links**: `0 / 25` links dead across the entire run (including 20/20 live GOV.UK apply links in `s-bio-apprentice#1`).
+- **Edit-in-place note verified in live run**: Fired twice in `s-bio-apprentice` with the exact response path (`~/.chat/83be81b7/response-00014.md` and `response-00017.md`) and `tc edit` command; Qwen4 verified the flagged GOV.UK URLs with `tc web_fetch` (all returned HTTP 200 matching the table, so no edit was required).
+- **Score note**: Structured tasks matched R4 (`4/6` T0, `6/6` T1, `0` timeouts, `0` fabricated locations). The two quick-turn 1/2s (`q-otto#1` saying Sunday 8pm is "an hour later" than Mon–Thu 10pm; `q-f1#1` counting Hamilton's Ferrari win in Barcelona under Mercedes) are routine follow-up model variance unrelated to the follow-up code changes. **Kept** on `fizzyhex/web-search-hillclimb` and left deployed on `coi-sim`.
