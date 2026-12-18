@@ -2,11 +2,12 @@
 //! 2026-12-18), as in the PWA (`packages/pwa/src/components/SiteChips.tsx`).
 //! The daemon fetches each site's icon from the site itself and serves it at
 //! `GET /favicon/<host>` (a linked device's session's sites at
-//! `/favicon/@<device>/<host>`, which the daemon gets from that device); each is fetched once, in the background, and kept for
-//! the window's life. A missing icon is a letter tile, and an icon that is
-//! mostly dark on a transparent background (`X-Teacode-Icon-Backing: light`)
-//! sits on a small light square. In a sandboxed session
-//! each chip is also marked with how its site was approved.
+//! `/favicon/@<device>/<host>`, which the daemon gets from that device); each
+//! is fetched once, in the background, and kept for the window's life. A
+//! missing icon is a letter tile, and an icon that is mostly dark on a
+//! transparent background (`X-Teacode-Icon-Backing: light`) sits on a small
+//! light square. A chip shows the icon and the domain only; in a sandboxed
+//! session its ring and hover tooltip say how the site was approved.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,13 +67,23 @@ pub(super) fn site_tile_hue(host: &str) -> u32 {
 /// How a sandboxed session's site was approved, as its chip says it ("approved by fizzy" when the name is known).
 pub(super) fn via_label(site: &ToolSite) -> Option<String> {
     match site.via.as_deref() {
-        Some("search") => Some("from search".into()),
+        Some("search") => Some("opened from search".into()),
         Some("person") => match site.by.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
             Some(by) => Some(format!("approved by {by}")),
             None => Some("approved by a person".into()),
         },
         Some("default") => Some("on the default list".into()),
         _ => None,
+    }
+}
+
+/// A chip's tooltip (the chip itself shows only the icon and the domain): the
+/// domain, and in a sandboxed session how it was approved, e.g.
+/// "github.com · opened from search". An owner session's is just the domain.
+pub(super) fn site_tooltip(site: &ToolSite) -> String {
+    match via_label(site) {
+        Some(via) => format!("{} · {via}", site_label(&site.host)),
+        None => site_label(&site.host).to_string(),
     }
 }
 
@@ -136,8 +147,7 @@ fn hsl(h: u32, s: f32, l: f32) -> gpui::Hsla {
     gpui::hsla(h as f32 / 360.0, s, l, 1.0)
 }
 
-fn site_chip(site: &ToolSite, show_via: bool, session_id: &str) -> AnyElement {
-    let via = via_label(site);
+fn site_chip(site: &ToolSite, session_id: &str) -> AnyElement {
     let ring = match site.via.as_deref() {
         Some("search") => tint(colors::ACCENT_BLUE(), 0.45),
         Some("person") => tint(colors::ACCENT_GREEN(), 0.45),
@@ -168,10 +178,7 @@ fn site_chip(site: &ToolSite, show_via: bool, session_id: &str) -> AnyElement {
             .child(site_letter(&site.host))
             .into_any_element(),
     };
-    let tip = match &via {
-        Some(v) => format!("{} · {v}", site.host),
-        None => site.host.clone(),
-    };
+    let tip = site_tooltip(site);
     div()
         .id(SharedString::from(format!("site-chip-{}", site.host)))
         .flex_shrink_0()
@@ -190,7 +197,6 @@ fn site_chip(site: &ToolSite, show_via: bool, session_id: &str) -> AnyElement {
         .tooltip(tooltip(tip, None))
         .child(icon_el)
         .child(div().max_w(px(200.0)).truncate().child(site_label(&site.host).to_string()))
-        .when_some(via.filter(|_| show_via), |d, v| d.child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(v)))
         .into_any_element()
 }
 
@@ -200,8 +206,6 @@ pub(super) fn render_site_chips(t: &ToolRunInfo) -> Option<AnyElement> {
     if sites.is_empty() {
         return None;
     }
-    // A search's chips share one mark (the caption says it); a fetch's single chip spells its own.
-    let show_via = t.tool != "web_search";
     let more = sites.len().saturating_sub(MAX_SITE_CHIPS);
     Some(
         div()
@@ -210,7 +214,7 @@ pub(super) fn render_site_chips(t: &ToolRunInfo) -> Option<AnyElement> {
             .items_center()
             .gap(px(5.0))
             .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(chips_caption(t)))
-            .children(sites.iter().take(MAX_SITE_CHIPS).map(|s| site_chip(s, show_via, &t.session_id)))
+            .children(sites.iter().take(MAX_SITE_CHIPS).map(|s| site_chip(s, &t.session_id)))
             .when(more > 0, |d| {
                 let rest = sites[MAX_SITE_CHIPS..].iter().map(|s| s.host.as_str()).collect::<Vec<_>>().join(", ");
                 d.child(
@@ -250,12 +254,18 @@ mod tests {
         assert_eq!(chips_caption(&card("web_search", json!([{ "host": "a.example" }]))), "Results from:");
         assert_eq!(chips_caption(&card("web_fetch", sites)), "Read from:");
         let site = |via: Option<&str>, by: Option<&str>| ToolSite { host: "a.example".into(), via: via.map(Into::into), by: by.map(Into::into) };
-        assert_eq!(via_label(&site(Some("search"), None)).as_deref(), Some("from search"));
+        assert_eq!(via_label(&site(Some("search"), None)).as_deref(), Some("opened from search"));
         assert_eq!(via_label(&site(Some("person"), Some("fizzy"))).as_deref(), Some("approved by fizzy"));
         // An older grant, or an answer that didn't say who.
         assert_eq!(via_label(&site(Some("person"), None)).as_deref(), Some("approved by a person"));
         assert_eq!(via_label(&site(Some("default"), None)).as_deref(), Some("on the default list"));
         assert_eq!(via_label(&site(None, None)), None);
+        // The chip shows the domain; the tooltip says how it was approved.
+        let full = |host: &str, via: Option<&str>, by: Option<&str>| ToolSite { host: host.into(), via: via.map(Into::into), by: by.map(Into::into) };
+        assert_eq!(site_tooltip(&full("github.com", Some("search"), None)), "github.com · opened from search");
+        assert_eq!(site_tooltip(&full("en.wikipedia.org", Some("default"), None)), "en.wikipedia.org · on the default list");
+        assert_eq!(site_tooltip(&full("www.bbc.co.uk", Some("person"), Some("fizzy"))), "bbc.co.uk · approved by fizzy");
+        assert_eq!(site_tooltip(&full("www.python.org", None, None)), "python.org");
         // An older daemon's card has no sites.
         let old: ToolRunInfo = serde_json::from_value(json!({
             "id": "t1", "sessionId": "s", "tool": "web_fetch", "title": "x", "status": "completed", "exitCode": 0, "startedAt": "t",

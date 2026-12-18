@@ -37,11 +37,11 @@ export function siteTileHue(host: string): number {
   return h;
 }
 
-/** How a sandboxed session's site was approved, as its chip says it ("approved by fizzy" when the name is known). */
+/** How a sandboxed session's site was approved, as its chip's tooltip says it ("approved by fizzy" when the name is known). */
 export function viaLabel(site: Pick<ToolSite, "via" | "by">): string | null {
   switch (site.via) {
     case "search":
-      return "from search";
+      return "opened from search";
     case "person":
       return site.by?.trim() ? `approved by ${site.by.trim()}` : "approved by a person";
     case "default":
@@ -49,6 +49,16 @@ export function viaLabel(site: Pick<ToolSite, "via" | "by">): string | null {
     default:
       return null;
   }
+}
+
+/**
+ * A chip's tooltip (the chip itself shows only the icon and the domain): the
+ * domain, and in a sandboxed session how it was approved, e.g.
+ * "github.com · opened from search". An owner session's is just the domain.
+ */
+export function siteTooltip(site: Pick<ToolSite, "host" | "via" | "by">): string {
+  const via = viaLabel(site);
+  return via ? `${siteLabel(site.host)} · ${via}` : siteLabel(site.host);
 }
 
 /** The line before a card's chips. */

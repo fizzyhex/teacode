@@ -1,8 +1,9 @@
 // The sites a web_search returned, or a web_fetch or browser call opened, as
-// favicon chips under the card (lib/favicons.ts). In a sandboxed session each
-// chip also says how its site was approved.
-import { useEffect, useState } from "preact/hooks";
-import { chipsCaption, fetchFavicon, type FaviconLook, MAX_SITE_CHIPS, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel } from "../lib/favicons.ts";
+// favicon chips under the card (lib/favicons.ts). A chip shows the icon and the
+// domain only; how a sandboxed session's site was approved is in its tooltip
+// (hover), which a tap shows on a touch screen.
+import { useEffect, useRef, useState } from "preact/hooks";
+import { chipsCaption, fetchFavicon, type FaviconLook, MAX_SITE_CHIPS, siteLabel, siteLetter, siteTileHue, siteTooltip, toolSites } from "../lib/favicons.ts";
 import type { ToolRunInfo, ToolSite } from "../lib/protocol.ts";
 import { storedAuth } from "../state/store.ts";
 
@@ -29,14 +30,41 @@ function Favicon({ host, sessionId }: { host: string; sessionId: string }) {
   );
 }
 
-function SiteChip({ site, showVia, sessionId }: { site: ToolSite; showVia: boolean; sessionId: string }) {
-  const via = viaLabel(site);
-  const title = via ? `${site.host} · ${via}` : site.host;
+/** How long a tapped chip's tooltip stays up on a touch screen. */
+const TAP_TIP_MS = 3000;
+
+function SiteChip({ site, sessionId }: { site: ToolSite; sessionId: string }) {
+  const tip = siteTooltip(site);
+  // Touch screens have no hover: a tap shows the tooltip for a moment (a second tap hides it).
+  const [tapped, setTapped] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
+  const onPointerUp = (e: PointerEvent) => {
+    if (e.pointerType === "mouse") return;
+    if (timer.current) clearTimeout(timer.current);
+    setTapped((open) => {
+      if (!open) timer.current = setTimeout(() => setTapped(false), TAP_TIP_MS);
+      return !open;
+    });
+  };
   return (
-    <span class={`site-chip${site.via ? ` site-chip-${site.via}` : ""}`} title={title} data-host={site.host}>
+    <span
+      class={`site-chip${site.via ? ` site-chip-${site.via}` : ""}`}
+      title={tip}
+      aria-label={tip}
+      role="img"
+      data-host={site.host}
+      onPointerUp={onPointerUp}
+    >
       <Favicon host={site.host} sessionId={sessionId} />
-      <span class="site-chip-name">{siteLabel(site.host)}</span>
-      {showVia && via && <span class="site-chip-via">{via}</span>}
+      <span class="site-chip-name" aria-hidden="true">
+        {siteLabel(site.host)}
+      </span>
+      {tapped && (
+        <span class="site-chip-tip" role="tooltip">
+          {tip}
+        </span>
+      )}
     </span>
   );
 }
@@ -46,13 +74,11 @@ export function SiteChips({ tool }: { tool: ToolRunInfo }) {
   if (sites.length === 0) return null;
   const shown = sites.slice(0, MAX_SITE_CHIPS);
   const more = sites.length - shown.length;
-  // A search's chips share one mark (the caption says it); a fetch's single chip spells its own.
-  const showVia = tool.tool !== "web_search";
   return (
     <div class="site-chips">
       <span class="site-chips-caption">{chipsCaption(tool)}</span>
       {shown.map((s) => (
-        <SiteChip key={s.host} site={s} showVia={showVia} sessionId={tool.sessionId} />
+        <SiteChip key={s.host} site={s} sessionId={tool.sessionId} />
       ))}
       {more > 0 && <span class="site-chip site-chip-more" title={sites.slice(MAX_SITE_CHIPS).map((s) => s.host).join(", ")}>+{more}</span>}
     </div>

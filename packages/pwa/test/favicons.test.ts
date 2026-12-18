@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel, wantsBacking, faviconPath } from "../src/lib/favicons.ts";
+import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel, wantsBacking, faviconPath, siteTooltip } from "../src/lib/favicons.ts";
 
 describe("favicon chips", () => {
   const sites = [{ host: "www.bbc.co.uk", via: "search" as const }, { host: "tamarcrossings.org.uk" }];
@@ -20,12 +20,20 @@ describe("favicon chips", () => {
   });
 
   test("how each site was approved", () => {
-    expect(viaLabel({ via: "search" })).toBe("from search");
+    expect(viaLabel({ via: "search" })).toBe("opened from search");
     expect(viaLabel({ via: "person", by: "fizzy" })).toBe("approved by fizzy");
     // An older grant, or an answer that didn't say who.
     expect(viaLabel({ via: "person" })).toBe("approved by a person");
     expect(viaLabel({ via: "default" })).toBe("on the default list");
     expect(viaLabel({})).toBeNull();
+  });
+
+  test("the chip shows the domain; its tooltip says how the site was approved", () => {
+    expect(siteTooltip({ host: "github.com", via: "search" })).toBe("github.com · opened from search");
+    expect(siteTooltip({ host: "en.wikipedia.org", via: "default" })).toBe("en.wikipedia.org · on the default list");
+    expect(siteTooltip({ host: "www.bbc.co.uk", via: "person", by: "fizzy" })).toBe("bbc.co.uk · approved by fizzy");
+    // An owner session has no approval source.
+    expect(siteTooltip({ host: "www.python.org" })).toBe("python.org");
   });
 
   test("labels and letter tiles", () => {

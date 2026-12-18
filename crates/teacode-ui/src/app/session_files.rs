@@ -184,12 +184,8 @@ fn fetch(session_id: &str, norm: &str) -> Option<PathBuf> {
     Some(file)
 }
 
-/// `GET <path>` from the daemon this window talks to (plain HTTP, its token): the body of a 200.
-pub(super) fn daemon_get(path: &str) -> Option<Vec<u8>> {
-    daemon_get_with_headers(path).map(|(body, _)| body)
-}
-
-/// Like `daemon_get`, with the response's headers (name lower-cased, value trimmed).
+/// `GET <path>` from the daemon this window talks to (plain HTTP, its token): the body of a 200
+/// and the response's headers (name lower-cased, value trimmed).
 pub(super) fn daemon_get_with_headers(path: &str) -> Option<(Vec<u8>, Vec<(String, String)>)> {
     let url = daemon_url()?;
     let scheme = url.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_else(|| "ws".into());
