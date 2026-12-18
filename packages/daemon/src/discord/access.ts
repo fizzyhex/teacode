@@ -28,6 +28,8 @@ const SPENT_PASS_MS = 60 * 60_000;
 
 interface CoinPass {
   guildId: string;
+  /** Where the coin was given: their next message there is answered, mention or not. */
+  channelId: string;
   expiresAt: number;
   /** The session its one prompt went to, and when. */
   spent?: { sessionId: string; at: number };
@@ -62,10 +64,16 @@ export class DiscordAccess {
   ) {}
 
   /** The owner's 🪙: one prompt in this server, to be sent within COIN_PASS_MS. Replaces an unspent one. */
-  grantPass(userId: string, guildId: string): void {
+  grantPass(userId: string, guildId: string, channelId: string): void {
     const held = this.passes.get(userId);
     if (held?.spent && this.now() - held.spent.at < SPENT_PASS_MS) return;
-    this.passes.set(userId, { guildId, expiresAt: this.now() + COIN_PASS_MS });
+    this.passes.set(userId, { guildId, channelId, expiresAt: this.now() + COIN_PASS_MS });
+  }
+
+  /** The channel an open pass was given in (their next message there needs no mention). */
+  passChannel(userId: string): string | null {
+    const pass = this.passes.get(userId);
+    return pass && !pass.spent && pass.expiresAt > this.now() ? pass.channelId : null;
   }
 
   /** Whether the user holds an unspent, unexpired pass for this server. */

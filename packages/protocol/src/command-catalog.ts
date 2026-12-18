@@ -336,7 +336,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
       },
       {
         name: "coins",
-        description: "Your 🪙 on someone's picture gives them one prompt",
+        description: "Your 🪙 on someone's message: their next one gets an answer",
         level: "owner",
         options: [{ name: "on", description: "On or off", type: "boolean", required: true }],
       },

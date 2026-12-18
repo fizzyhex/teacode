@@ -677,20 +677,19 @@ describe("short replies, line by line", () => {
 
 describe("coin passes", () => {
   let offset = 0;
-  const PIC = { id: "a9", filename: "cat.png", size: 10, url: "https://cdn.discordapp.com/x/cat.png", proxy_url: "", content_type: "image/png" };
 
-  async function withPicture(over: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  async function withMessage(over: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
     offset = 0;
     await configured({ now: () => Date.now() + offset });
-    const pic = message({ author: STRANGER, content: "look", mentions: [], attachments: [PIC], ...over });
-    fake.route("GET", "/channels/:c/messages/:m", () => pic);
-    return pic;
+    const said = message({ author: STRANGER, content: "just words", mentions: [], ...over });
+    fake.route("GET", "/channels/:c/messages/:m", () => said);
+    return said;
   }
 
-  const coin = (pic: Record<string, unknown>, by = OWNER.id, name = "🪙") =>
-    fake.dispatch("MESSAGE_REACTION_ADD", { user_id: by, channel_id: "C1", message_id: pic.id, guild_id: "G1", emoji: { id: null, name } });
+  const coin = (said: Record<string, unknown>, by = OWNER.id, name = "🪙") =>
+    fake.dispatch("MESSAGE_REACTION_ADD", { user_id: by, channel_id: "C1", message_id: said.id, guild_id: "G1", emoji: { id: null, name } });
 
-  const ticked = (pic: Record<string, unknown>) => reactions("PUT", String(pic.id)).includes("✅");
+  const ticked = (said: Record<string, unknown>) => reactions("PUT", String(said.id)).includes("✅");
 
   async function turnOn(): Promise<void> {
     const reconnected = fake.waitForIdentify();
@@ -699,55 +698,63 @@ describe("coin passes", () => {
   }
 
   test("off (the default): the owner's 🪙 does nothing", async () => {
-    const pic = await withPicture();
-    coin(pic);
+    const said = await withMessage();
+    coin(said);
     await sleep(200);
-    expect(ticked(pic)).toBe(false);
+    expect(ticked(said)).toBe(false);
     fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER }));
     await sleep(200);
     expect(await engine.listSessions()).toHaveLength(0);
   });
 
-  test("on: the owner's 🪙 on a picture gets a ✅, and its poster may send one prompt", async () => {
-    const pic = await withPicture();
+  test("on: the owner's 🪙 on any message gets a ✅, and its author's next message there is answered, no mention needed", async () => {
+    const said = await withMessage();
     await turnOn();
-    coin(pic);
-    await until(() => ticked(pic), "the ✅");
+    coin(said);
+    await until(() => ticked(said), "the ✅");
     expect(sends()).toHaveLength(0);
-    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER, content: `<@${BOT.id}> one` }));
+    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER, content: "one", mentions: [] }));
     await until(() => sends("C1")[0], "answer");
     const [session] = await sessionsTitled("#general");
     expect((await engine.getSession(session!.id))!.messages[0]!.author).toMatchObject({ id: "discord:3", kind: "guest" });
-    // Spent: the next one is ignored.
+    // Spent: the next one is ignored, mention or not.
     fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER, content: `<@${BOT.id}> two` }));
+    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER, content: "three", mentions: [] }));
     await sleep(250);
     expect((await engine.getSession(session!.id))!.messages.filter((m) => m.author?.id === "discord:3")).toHaveLength(1);
     expect(server.discord.canChat("discord:3", session!.id)).toBe(false);
   });
 
-  test("only the owner's 🪙, and only on a picture", async () => {
-    const pic = await withPicture();
+  test("elsewhere in the server, the pass needs a mention", async () => {
+    const said = await withMessage();
+    await turnOn();
+    coin(said);
+    await until(() => ticked(said), "the ✅");
+    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER, channel_id: "C2", content: "hi", mentions: [] }));
+    await sleep(200);
+    expect(await engine.listSessions()).toHaveLength(0);
+    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER, channel_id: "C2" }));
+    await until(() => sends("C2")[0], "answer");
+  });
+
+  test("only the owner's 🪙 counts", async () => {
+    const said = await withMessage();
     await turnOn();
     server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
-    coin(pic, GUEST.id);
-    coin(pic, OWNER.id, "👍");
+    coin(said, GUEST.id);
+    coin(said, OWNER.id, "👍");
     await sleep(200);
-    expect(ticked(pic)).toBe(false);
-    const words = message({ author: STRANGER, content: "just words", mentions: [] });
-    fake.route("GET", "/channels/:c/messages/:m", () => words);
-    coin(words);
-    await sleep(200);
-    expect(ticked(words)).toBe(false);
+    expect(ticked(said)).toBe(false);
     fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER }));
     await sleep(200);
     expect(await engine.listSessions()).toHaveLength(0);
   });
 
   test("a pass not used within five minutes is gone", async () => {
-    const pic = await withPicture();
+    const said = await withMessage();
     await turnOn();
-    coin(pic);
-    await until(() => ticked(pic), "the ✅");
+    coin(said);
+    await until(() => ticked(said), "the ✅");
     offset = 5 * 60_000 + 1;
     fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER }));
     await sleep(250);

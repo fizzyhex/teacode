@@ -64,12 +64,6 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
 const COIN = "\u{1FA99}";
 const PASS_GIVEN = "\u2705";
 
-/** A message showing a picture: an image attachment, or an image or gif embed (a pasted link). */
-function hasPicture(msg: { attachments?: readonly APIAttachment[]; embeds?: readonly { type?: string; image?: unknown; thumbnail?: unknown }[] }): boolean {
-  const attached = (msg.attachments ?? []).some((a) => a.content_type?.startsWith("image/") || IMAGE_EXT.test(a.filename));
-  return attached || (msg.embeds ?? []).some((e) => e.type === "image" || e.type === "gifv" || Boolean(e.image));
-}
-
 /** A picture's type from its first bytes, or undefined when it isn't one teacode knows. */
 export function sniffImage(b: Uint8Array): string | undefined {
   const at = (i: number, ...v: number[]) => v.every((x, k) => b[i + k] === x);
@@ -369,7 +363,7 @@ export class DiscordService {
     return this.status();
   }
 
-  /** Whether the owner's 🪙 on a picture gives its poster one prompt. */
+  /** Whether the owner's 🪙 on a message gives its author one prompt. */
   coinPasses(): boolean {
     return readSettings(this.opts.home).discord?.coinPasses === true;
   }
@@ -655,15 +649,15 @@ export class DiscordService {
   }
 
   /**
-   * The owner's 🪙 on a picture (coin passes on): its poster may send one prompt within five
-   * minutes. The bot's ✅ on the picture is all that says so.
+   * The owner's 🪙 on a message (coin passes on): its author's next message there, within five
+   * minutes, is answered (one prompt). The bot's ✅ on the message is all that says so.
    */
   private async onReaction(r: Running, d: GatewayMessageReactionAddDispatchData): Promise<void> {
     if (d.emoji.id || d.emoji.name !== COIN || !d.guild_id || !this.coinPasses()) return;
     if (!r.access.isOwner(d.user_id)) return;
     const msg = await r.rest.message(d.channel_id, d.message_id).catch(() => null);
-    if (!msg || msg.author.bot || msg.webhook_id || r.access.isOwner(msg.author.id) || !hasPicture(msg)) return;
-    r.access.grantPass(msg.author.id, d.guild_id);
+    if (!msg || msg.author.bot || msg.webhook_id || r.access.isOwner(msg.author.id)) return;
+    r.access.grantPass(msg.author.id, d.guild_id, d.channel_id);
     await r.rest.react(d.channel_id, d.message_id, PASS_GIVEN);
   }
 
@@ -680,7 +674,11 @@ export class DiscordService {
     if (!speaker) return;
     // A thread still waiting on its start buttons takes any message: it picks for the user.
     const waiting = r.store.threadChoice(msg.channel_id) !== null;
-    const route = waiting ? ({ kind: "choice" } as const) : routeMessage(msg, { botUserId: r.botUserId, store: r.store });
+    const route = waiting ? ({ kind: "choice" } as const) : routeMessage(msg, {
+          botUserId: r.botUserId,
+          store: r.store,
+          addressed: Boolean(speaker.pass) && r.access.passChannel(msg.author.id) === msg.channel_id,
+        });
     if (!route) return;
 
     const text = cleanContent(msg, r.botUserId, {

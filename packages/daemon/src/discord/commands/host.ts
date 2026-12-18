@@ -64,7 +64,7 @@ export interface CommandHost {
   guestModels(): ModelInfo[];
   /** The owner's list of models for guests (`provider/id`, in order). */
   setGuestModels(keys: string[]): void;
-  /** Whether the owner's 🪙 on a picture gives its poster one prompt (`/teacode coins`). */
+  /** Whether the owner's 🪙 on a message gives its author one prompt (`/teacode coins`). */
   coinPasses(): boolean;
   setCoinPasses(on: boolean): void;
   /** The sandbox core's availability and folder network grants (`/teacode sandbox`). */

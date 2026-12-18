@@ -23,7 +23,7 @@ export function mentionsUser(msg: Pick<GatewayMessageCreateDispatchData, "mentio
 
 export function routeMessage(
   msg: GatewayMessageCreateDispatchData,
-  ctx: { botUserId: string; store: DiscordStore },
+  ctx: { botUserId: string; store: DiscordStore; /** Answer it as if it mentioned the bot (a coin pass's channel). */ addressed?: boolean },
 ): MessageRoute | null {
   const guildId = msg.guild_id ?? null;
   const ref = msg.message_reference;
@@ -41,7 +41,7 @@ export function routeMessage(
     return { kind: "session", sessionId: own?.sticky ? own.sessionId : scope.sessionId, noFollowUp: false };
   }
   if (!guildId) return { kind: "create", scopeId: msg.channel_id, scopeKind: "dm", guildId: null };
-  if (!mentionsUser(msg, ctx.botUserId)) return null;
+  if (!ctx.addressed && !mentionsUser(msg, ctx.botUserId)) return null;
   const personal = ctx.store.personal(msg.channel_id, msg.author.id);
   if (personal?.sticky) return { kind: "session", sessionId: personal.sessionId, noFollowUp: false };
   if (scope) return { kind: "session", sessionId: scope.sessionId, noFollowUp: false };

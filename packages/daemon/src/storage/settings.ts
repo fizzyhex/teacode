@@ -84,7 +84,7 @@ export interface DiscordSettings {
    * first is their default. Unset or empty: just the daemon's default chat model.
    */
   guestModels?: string[];
-  /** The owner's 🪙 on someone's picture gives them one prompt (5 minutes to use it). Owner-only toggle; absent: off. */
+  /** The owner's 🪙 on someone's message gives them one prompt (their next message there is answered) (5 minutes to use it). Owner-only toggle; absent: off. */
   coinPasses?: boolean;
 }
 
