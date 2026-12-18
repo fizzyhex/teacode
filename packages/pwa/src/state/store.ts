@@ -615,6 +615,8 @@ function handleDaemonEvent(event: DaemonEvent): void {
       devicesSelected.value = null;
       remoteSettings.value = null;
     }
+    // Opened from a device's pill before it answered: its settings once it does.
+    configureFocused(devicesFocus.value);
     return;
   }
 
