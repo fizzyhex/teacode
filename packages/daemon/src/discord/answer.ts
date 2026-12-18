@@ -80,6 +80,8 @@ export interface TurnSummary {
   durationMs: number;
   toolCalls: number;
   error?: string;
+  /** The sites the turn opened (viewing.ts `viewingLine`): a small line above the Details button. */
+  viewing?: string;
 }
 
 /**
@@ -376,28 +378,33 @@ function clipFence(text: string, room: number): string {
 }
 
 /** Adds the footer to the last message when it fits there; otherwise it goes on its own. */
-function fitsFooter(components: APIMessageTopLevelComponent[], footer: APIMessageTopLevelComponent): boolean {
-  const cost = components.reduce((n, c) => n + componentCost(c), 0) + componentCost(footer);
-  const chars = components.reduce((n, c) => n + componentChars(c), 0) + componentChars(footer);
+function fitsFooter(components: APIMessageTopLevelComponent[], footer: APIMessageTopLevelComponent | APIMessageTopLevelComponent[]): boolean {
+  const more = Array.isArray(footer) ? footer : [footer];
+  const cost = components.reduce((n, c) => n + componentCost(c), 0) + more.reduce((n, c) => n + componentCost(c), 0);
+  const chars = components.reduce((n, c) => n + componentChars(c), 0) + more.reduce((n, c) => n + componentChars(c), 0);
   return cost <= LIMITS.components && chars <= LIMITS.text;
 }
 
 /**
  * A turn that used tools ends with its Details button (how long it took and
- * what ran are in there); one that didn't ends with the answer. Puts it on
- * the last message when it fits there; `separate`: it goes in one of its own.
+ * what ran are in there), and the sites it opened above it ("viewing: …");
+ * one that didn't ends with the answer. Puts them on the last message when
+ * they fit there; `separate`: they go in one of their own.
  */
 export function placeDetailsFooter(
   messages: { components: APIMessageTopLevelComponent[] }[],
   turn: TurnSummary,
   emoji?: (key: string) => string | undefined,
-): { footer: APIMessageTopLevelComponent | null; separate: boolean } {
+): { footer: APIMessageTopLevelComponent[] | null; separate: boolean } {
   const detailsId = turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
-  if (!detailsId) return { footer: null, separate: false };
-  const footer: APIMessageTopLevelComponent = { type: ComponentType.ActionRow, components: [detailsButton(detailsId, emoji)] };
+  const footer: APIMessageTopLevelComponent[] = [
+    ...(turn.viewing ? [textDisplay(`-# ${turn.viewing}`)] : []),
+    ...(detailsId ? [{ type: ComponentType.ActionRow, components: [detailsButton(detailsId, emoji)] } as APIMessageTopLevelComponent] : []),
+  ];
+  if (footer.length === 0) return { footer: null, separate: false };
   const last = messages[messages.length - 1];
   if (last && fitsFooter(last.components, footer)) {
-    last.components = [...last.components, footer];
+    last.components = [...last.components, ...footer];
     return { footer, separate: false };
   }
   return { footer, separate: true };
@@ -462,7 +469,7 @@ export async function postAnswer(opts: {
   if (separateFooter && footer && ids.length < room) {
     ids.push(
       await out.send({
-        ...messageBody([footer], SUPPRESS_NOTIFICATIONS),
+        ...messageBody(footer, SUPPRESS_NOTIFICATIONS),
         allowed_mentions: { parse: [] },
       }),
     );

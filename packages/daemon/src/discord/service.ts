@@ -42,6 +42,7 @@ import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
 import { StatusCards } from "./status.ts";
 import { ProgressLines, type ProgressPlace } from "./progress.ts";
+import { viewedHosts, viewingLine } from "./viewing.ts";
 import { PagePreviews } from "./page-preview.ts";
 import { channelOutlet, InteractionOutlet, type Outlet } from "./outlet.ts";
 import { placeIdOf, whereOf } from "./commands/interaction.ts";
@@ -170,6 +171,8 @@ interface TurnTrack {
   sectionIds: Set<string>;
   dropped: Set<string>;
   tools: Set<string>;
+  /** The sites its web fetches and browser opened, in order, once each (subagents' too): "viewing: …". */
+  sites: string[];
 }
 
 interface Running {
@@ -240,6 +243,12 @@ export class DiscordService {
       r.previews.onChange(change);
       if (change.kind !== "action") r.progress.refresh(change.sessionId);
     });
+    // A site's favicon arrived: the progress lines naming it take its colour.
+    const offFavicons = engine.favicons.onChange((host) => {
+      const r = this.running;
+      if (!r) return;
+      for (const [sessionId, t] of this.turns) if (t.sites.includes(host)) r.progress.refresh(sessionId);
+    });
     // Guests' models are the owner's list: agents acting on a guest's turn can't reach others either.
     engine.setModelPolicy((c) => {
       if (c.author.via !== "discord" || c.author.kind !== "guest") return null;
@@ -250,6 +259,7 @@ export class DiscordService {
     return async () => {
       off();
       offBrowser();
+      offFavicons();
       engine.setModelPolicy(null);
       await this.queue(() => this.stop());
       this.engine = null;
@@ -548,6 +558,7 @@ export class DiscordService {
           const b = running.previews.button(sessionId, turnId);
           return b ? [b] : [];
         },
+        viewing: (sessionId) => this.viewing(running, this.turns.get(sessionId)),
         track: (p) => this.track(p),
         log: this.log,
         afterMs: this.opts.progressAfterMs,
@@ -1274,7 +1285,7 @@ export class DiscordService {
         if (e.subagentId) return;
         this.latestTurn.set(e.sessionId, e.turnId);
         r.progress.started(e.sessionId, e.turnId);
-        const t: TurnTrack = { turnId: e.turnId, startedAt: e.startedAt ?? new Date().toISOString(), sectionIds: new Set(), dropped: new Set(), tools: new Set() };
+        const t: TurnTrack = { turnId: e.turnId, startedAt: e.startedAt ?? new Date().toISOString(), sectionIds: new Set(), dropped: new Set(), tools: new Set(), sites: [] };
         this.turns.set(e.sessionId, t);
         void this.engine?.store
           .loadMeta(e.sessionId)
@@ -1300,9 +1311,16 @@ export class DiscordService {
       case "section.dropped":
         if (!e.subagentId) this.turns.get(e.sessionId)?.dropped.add(e.sectionId);
         return;
-      case "tool.finished":
-        if (!e.subagentId) this.turns.get(e.sessionId)?.tools.add(e.tool.id);
+      case "tool.finished": {
+        const t = this.turns.get(e.sessionId);
+        if (!e.subagentId) t?.tools.add(e.tool.id);
+        const hosts = viewedHosts(e.tool).filter((h) => t && !t.sites.includes(h));
+        if (t && hosts.length) {
+          t.sites.push(...hosts);
+          r.progress.refresh(e.sessionId);
+        }
         return;
+      }
       case "turn.finished": {
         if (e.subagentId) return;
         const t = this.turns.get(e.sessionId);
@@ -1327,6 +1345,12 @@ export class DiscordService {
       default:
         return;
     }
+  }
+
+  /** "viewing: …" for a turn, coloured from the sites' favicons (grey until known); "" when it opened none. */
+  private viewing(r: Running, t: TurnTrack | undefined): string {
+    if (!t?.sites.length) return "";
+    return viewingLine(r.emoji, t.sites, (host) => this.engine?.favicons.colour(host) ?? "grey");
   }
 
   private noteSection(sessionId: string, sectionId: string): void {
@@ -1407,6 +1431,7 @@ export class DiscordService {
         durationMs: e.durationMs ?? 0,
         toolCalls: t?.tools.size ?? 0,
         error: e.error,
+        viewing: this.viewing(r, t) || undefined,
       };
       // Share re-renders the answer from these.
       r.store.setAnswerSections(e.sessionId, e.turnId, sections.map((s) => s.id));

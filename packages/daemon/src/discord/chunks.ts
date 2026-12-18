@@ -111,8 +111,9 @@ export async function postChunks(opts: {
       : { parse: [] };
     const lead = first && target.lead ? target.lead : undefined;
     const detailsId = last && turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
+    const viewing = last && turn.viewing ? `\n-# ${turn.viewing}` : "";
     const body: RESTPostAPIChannelMessageJSONBody = {
-      content: lead ? `${lead}\n${line}` : line,
+      content: `${lead ? `${lead}\n${line}` : line}${viewing}`,
       ...(detailsId ? { components: [actionRow([detailsButton(detailsId, opts.emoji)])] } : {}),
       allowed_mentions: allowed,
       ...reply,

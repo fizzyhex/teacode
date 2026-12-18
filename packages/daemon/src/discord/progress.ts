@@ -42,6 +42,8 @@ export interface ProgressDeps {
   emoji(): EmojiSet;
   /** More buttons after Details (Preview Page, while there's a page to preview). */
   buttons?(sessionId: string, turnId: string): APIButtonComponent[];
+  /** The sites the turn has opened so far (viewing.ts `viewingLine`), or "": a second line under the label. */
+  viewing?(sessionId: string): string;
   track<T>(p: Promise<T>): Promise<T>;
   log(msg: string): void;
   afterMs?: number;
@@ -200,10 +202,12 @@ export class ProgressLines {
     ).catch((err: unknown) => this.deps.log(`discord: removing the progress line failed: ${describe(err)}`));
   }
 
-  /** What the line says now: the latest label, and its time once it has run a while. */
-  private text(line: Line): string {
+  /** What the line says now: the latest label, and its time once it has run a while; under it, the sites viewed. */
+  private text(sessionId: string, line: Line): string {
     const run = Date.now() - line.labelAt;
-    return progressText(this.deps.emoji(), line.label!, run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS) ? run : undefined);
+    const label = progressText(this.deps.emoji(), line.label!, run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS) ? run : undefined);
+    const viewing = this.deps.viewing?.(sessionId) ?? "";
+    return viewing ? `${label}\n-# ${viewing}` : label;
   }
 
   private extra(sessionId: string, line: Line): APIButtonComponent[] {
@@ -224,7 +228,7 @@ export class ProgressLines {
 
   /** Whether the message shows what the line says now. */
   private current(sessionId: string, line: Line): boolean {
-    return this.text(line) === line.shown && ProgressLines.buttonsKey(this.extra(sessionId, line)) === line.shownButtons;
+    return this.text(sessionId, line) === line.shown && ProgressLines.buttonsKey(this.extra(sessionId, line)) === line.shownButtons;
   }
 
   /** While the line is up, its time is kept current (an edit only when the text changed). */
@@ -248,7 +252,7 @@ export class ProgressLines {
     }
     const { out, target } = place;
     line.out = out;
-    const content = this.text(line);
+    const content = this.text(sessionId, line);
     line.shown = content;
     line.lastEditAt = Date.now();
     this.tick(sessionId, line);
@@ -294,7 +298,7 @@ export class ProgressLines {
     const id = await line.posting;
     if (!id || line.ended || !line.out || !line.label) return;
     if (this.current(sessionId, line)) return;
-    const content = this.text(line);
+    const content = this.text(sessionId, line);
     line.shown = content;
     line.lastEditAt = Date.now();
     line.editing = this.deps

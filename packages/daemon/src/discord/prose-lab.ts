@@ -243,7 +243,7 @@ export class ProseLab {
     }));
     if (rendered.overflow) messages[messages.length - 1]?.files.push("response.md");
     const { footer, separate } = placeDetailsFooter(messages, summary);
-    if (footer && separate) messages.push({ components: [footer], files: [] });
+    if (footer && separate) messages.push({ components: footer, files: [] });
     return { ...base, kind: "v2", messages: messages.filter((m) => m.components.length > 0 || m.files.length > 0) };
   }
 
