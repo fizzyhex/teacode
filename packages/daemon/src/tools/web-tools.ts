@@ -80,6 +80,7 @@ interface SearxngResponse {
   results?: SearxngResultItem[];
   answers?: Array<string | { answer?: string }>;
   infoboxes?: SearxngInfobox[];
+  unresponsive_engines?: unknown[];
 }
 
 function cleanSnippet(raw: string, maxLen = 320): string {
@@ -173,9 +174,17 @@ async function executeSearxngSearch(
       throw new Error(`SearXNG HTTP ${res.status} ${res.statusText}${body ? `: ${body.slice(0, 200)}` : ""}`);
     }
     const data = (await res.json()) as SearxngResponse;
+    const output = formatSearxngResults(data, limit, registerUrl);
+    if (
+      output === "(no search results)" &&
+      Array.isArray(data.unresponsive_engines) &&
+      data.unresponsive_engines.length > 0
+    ) {
+      throw new Error(`SearXNG returned 0 results (${data.unresponsive_engines.length} upstream engines throttled)`);
+    }
     return {
       backend: "searxng",
-      output: formatSearxngResults(data, limit, registerUrl),
+      output,
     };
   } finally {
     clearTimeout(timer);

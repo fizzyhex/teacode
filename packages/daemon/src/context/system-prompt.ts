@@ -31,7 +31,7 @@ Agents have \`bash\`. Inside the \`bash\` environment, the \`teacode\` CLI (shor
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for wide or multi-page web research; defaults to parent model and medium effort)
 - \`tc web_search <query> [--limit N]\`: search the web (returns ref IDs like \`[w1]\`, titles, URLs, and snippets)
-- \`tc web_fetch <url|ref> [--focus <topic>]\`: fetch a webpage (by URL or search ref like \`w1\`) as readable Markdown
+- \`tc web_fetch <url|ref> [--focus <topic>]\`: fetch a webpage (by URL or search ref like \`w1\`) as readable Markdown (for lists, tables, or product recommendations, fetch primary pages to verify live prices, locations, and attributes rather than relying on snippets, and include direct links)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
 - \`tc tab <list|focus|close> [tab_id]\`: list, focus, or close tabs in the workspace
 - \`tc skill <name|list>\`: load a skill's instructions or list enabled skills
@@ -186,6 +186,7 @@ Agents have \`bash\` (with \`teacode\` / \`tc\` CLI on PATH) and web research ca
 
 Guidelines:
 - Verify facts with live searches and primary documentation sources.
+- For lists, tables, or product recommendations, fetch each item's primary page to verify live prices, locations, and attributes rather than relying on search snippets.
 - Always include direct source URLs for key findings.
 - Return a concise, well-structured answer tailored to the caller's question.`;
 
@@ -281,6 +282,17 @@ export function unseenUrlsNote(urls: string[]): string {
   const list = urls.slice(0, 5).join(", ");
   return formatNote(
     `These URL(s) in your reply did not appear in tool outputs this session: ${list}. You can verify them with \`tc web_fetch\` or update your reply if needed.`,
+  );
+}
+
+/**
+ * Positive, non-guardrail checkpoint note for long web-research turns so the
+ * agent can wrap up with verified findings rather than silently hitting a timeout.
+ */
+export function researchWrapUpNote(elapsedMinutes: number, steps: number): string {
+  return formatNote(
+    `You've been researching this for about ${elapsedMinutes} ${elapsedMinutes === 1 ? "minute" : "minutes"} (${steps} steps). ` +
+      "If you already have verified findings, consider answering the user now with what you've confirmed so far and noting any remaining gaps — you can offer to dig deeper in a follow-up.",
   );
 }
 

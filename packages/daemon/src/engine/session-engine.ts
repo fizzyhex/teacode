@@ -92,6 +92,7 @@ import {
   licensingClearanceNote,
   mentionNote,
   modelRef,
+  researchWrapUpNote,
   secondAnswerNote,
   type MentionedInstance,
   type MentionedModel,
@@ -4020,9 +4021,11 @@ export class SessionEngine {
     // Step backstop (see turn-steps.ts): at the limit the model gets one last
     // call, told to stop and report, instead of the turn ending in silence.
     const maxSteps = maxTurnSteps();
+    const turnStartedAt = Date.now();
     let stepLimitHit = false;
     let lastStepRanTools = false;
     let unseenUrlNudged = false;
+    let wrapUpNudged = false;
     /** Replies streamed but not yet written; the turn's end writes what is left. */
     const openSections = new OpenSections();
     const replyAuthor = sectionAuthorOf(resolved);
@@ -4035,6 +4038,16 @@ export class SessionEngine {
         if (iter >= maxSteps) {
           stepLimitHit = true;
           await this.injectNote(sessionId, stepLimitNote(maxSteps), opts.subagentId);
+        } else if (
+          iter > 0 &&
+          !wrapUpNudged &&
+          !nativeAgent &&
+          (effectiveRole === "researcher" || this.webEvidence.hasWebEvidence(sessionId)) &&
+          (iter >= 40 || Date.now() - turnStartedAt >= 240_000)
+        ) {
+          wrapUpNudged = true;
+          const elapsedMin = Math.max(1, Math.round((Date.now() - turnStartedAt) / 60_000));
+          await this.injectNote(sessionId, researchWrapUpNote(elapsedMin, iter), opts.subagentId);
         }
 
         // Unread messages join the turn here, before the log is read for this

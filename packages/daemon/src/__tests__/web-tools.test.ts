@@ -105,6 +105,22 @@ describe("web-tools SearXNG backend & settings", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("throws when SearXNG returns 0 results due to throttled upstream engines", async () => {
+    server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return Response.json({
+          results: [],
+          unresponsive_engines: [["google", "too many requests"], ["duckduckgo", "access denied"]],
+        });
+      },
+    });
+    await expect(
+      executeWebSearch({ query: "test", searxngUrl: `http://127.0.0.1:${server.port}` }),
+    ).rejects.toThrow("upstream engines throttled");
+  });
 });
 
 import { extractReadableMarkdown } from "../tools/web-extract.ts";
