@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { AppIconPicker } from "./AppIconPicker.tsx";
 import { AvailabilityRow, DeviceSettingsGroups } from "./DeviceSettings.tsx";
 import { MeshConstellation } from "./MeshConstellation.tsx";
+import { pillTarget } from "../lib/device-settings.ts";
 import { checkEndpointName, endpointKey } from "../lib/endpoints.ts";
 import { formatRelativeTime } from "../lib/format.ts";
 import type { PeerInfo } from "../lib/protocol.ts";
@@ -118,6 +119,8 @@ export function DevicesSheet() {
   // The device being configured; a linked one only while it's linked and online.
   const selectedPeer = allPeers.find((p) => p.deviceId === devicesSelected.value && p.state === "linked") ?? null;
   const remote = selectedPeer && remoteSettings.value?.deviceId === selectedPeer.deviceId ? remoteSettings.value : null;
+  // Opened from a device's pill: that device in the centre (configured too when it can be: see openDevicesSheet).
+  const centred = selectedPeer?.deviceId ?? pillTarget(allPeers, focus, self.id).centre;
   const linked = allPeers.filter((p) => p.state === "linked");
   const tailnet = allPeers.filter((p) => p.state !== "linked");
   const paired = pairedDevices.value.filter((d) => d.kind !== "daemon");
@@ -181,8 +184,11 @@ export function DevicesSheet() {
           <MeshConstellation
             self={self}
             peerList={allPeers}
-            selected={selectedPeer ? selectedPeer.deviceId : null}
-            onSelect={(id) => void selectDevicesTarget(id)}
+            selected={centred}
+            onSelect={(id) => {
+              devicesFocus.value = null;
+              void selectDevicesTarget(id);
+            }}
           />
           {linked.length > 0 && (
             <p class="dev-mesh-caption">

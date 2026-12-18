@@ -1258,6 +1258,7 @@ impl TeaCodeApp {
                     if let Ok(list) = serde_json::from_value::<Vec<PeerInfo>>(val) {
                         self.devices_ui.peers = list;
                         self.drop_unreachable_target(cx);
+                        self.configure_focused(cx);
                     }
                 }
                 "peer.link" => {
@@ -1413,13 +1414,12 @@ impl TeaCodeApp {
                 .find(|p| p.device_id == r.device_id && super::device_settings::can_configure(p))
                 .cloned()
         });
-        let (nodes, edges) = mesh_layout(
-            &self_id,
-            &local_name,
-            local_os.as_deref(),
-            &snap.peers,
-            selected_peer.as_ref().map(|p| p.device_id.as_str()),
-        );
+        // Opened from a device's pill: that device in the centre (configured too when it can be).
+        let centre = selected_peer
+            .as_ref()
+            .map(|p| p.device_id.clone())
+            .or_else(|| super::device_settings::pill_target(&snap.peers, self.devices_ui.focus_device.as_deref(), &self_id).0);
+        let (nodes, edges) = mesh_layout(&self_id, &local_name, local_os.as_deref(), &snap.peers, centre.as_deref());
         let pos = self.mesh_positions(&nodes);
         let mut picks: HashMap<String, MeshPick> = HashMap::new();
         if live {

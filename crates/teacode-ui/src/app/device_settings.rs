@@ -57,6 +57,18 @@ pub(super) fn can_configure(peer: &PeerInfo) -> bool {
     peer.state == PeerLinkState::Linked
 }
 
+/// The Devices sheet opened from a device's pill (owner, 2026-12-18): that
+/// device goes in the centre of the mesh (`.0`), and when it's a linked device
+/// that's online its settings show below, over the mesh (`.1`). This device,
+/// none, or one the list doesn't have (yet): the sheet as usual.
+pub(super) fn pill_target(peers: &[PeerInfo], device_id: Option<&str>, self_id: &str) -> (Option<String>, bool) {
+    let Some(id) = device_id.filter(|id| *id != self_id) else { return (None, false) };
+    match peers.iter().find(|p| p.device_id == id) {
+        Some(p) => (Some(p.device_id.clone()), can_configure(p)),
+        None => (None, false),
+    }
+}
+
 /// The mesh with `selected` (a peer's id; None: this device) in the centre and
 /// every other device on the orbit, in a stable order so nodes slide from slot
 /// to slot when the centre changes. Edges are the peers with a link to this
@@ -329,9 +341,35 @@ impl TeaCodeApp {
             .collect()
     }
 
+    /// The device in the centre of the mesh: the one being configured, else the
+    /// one whose pill opened the sheet, else this device (None).
+    pub(super) fn mesh_centre(&self) -> Option<String> {
+        let self_id = self.local_device_id().unwrap_or_else(|| "self".into());
+        let configured = self.devices_ui.remote.as_ref().and_then(|r| {
+            self.devices_ui.peers.iter().find(|p| p.device_id == r.device_id && can_configure(p)).map(|p| p.device_id.clone())
+        });
+        configured.or_else(|| pill_target(&self.devices_ui.peers, self.devices_ui.focus_device.as_deref(), &self_id).0)
+    }
+
+    /// Opened from a linked, online device's pill: its settings, over the mesh
+    /// (now, or once the peer list says it is).
+    pub(super) fn configure_focused(&mut self, cx: &mut Context<Self>) {
+        if !self.devices_ui.open {
+            return;
+        }
+        let Some(id) = self.devices_ui.focus_device.clone() else { return };
+        if self.devices_ui.remote.as_ref().is_some_and(|r| r.device_id == id) {
+            return;
+        }
+        let self_id = self.local_device_id().unwrap_or_else(|| "self".into());
+        if pill_target(&self.devices_ui.peers, Some(&id), &self_id).1 {
+            self.select_devices_target(Some(id), cx);
+        }
+    }
+
     fn current_mesh_nodes(&self) -> Vec<MeshNode> {
         let self_id = self.local_device_id().unwrap_or_else(|| "self".into());
-        let selected = self.devices_ui.remote.as_ref().map(|r| r.device_id.clone());
+        let selected = self.mesh_centre();
         mesh_layout(
             &self_id,
             &self.local_device_name(),
@@ -348,6 +386,10 @@ impl TeaCodeApp {
         let current = self.devices_ui.remote.as_ref().map(|r| r.device_id.clone());
         if current == device_id {
             return;
+        }
+        // Another device chosen on the mesh: the pill's device no longer holds the centre.
+        if self.devices_ui.focus_device.is_some() && self.devices_ui.focus_device != device_id {
+            self.devices_ui.focus_device = None;
         }
         let from = self.mesh_positions(&self.current_mesh_nodes());
         self.devices_ui.pan = Some((Instant::now(), from));
@@ -402,7 +444,10 @@ impl TeaCodeApp {
         let Some(id) = self.devices_ui.remote.as_ref().map(|r| r.device_id.clone()) else { return };
         let reachable = self.devices_ui.peers.iter().any(|p| p.device_id == id && can_configure(p));
         if !reachable {
+            let focus = self.devices_ui.focus_device.clone();
             self.select_devices_target(None, cx);
+            // The pill's device stays in the centre, just not configured.
+            self.devices_ui.focus_device = focus;
         }
     }
 
@@ -975,6 +1020,21 @@ mod tests {
             peer("dev-mac", "studio-mac", PeerLinkState::Offline),
             peer("ts-nas", "nas", PeerLinkState::Installable),
         ]
+    }
+
+    #[test]
+    fn a_device_pill_centres_its_device_and_configures_it_when_linked_and_online() {
+        let ps = peers();
+        assert_eq!(pill_target(&ps, Some("dev-coi"), "dev-self"), (Some("dev-coi".to_string()), true));
+        let (nodes, _) = mesh_layout("dev-self", "cayd-pc", None, &ps, pill_target(&ps, Some("dev-coi"), "dev-self").0.as_deref());
+        assert_eq!(nodes.iter().find(|n| n.centre).map(|n| n.id.as_str()), Some("dev-coi"));
+        // Offline or not linked: centred, nothing to configure.
+        assert_eq!(pill_target(&ps, Some("dev-mac"), "dev-self"), (Some("dev-mac".to_string()), false));
+        assert_eq!(pill_target(&ps, Some("ts-nas"), "dev-self"), (Some("ts-nas".to_string()), false));
+        // This device, none, or one the list doesn't have (yet): the sheet as usual.
+        assert_eq!(pill_target(&ps, Some("dev-self"), "dev-self"), (None, false));
+        assert_eq!(pill_target(&ps, None, "dev-self"), (None, false));
+        assert_eq!(pill_target(&[], Some("dev-coi"), "dev-self"), (None, false));
     }
 
     #[test]

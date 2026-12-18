@@ -10,6 +10,7 @@ import {
 import { captureLaunchIcon, takeReinstallFragment } from "../lib/reinstall.ts";
 import { drafts } from "../lib/drafts.ts";
 import { deviceLookup, thisDeviceOf } from "../lib/devices.ts";
+import { pillTarget } from "../lib/device-settings.ts";
 import { setDeviceLabelSource } from "../lib/pills.ts";
 import { setProviderLabelSource } from "../lib/providers.ts";
 import { isEmptySession } from "../lib/empty-session.ts";
@@ -1162,18 +1163,26 @@ export async function renameSession(id: string, title: string): Promise<void> {
 export function openDevicesSheet(focusDevice: string | null = null): void {
   if (!isOwner.value) return;
   devicesFocus.value = focusDevice;
-  // The sheet opens on this device; a linked one is a tap on the mesh away.
+  // The sheet opens on this device; a linked one is a tap on the mesh away,
+  // unless it was opened from that device's pill (configureFocused).
   devicesSelected.value = null;
   remoteSettings.value = null;
   mcpSheetOpen.value = false;
   approvalsSheetOpen.value = false;
   runOnSheetOpen.value = false;
   devicesSheetOpen.value = true;
+  configureFocused(focusDevice);
   if (!isDemoMesh()) {
-    void loadPeers();
+    void loadPeers().then(() => configureFocused(focusDevice));
     void loadSettings();
     void loadPairedDevices();
   }
+}
+
+/** Opened from a linked, online device's pill: its settings, over the mesh (once the peer list says it is). */
+function configureFocused(deviceId: string | null): void {
+  if (!deviceId || !devicesSheetOpen.value || devicesFocus.value !== deviceId || devicesSelected.value === deviceId) return;
+  if (pillTarget(peers.value, deviceId, daemonIdentity.value?.deviceId ?? null).configure) void selectDevicesTarget(deviceId);
 }
 
 export function openMcpSheet(): void {

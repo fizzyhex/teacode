@@ -43,6 +43,19 @@ export function canConfigure(peer: PeerInfo): boolean {
 }
 
 /**
+ * The Devices sheet opened from a device's pill (owner, 2026-12-18): that
+ * device goes in the centre of the mesh, and when it's a linked device that's
+ * online its settings show below, over the mesh. This device, or none: the
+ * sheet as usual. A device not (yet) in the list is centred once it is.
+ */
+export function pillTarget(peers: readonly PeerInfo[], deviceId: string | null, selfId: string | null): { centre: string | null; configure: boolean } {
+  if (!deviceId || deviceId === selfId) return { centre: null, configure: false };
+  const peer = peers.find((p) => p.deviceId === deviceId);
+  if (!peer) return { centre: null, configure: false };
+  return { centre: peer.deviceId, configure: canConfigure(peer) };
+}
+
+/**
  * The mesh visual with `selected` (a peer's deviceId; null: this device) in the
  * centre and every other device on the orbit, in a stable order so a node
  * slides from slot to slot when the centre changes. Lines are the links this

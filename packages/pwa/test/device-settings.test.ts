@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canConfigure, magicKeyLine, meshLayout, searxngSources, usesSearxng, webSearchLine } from "../src/lib/device-settings.ts";
+import { canConfigure, magicKeyLine, meshLayout, pillTarget, searxngSources, usesSearxng, webSearchLine } from "../src/lib/device-settings.ts";
 import type { PeerInfo } from "../src/lib/protocol.ts";
 
 const SELF = { id: "dev-self", name: "cayd-pc", os: "win32" };
@@ -42,6 +42,19 @@ describe("mesh visual", () => {
     // Same nodes, same lines: only where they sit changed.
     expect(after.nodes.map((n) => n.id).sort()).toEqual(before.nodes.map((n) => n.id).sort());
     expect(after.edges.map((e) => e.to)).toEqual(before.edges.map((e) => e.to));
+  });
+
+  test("opened from a device's pill: that device in the centre, its settings shown when it's linked and online", () => {
+    // A linked device that answers: centred and configured over the mesh.
+    expect(pillTarget(PEERS, "dev-coi", SELF.id)).toEqual({ centre: "dev-coi", configure: true });
+    expect(meshLayout(SELF, PEERS, pillTarget(PEERS, "dev-coi", SELF.id).centre).nodes.find((n) => n.centre)?.id).toBe("dev-coi");
+    // Offline, or not linked: centred, nothing to configure.
+    expect(pillTarget(PEERS, "dev-mac", SELF.id)).toEqual({ centre: "dev-mac", configure: false });
+    expect(pillTarget(PEERS, "ts-nas", SELF.id)).toEqual({ centre: "ts-nas", configure: false });
+    // This device, no device, or one the list doesn't have (yet): the sheet as usual.
+    expect(pillTarget(PEERS, SELF.id, SELF.id)).toEqual({ centre: null, configure: false });
+    expect(pillTarget(PEERS, null, SELF.id)).toEqual({ centre: null, configure: false });
+    expect(pillTarget([], "dev-coi", SELF.id)).toEqual({ centre: null, configure: false });
   });
 
   test("a chosen device past the sixth still makes it into the visual", () => {

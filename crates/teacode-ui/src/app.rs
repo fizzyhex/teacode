@@ -3253,6 +3253,7 @@ impl TeaCodeApp {
                 self.devices_ui.peers = peers;
                 self.devices_ui.peers_loading = false;
                 self.drop_unreachable_target(cx);
+                self.configure_focused(cx);
             }
             DaemonEvent::PeerInstallProgress { target, step, status, message } => {
                 self.apply_peer_install_progress(crate::protocol::PeerInstallProgress {

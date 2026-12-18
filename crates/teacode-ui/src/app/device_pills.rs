@@ -192,10 +192,12 @@ impl TeaCodeApp {
         }
     }
 
-    /// Opens Devices with `device_id`'s row marked.
+    /// Opens Devices on `device_id`: its row marked, it in the centre of the
+    /// mesh, and its settings below when it's a linked device that's online.
     pub(super) fn open_devices_focused(&mut self, device_id: &str, cx: &mut Context<Self>) {
         self.open_devices_sheet(cx);
         self.devices_ui.focus_device = Some(device_id.to_string());
+        self.configure_focused(cx);
         cx.notify();
     }
 
