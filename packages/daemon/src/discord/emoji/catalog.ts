@@ -6,6 +6,8 @@
 // image (the animated bubbles) is uploaded as it is. Embedding lives in
 // assets.generated.ts (scripts/gen-emoji-assets.ts regenerates it from here).
 
+import { STANDIN_COLOURS } from "./standins.ts";
+
 export interface EmojiSpec {
   /** What the code asks for: `provider:<name>` or `ui:<name>`. */
   key: string;
@@ -75,6 +77,12 @@ const GLYPHS: Record<string, [name: string, icon: string, rotate?: number]> = {
   gaming_r: ["gaming_r", "assets/discord/emots/gaming-r-128.gif"],
   wine_l: ["wine_l", "assets/discord/emots/wine-l-128.gif"],
   wine_r: ["wine_r", "assets/discord/emots/wine-r-128.gif"],
+  // Favicon stand-ins (owner, 2026-12-18): a line-boiled circle before each domain of a
+  // "viewing:" line, coloured from the site's favicon (emoji/standins.ts). Rebuilt by
+  // scripts/gen-favicon-standins.ts from the owner's three frames.
+  ...Object.fromEntries(
+    STANDIN_COLOURS.map((c): [string, [string, string]] => [`site_${c}`, [`site_${c}`, `assets/discord/standins/standin-${c}-128.webp`]]),
+  ),
 };
 
 export const EMOJI_CATALOG: readonly EmojiSpec[] = [

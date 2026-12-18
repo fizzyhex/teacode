@@ -84,3 +84,46 @@ export async function svgToWebp(svg: string, opts: SvgToWebpOptions = {}): Promi
     resvg.free();
   }
 }
+
+/** Encodes RGBA pixels (not premultiplied) as a lossless WebP that keeps every pixel exactly. */
+export async function rgbaToWebp(data: Uint8Array, width: number, height: number): Promise<Uint8Array> {
+  await load();
+  const out = await encodeWebp({ data: new Uint8ClampedArray(data), width, height } as ImageData, { lossless: 1, exact: 1, quality: 100 });
+  return new Uint8Array(out);
+}
+
+/**
+ * Draws a raster image (PNG, JPEG or GIF bytes) or an SVG at `size`×`size`,
+ * fitted and centred: a PNG of it and its pixels (RGBA, not premultiplied).
+ * `nearest`: scaled up nearest-neighbour (pixel art, small icons).
+ */
+export async function rasterizeIcon(
+  bytes: Uint8Array,
+  mime: string,
+  size: number,
+  opts: { nearest?: boolean } = {},
+): Promise<{ png: Uint8Array; pixels: Uint8Array }> {
+  await load();
+  const svg =
+    mime === "image/svg+xml"
+      ? new TextDecoder().decode(bytes)
+      : `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">` +
+        `<image width="${size}" height="${size}" preserveAspectRatio="xMidYMid meet"${opts.nearest ? ' image-rendering="optimizeSpeed"' : ""} ` +
+        `href="data:${mime};base64,${Buffer.from(bytes).toString("base64")}"/></svg>`;
+  const resvg = new Resvg(svg, { fitTo: { mode: "width", value: size }, font: { loadSystemFonts: false } });
+  const img = resvg.render();
+  try {
+    if (img.width === 0 || img.height === 0) throw new Error("empty image");
+    // resvg's pixels are premultiplied.
+    const pixels = new Uint8Array(img.pixels);
+    for (let i = 0; i < pixels.length; i += 4) {
+      const a = pixels[i + 3]!;
+      if (a === 0 || a === 255) continue;
+      for (let k = 0; k < 3; k++) pixels[i + k] = Math.min(255, Math.round((pixels[i + k]! * 255) / a));
+    }
+    return { png: img.asPng(), pixels };
+  } finally {
+    img.free();
+    resvg.free();
+  }
+}
