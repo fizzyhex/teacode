@@ -473,13 +473,47 @@ export class SandboxService implements SandboxControl {
       host.stop();
       return fail(`the sandbox couldn't start (${err instanceof Error ? err.message : String(err)})`);
     }
-    // The shared Python, set up in the background the first time a sandboxed session starts.
+    // Opt-in only: never download the sandbox toolchain or uv Python packages in the background unless the owner enabled them.
+    const sbxTools = readSettings(this.deps.home).sandboxTools;
+    if (sbxTools?.python === true) {
+      void this.python?.ensure().then((s) => {
+        if (s.state === "failed") this.log(`shared Python: ${s.reason}`);
+      });
+    }
+    if (sbxTools?.toolchain === true) {
+      void this.tools?.ensure((msg) => this.log(`tools: ${msg}`));
+    }
+    return { ok: true, runner };
+  }
+
+  /** Explicitly start setting up the opt-in uv Python environment (and yt-dlp). */
+  triggerPythonSetup(): void {
     void this.python?.ensure().then((s) => {
       if (s.state === "failed") this.log(`shared Python: ${s.reason}`);
     });
-    // Likewise pandoc, ImageMagick, ripgrep (pinned downloads) and the system's ffmpeg.
+  }
+
+  /** Explicitly start downloading the opt-in sandbox toolchain (pandoc, ImageMagick, ripgrep). */
+  triggerToolchainSetup(): void {
     void this.tools?.ensure((msg) => this.log(`tools: ${msg}`));
-    return { ok: true, runner };
+  }
+
+  /** Current status of optional sandbox tools (without triggering any background downloads). */
+  toolsStatus(): {
+    pandoc: string;
+    imagemagick: string;
+    ripgrep: string;
+    ffmpeg: string;
+    python: string;
+  } {
+    const py = this.python?.state;
+    return {
+      pandoc: this.tools?.state("pandoc")?.state ?? "absent",
+      imagemagick: this.tools?.state("imagemagick")?.state ?? "absent",
+      ripgrep: this.tools?.state("ripgrep")?.state ?? "absent",
+      ffmpeg: this.tools?.state("ffmpeg")?.state ?? "absent",
+      python: py?.state ?? "absent",
+    };
   }
 
   private stage(): Promise<{ srtWin: string | null; runtime: StagedRuntime | null }> {

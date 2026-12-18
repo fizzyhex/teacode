@@ -4,6 +4,7 @@ import type { EndpointAutostart, OpenAICompatEndpoint } from "@teacode/protocol"
 import { LOCAL_OPENAI_SERVERS, normalizeBaseUrl, type LocalServerKind, type OpenAICompatSource } from "../models/openai-compat.ts";
 import { compareVersions, readVersion } from "../providers/platform.ts";
 import { shellQuote } from "./command.ts";
+import { findGitExecutable } from "../tools/shell.ts";
 import type { TipCandidate, TipDetector } from "./tip-service.ts";
 
 /**
@@ -321,6 +322,61 @@ export function autostartDetector(deps: {
         if (tip) tips.push(tip);
       }
       return tips;
+    },
+  };
+}
+
+/** Windows: warn when Git for Windows isn't installed and offer a one-click winget install. */
+export function missingGitDetector(deps: {
+  platform?: string;
+  findGit?: () => string | null;
+  whichWinget?: () => string | null;
+} = {}): TipDetector {
+  const platform = deps.platform ?? process.platform;
+  const findGit = deps.findGit ?? (() => findGitExecutable({ platform }));
+  const whichWinget = deps.whichWinget ?? (() => Bun.which("winget"));
+  return {
+    id: "missing-git",
+    async detect() {
+      if (platform !== "win32") return [];
+      if (findGit()) return [];
+      const hasWinget = Boolean(whichWinget());
+      const argv = hasWinget
+        ? [
+            "winget",
+            "install",
+            "--id",
+            "Git.Git",
+            "-e",
+            "--source",
+            "winget",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+          ]
+        : [];
+      return [
+        {
+          id: "missing-git",
+          category: "setup",
+          title: "Git for Windows isn't installed",
+          body: "teacode needs Git for Windows for bash commands, git branches, and the sandbox.",
+          actionLabel: hasWinget ? "Install Git" : "Open git-scm.com",
+          ...(hasWinget
+            ? {
+                action: {
+                  kind: "run" as const,
+                  argv,
+                  commandPreview: argv.map(shellQuote).join(" "),
+                },
+              }
+            : {
+                action: {
+                  kind: "open-url" as const,
+                  url: "https://git-scm.com/downloads/win",
+                },
+              }),
+        } as unknown as TipCandidate,
+      ];
     },
   };
 }

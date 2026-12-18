@@ -163,22 +163,51 @@ export const AGY_DISCORD_SYSTEM_PROMPT = agyDiscordSystemPrompt();
  * writes for the session's surface: a subagent answers its parent, and
  * researcher and licensing agents keep their own prompts.
  */
+/** Strip unavailable tools and describe non-bash shells honestly so prompts never advertise broken tools. */
+export function applyRuntimeCapabilities(
+  prompt: string,
+  opts: { webSearch?: boolean; browser?: boolean; shellKind?: "bash" | "wsl" | "cmd" | "powershell" },
+): string {
+  let out = prompt;
+  if (opts.webSearch === false) {
+    out = out.replace(/^- `tc web_search[^\n]*\n/gm, "");
+  }
+  if (opts.browser === false) {
+    out = out.replace(/^- `tc browser[^\n]*\n/gm, "");
+  }
+  if (opts.shellKind === "cmd") {
+    out = out.replace(
+      "Agents have `bash`. Inside the `bash` environment, the `teacode` CLI",
+      "Agents have Windows `cmd.exe` (Git Bash is not installed). Inside the shell environment, the `teacode` CLI",
+    );
+  }
+  return out;
+}
+
 export function systemPromptFor(
   role: AgentRole,
   surface?: SessionSurface,
   /** The session's own writing guide (the prose lab's), in place of the embedded one. */
   prose?: string,
-  /** Optional per-device prompt additions (memory section, magic images one-liner). */
-  opts: { memory?: boolean; magicImages?: boolean } = {},
+  /** Optional per-device prompt additions and runtime capability gates. */
+  opts: {
+    memory?: boolean;
+    magicImages?: boolean;
+    webSearch?: boolean;
+    browser?: boolean;
+    shellKind?: "bash" | "wsl" | "cmd" | "powershell";
+  } = {},
 ): string {
-  if (role === "researcher") return withMagicImagesText(RESEARCHER_SYSTEM_PROMPT, opts.magicImages);
+  if (role === "researcher") {
+    return applyRuntimeCapabilities(withMagicImagesText(RESEARCHER_SYSTEM_PROMPT, opts.magicImages), opts);
+  }
   if (role === "licensing") return LICENSING_SYSTEM_PROMPT;
   const memory = opts.memory === true;
   let base: string;
   if (surface !== "discord") base = withMemoryText(STATIC_SYSTEM_PROMPT, memory);
   else if (prose !== undefined) base = discordSystemPrompt(prose, memory);
   else base = memory ? DISCORD_STATIC_SYSTEM_PROMPT_WITH_MEMORY : DISCORD_STATIC_SYSTEM_PROMPT;
-  return withMagicImagesText(base, opts.magicImages);
+  return applyRuntimeCapabilities(withMagicImagesText(base, opts.magicImages), opts);
 }
 
 /**

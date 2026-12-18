@@ -2003,9 +2003,19 @@ impl TeaCodeApp {
         )
     }
 
-    /// Calm, persistent sign-in error bar shown above the composer while auth fails.
+    /// Calm, persistent sign-in or startup error bar shown above the composer while auth or daemon startup fails.
     pub(super) fn render_auth_banner(&self) -> Option<AnyElement> {
-        let hint = self.auth_error.as_ref()?;
+        let (title, hint) = if let Some(hint) = self.auth_error.as_ref() {
+            ("Can't sign in to the daemon", hint)
+        } else if !self.connected {
+            if let Some(issue) = self.daemon_startup_issue.as_ref() {
+                ("Can't start the daemon", issue)
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
         Some(
             div()
                 .w_full()
@@ -2033,7 +2043,7 @@ impl TeaCodeApp {
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::TEXT_PRIMARY())
-                                .child("Can't sign in to the daemon"),
+                                .child(title),
                         )
                         .child(
                             div()

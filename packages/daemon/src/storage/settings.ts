@@ -24,6 +24,7 @@ import {
   MagicImagesLicenceSchema,
   type MagicImagesLicence,
   type MagicImagesSetInput,
+  type SandboxToolsSettings,
 } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import { cleanIdleMinutes } from "../push/attendance.ts";
@@ -70,6 +71,8 @@ export interface DaemonSettings {
   webSearch?: WebSearchSettings;
   /** Magic images (Openverse stock photos). Secret stays in settings.json (0600) and is never sent to clients. */
   magicImages?: MagicImagesSettings;
+  /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep) and uv Python/yt-dlp. Off by default. */
+  sandboxTools?: SandboxToolsSettings;
   /**
    * "Open sites from web results without asking" (Devices -> This device): in a sandboxed
    * session, the sites a `tc web_search` returned open without an ask until the turn ends
@@ -346,6 +349,18 @@ export function mergeMagicImages(
   };
 }
 
+export function parseSandboxTools(raw: unknown): SandboxToolsSettings | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const toolchain = r.toolchain === true ? true : undefined;
+  const python = r.python === true ? true : undefined;
+  if (!toolchain && !python) return undefined;
+  return {
+    ...(toolchain ? { toolchain } : {}),
+    ...(python ? { python } : {}),
+  };
+}
+
 /** Reads the settings; a missing or corrupt file gives the defaults. */
 export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
@@ -353,6 +368,7 @@ export function readSettings(home: string): DaemonSettings {
   const discord = parseDiscord(raw.discord);
   const webSearch = parseWebSearch(raw.webSearch);
   const magicImages = parseMagicImages(raw.magicImages);
+  const sandboxTools = parseSandboxTools(raw.sandboxTools);
   return {
     approvals: parseApprovals(raw),
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
@@ -368,6 +384,7 @@ export function readSettings(home: string): DaemonSettings {
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
     ...(webSearch ? { webSearch } : {}),
     ...(magicImages ? { magicImages } : {}),
+    ...(sandboxTools ? { sandboxTools } : {}),
     ...(discord ? { discord } : {}),
   };
 }
@@ -435,6 +452,11 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
     const cleaned = parseMagicImages(patch.magicImages);
     if (cleaned) next.magicImages = cleaned;
     else delete next.magicImages;
+  }
+  if (patch.sandboxTools !== undefined) {
+    const cleaned = parseSandboxTools(patch.sandboxTools);
+    if (cleaned) next.sandboxTools = cleaned;
+    else delete next.sandboxTools;
   }
   // Endpoints saved before ids get theirs (the name they were known by) whenever the file is saved.
   if (!patch.endpoints && Array.isArray(next.endpoints)) next.endpoints = next.endpoints.map(withId);
@@ -521,5 +543,6 @@ export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = 
       licence: s.magicImages?.licence ?? "any",
       hideSensitive: s.magicImages?.hideSensitive !== false,
     },
+    ...(s.sandboxTools ? { sandboxTools: s.sandboxTools } : {}),
   };
 }

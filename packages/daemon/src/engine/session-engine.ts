@@ -80,6 +80,9 @@ import { teacodeHome } from "../models/native/common.ts";
 import { readSettings } from "../storage/settings.ts";
 import { OpenverseClient } from "../magic-images/openverse.ts";
 import { hasMagicImageSyntax, magicImagesFailureNote, resolveMagicImages } from "../magic-images/resolver.ts";
+import { detectWebSearchAvailability } from "../dependencies/dependencies.ts";
+import { locateAgentBrowser } from "../browser/agent-browser.ts";
+import { resolveBashExecutable } from "../tools/shell.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
 import {
@@ -4251,9 +4254,17 @@ export class SessionEngine {
         // the prompt section here, the vendor line in the adapters.
         const memoryOn = this.memoryOnFor(freshMeta, effectiveRole, resolved.model);
         const magicImagesOn = this.magicImagesEnabled();
+        const webSearchOn = detectWebSearchAvailability(readSettings(teacodeHome()).webSearch).available;
+        const browserOn =
+          (this.uiCommandRouter?.canDispatch("browser") ?? false) ||
+          Boolean(await locateAgentBrowser(teacodeHome()));
+        const shellKind = resolveBashExecutable().kind;
         const built = buildMessagesFromLog(logEntries, effectiveRole, {
           memory: memoryOn,
           magicImages: magicImagesOn,
+          webSearch: webSearchOn,
+          browser: browserOn,
+          shellKind,
           surface,
           prose,
         });
@@ -4263,7 +4274,7 @@ export class SessionEngine {
         const systemPrompt = surface === "discord" ? built.systemPrompt : withProse(built.systemPrompt, resolved.model, effectiveRole);
 
         const tools =
-          effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
+          effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions({ shellKind });
 
         let assistantThinking = "";
         /** The reply's thinking blocks as the provider signed them (Anthropic, Claude on Bedrock). */

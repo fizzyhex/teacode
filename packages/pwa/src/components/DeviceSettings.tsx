@@ -12,12 +12,17 @@ import {
 } from "../lib/device-settings.ts";
 import type { DaemonSettingsInfo, PeerInfo, RemoteSettingsPatch } from "../lib/protocol.ts";
 import {
+  deviceDependencies,
+  installDependency,
+  installingDependency,
+  refreshDependencies,
   registerMagicImagesKey,
   setAvailableToDevices,
   setMagicImages,
   setMemory,
   setOpenSearchResults,
   setRemoteSettings,
+  setSandboxTools,
   setWebSearch,
 } from "../state/store.ts";
 
@@ -156,6 +161,7 @@ export function DeviceSettingsGroups({
   useEffect(() => {
     setKeyForm("none");
     setKeyStatus(null);
+    if (!remote) void refreshDependencies();
   }, [configuring.id]);
 
   // Every change goes to the device being configured: here, or over the mesh.
@@ -183,6 +189,7 @@ export function DeviceSettingsGroups({
   const sources = searxngSources(configuring, self, peers, ws.peerId);
 
   return (
+    <>
       <section class="mesh-section">
         <h3 class="mesh-section-label">Agents</h3>
         <div class="mesh-card dev-group">
@@ -197,7 +204,7 @@ export function DeviceSettingsGroups({
           ) : (
             <SettingRow
               title="Web search"
-              sub={webSearchLine(backend)}
+              sub={!remote && deviceDependencies.value ? deviceDependencies.value.webSearch.detail : webSearchLine(backend)}
               control={
                 <Select
                   label="Web search"
@@ -424,5 +431,100 @@ export function DeviceSettingsGroups({
           )}
         </div>
       </section>
+      {!remote && deviceDependencies.value && (
+        <section class="mesh-section">
+          <h3 class="mesh-section-label">Optional tools</h3>
+          <div class="mesh-card dev-group">
+            {!deviceDependencies.value.git.installed && (
+              <SettingRow
+                title="Git for Windows"
+                sub="Needed for bash commands, git branches, and the sandbox."
+                control={
+                  <button
+                    type="button"
+                    class="mesh-btn mesh-btn-primary"
+                    disabled={installingDependency.value !== null}
+                    onClick={() => void installDependency("git")}
+                  >
+                    {installingDependency.value === "git" ? "Installing…" : "Install"}
+                  </button>
+                }
+              />
+            )}
+            <SettingRow
+              title="Headless browser"
+              sub={
+                deviceDependencies.value.headlessBrowser.installed
+                  ? "Installed — Discord and headless sessions can browse web pages."
+                  : "Lets Discord and headless sessions browse web pages via agent-browser and Chrome."
+              }
+              control={
+                deviceDependencies.value.headlessBrowser.installed ? (
+                  <span class="mesh-pill mesh-pill-green">Installed</span>
+                ) : (
+                  <button
+                    type="button"
+                    class="mesh-btn mesh-btn-quiet"
+                    disabled={installingDependency.value !== null}
+                    onClick={() => void installDependency("agent-browser")}
+                  >
+                    {installingDependency.value === "agent-browser" ? "Installing…" : "Install"}
+                  </button>
+                )
+              }
+            />
+            <SettingRow
+              title="Sandbox toolchain"
+              sub="Adds pandoc, ImageMagick, and ripgrep inside sandboxed sessions (plus system ffmpeg)."
+              control={
+                <Switch
+                  on={settings.sandboxTools?.toolchain === true}
+                  label="Sandbox toolchain"
+                  onToggle={() => void setSandboxTools({ toolchain: !(settings.sandboxTools?.toolchain === true) })}
+                />
+              }
+            >
+              {settings.sandboxTools?.toolchain === true && (
+                <div class="dev-row-sub">
+                  {[
+                    `pandoc: ${deviceDependencies.value.sandboxToolchain.pandoc}`,
+                    `ImageMagick: ${deviceDependencies.value.sandboxToolchain.imagemagick}`,
+                    `ripgrep: ${deviceDependencies.value.sandboxToolchain.ripgrep}`,
+                    `ffmpeg: ${deviceDependencies.value.sandboxToolchain.ffmpeg}`,
+                  ].join(" · ")}
+                </div>
+              )}
+            </SettingRow>
+            <SettingRow
+              title="Sandbox Python & yt-dlp"
+              sub="Adds uv-managed Python packages and yt-dlp inside sandboxed sessions."
+              control={
+                <Switch
+                  on={settings.sandboxTools?.python === true}
+                  label="Sandbox Python & yt-dlp"
+                  onToggle={() => void setSandboxTools({ python: !(settings.sandboxTools?.python === true) })}
+                />
+              }
+            >
+              {settings.sandboxTools?.python === true && (
+                <div class="mesh-inline-actions mesh-actions-split">
+                  <span class="dev-row-sub">{deviceDependencies.value.sandboxPython.detail}</span>
+                  {!deviceDependencies.value.sandboxPython.uvInstalled && (
+                    <button
+                      type="button"
+                      class="mesh-btn mesh-btn-quiet"
+                      disabled={installingDependency.value !== null}
+                      onClick={() => void installDependency("uv")}
+                    >
+                      {installingDependency.value === "uv" ? "Installing…" : "Install uv"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </SettingRow>
+          </div>
+        </section>
+      )}
+    </>
   );
 }

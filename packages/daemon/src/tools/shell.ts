@@ -99,35 +99,84 @@ export interface ResolvedShell {
   kind: "bash" | "wsl" | "cmd" | "powershell";
 }
 
-export function resolveBashExecutable(): ResolvedShell {
-  if (process.env.TEACODE_BASH && existsSync(process.env.TEACODE_BASH)) {
-    return { binary: process.env.TEACODE_BASH, argsPrefix: ["-c"], kind: "bash" };
+export function gitForWindowsRoots(env: Record<string, string | undefined> = process.env): string[] {
+  const roots = [
+    "C:\\Program Files\\Git",
+    "C:\\Program Files (x86)\\Git",
+  ];
+  const localAppData = env.LOCALAPPDATA?.trim();
+  if (localAppData) {
+    roots.push(join(localAppData, "Programs", "Git"));
+  }
+  return roots;
+}
+
+/** Locate `git` on PATH or in standard Windows Git install folders (including per-user `%LOCALAPPDATA%\Programs\Git`). */
+export function findGitExecutable(
+  opts: {
+    platform?: string;
+    env?: Record<string, string | undefined>;
+    exists?: (p: string) => boolean;
+    which?: (cmd: string) => string | null;
+  } = {},
+): string | null {
+  const platform = opts.platform ?? process.platform;
+  const which = opts.which ?? ((c: string) => Bun.which(c));
+  const exists = opts.exists ?? existsSync;
+  const found = which("git");
+  if (found) return found;
+  if (platform === "win32") {
+    for (const root of gitForWindowsRoots(opts.env)) {
+      for (const rel of ["cmd\\git.exe", "bin\\git.exe"]) {
+        const candidate = join(root, rel);
+        if (exists(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveBashExecutable(
+  opts: {
+    platform?: string;
+    env?: Record<string, string | undefined>;
+    exists?: (p: string) => boolean;
+    which?: (cmd: string) => string | null;
+  } = {},
+): ResolvedShell {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const exists = opts.exists ?? existsSync;
+  const which = opts.which ?? ((c: string) => Bun.which(c));
+
+  if (env.TEACODE_BASH && exists(env.TEACODE_BASH)) {
+    return { binary: env.TEACODE_BASH, argsPrefix: ["-c"], kind: "bash" };
   }
 
-  if (process.platform === "win32") {
-    const candidates = [
-      "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
-      "C:\\Program Files\\Git\\bin\\bash.exe",
-      "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
-    ];
+  if (platform === "win32") {
+    const candidates: string[] = [];
+    for (const root of gitForWindowsRoots(env)) {
+      candidates.push(join(root, "usr", "bin", "bash.exe"));
+      candidates.push(join(root, "bin", "bash.exe"));
+    }
     for (const c of candidates) {
-      if (existsSync(c)) {
+      if (exists(c)) {
         return { binary: c, argsPrefix: ["-c"], kind: "bash" };
       }
     }
-    const foundBash = Bun.which("bash");
+    const foundBash = which("bash");
     if (foundBash) {
       return { binary: foundBash, argsPrefix: ["-c"], kind: "bash" };
     }
-    const foundWsl = Bun.which("wsl");
+    const foundWsl = which("wsl");
     if (foundWsl) {
       return { binary: foundWsl, argsPrefix: ["bash", "-c"], kind: "wsl" };
     }
     return { binary: "cmd.exe", argsPrefix: ["/c"], kind: "cmd" };
   }
 
-  if (existsSync("/bin/bash")) return { binary: "/bin/bash", argsPrefix: ["-c"], kind: "bash" };
-  const whichBash = Bun.which("bash");
+  if (exists("/bin/bash")) return { binary: "/bin/bash", argsPrefix: ["-c"], kind: "bash" };
+  const whichBash = which("bash");
   if (whichBash) return { binary: whichBash, argsPrefix: ["-c"], kind: "bash" };
   return { binary: "/bin/sh", argsPrefix: ["-c"], kind: "bash" };
 }

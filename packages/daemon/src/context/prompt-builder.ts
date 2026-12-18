@@ -3,7 +3,12 @@ import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
 import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { reasoningTokensOf } from "./compaction.ts";
-import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
+import {
+  BASH_TOOL_DESCRIPTION,
+  BASH_TOOL_INPUT_SCHEMA,
+  shellToolDescription,
+  shellToolInputSchema,
+} from "../tools/bash-tool-schema.ts";
 import { STATIC_SYSTEM_PROMPT, systemPromptFor, type SessionSurface } from "./system-prompt.ts";
 import { withMemorySection } from "./model-behavior.ts";
 
@@ -45,9 +50,16 @@ export function buildLicensingToolDefinitions(): ToolDefinition[] {
  * Returns the strictly static minimal tool set (`bash`).
  * Keeping this array invariant guarantees 100% prompt-cache prefix stability.
  */
-export function buildToolDefinitions(): ToolDefinition[] {
+export function buildToolDefinitions(
+  opts: { shellKind?: "bash" | "wsl" | "cmd" | "powershell" } = {},
+): ToolDefinition[] {
+  const kind = opts.shellKind ?? "bash";
   return [
-    { name: "bash", description: BASH_TOOL_DESCRIPTION, parameters: BASH_TOOL_INPUT_SCHEMA },
+    {
+      name: "bash",
+      description: kind === "cmd" ? shellToolDescription(kind) : BASH_TOOL_DESCRIPTION,
+      parameters: kind === "cmd" ? shellToolInputSchema(kind) : BASH_TOOL_INPUT_SCHEMA,
+    },
   ];
 }
 
@@ -64,6 +76,12 @@ export function buildMessagesFromLog(
     memory?: boolean;
     /** Magic images (`![caption](✨words)`) are enabled on this device. */
     magicImages?: boolean;
+    /** Whether `tc web_search` has a working backend (false omits it from the prompt). */
+    webSearch?: boolean;
+    /** Whether `tc browser` can run (desktop UI or agent-browser installed). */
+    browser?: boolean;
+    /** Resolved shell kind ("cmd" avoids advertising bash). */
+    shellKind?: "bash" | "wsl" | "cmd" | "powershell";
     /** The session's surface, for a main chat (see systemPromptFor). */
     surface?: SessionSurface;
     /** The session's own Discord writing guide (the prose lab's), if any. */
@@ -178,6 +196,9 @@ export function buildMessagesFromLog(
     systemPrompt: systemPromptFor(role, opts.surface, opts.prose, {
       memory: opts.memory,
       magicImages: opts.magicImages,
+      webSearch: opts.webSearch,
+      browser: opts.browser,
+      shellKind: opts.shellKind,
     }),
     messages,
   };

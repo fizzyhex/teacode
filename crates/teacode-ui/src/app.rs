@@ -975,6 +975,7 @@ pub struct TeaCodeApp {
     approvals_enabled: bool,
     licensing_pref: Option<LicensingPreference>,
     auth_error: Option<String>,
+    daemon_startup_issue: Option<String>,
     status_error: Option<String>,
     toasts: Vec<Toast>,
     next_toast: u64,
@@ -1443,6 +1444,7 @@ impl TeaCodeApp {
             approvals_enabled: false,
             licensing_pref: None,
             auth_error: None,
+            daemon_startup_issue: None,
             status_error: None,
             toasts: Vec::new(),
             next_toast: 0,
@@ -1601,6 +1603,11 @@ impl TeaCodeApp {
     }
 
     /// The window this app renders in (set once it's open).
+    pub fn set_daemon_startup_issue(&mut self, issue: Option<String>, cx: &mut Context<Self>) {
+        self.daemon_startup_issue = issue;
+        cx.notify();
+    }
+
     pub fn set_window_handle(&mut self, handle: gpui::AnyWindowHandle) {
         self.window_handle = Some(handle);
     }
@@ -2330,7 +2337,9 @@ impl TeaCodeApp {
                     || tag.starts_with("pair.")
                     || tag.starts_with("peers.")
                     || tag.starts_with("peer.")
-                    || tag.starts_with("settings.") =>
+                    || tag.starts_with("settings.")
+                    || tag.starts_with("dependencies.")
+                    || tag.starts_with("magicImages.") =>
             {
                 self.handle_devices_response(&tag, result, cx);
             }
@@ -5367,12 +5376,19 @@ impl TeaCodeApp {
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = this.update(cx, |app, _| {
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.toast(
+                                            "Built-in browser tabs need Microsoft Edge WebView2 Runtime. Install it from developer.microsoft.com/microsoft-edge/webview2/ and try again.",
+                                            true,
+                                            cx,
+                                        );
                                         app.send_browser_cmd_result(
                                             &req_id,
                                             false,
                                             None,
-                                            Some(format!("Failed to create browser tab: {e}")),
+                                            Some(format!(
+                                                "Built-in browser tab unavailable (Microsoft Edge WebView2 Runtime may be missing): {e}"
+                                            )),
                                         );
                                     });
                                 }
@@ -12739,7 +12755,7 @@ impl TeaCodeApp {
                     .text_size(px(12.))
                     .text_color(colors::TEXT_MUTED())
                     .child(if self.models.is_empty() {
-                        "No models detected — check the daemon".to_string()
+                        "No models yet — add a provider or local model server in Providers.".to_string()
                     } else {
                         format!("Nothing matches “{}”", picker.query)
                     })
@@ -14357,6 +14373,8 @@ impl Render for TeaCodeApp {
                     magic_status: self.devices_ui.magic_status.clone(),
                     magic_busy: self.devices_ui.magic_busy,
                     remote: self.devices_ui.remote.clone(),
+                    dependencies: self.devices_ui.dependencies.clone(),
+                    installing_dep: self.devices_ui.installing_dep.clone(),
                 },
             )
         }));

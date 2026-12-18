@@ -233,18 +233,25 @@ pub struct DaemonSupervisor {
     child: Option<Child>,
     #[cfg(target_os = "windows")]
     job: Option<job::Job>,
+    /// Visible message when the daemon couldn't be started (e.g. port 4789 already in use).
+    pub startup_issue: Option<String>,
 }
 
 impl DaemonSupervisor {
     fn none() -> Self {
+        Self::none_with_issue(None)
+    }
+
+    fn none_with_issue(startup_issue: Option<String>) -> Self {
         Self {
             child: None,
             #[cfg(target_os = "windows")]
             job: None,
+            startup_issue,
         }
     }
 
-    /// Probes the daemon and spawns one when it's local and down. Never fails: problems are logged.
+    /// Probes the daemon and spawns one when it's local and down. Never fails: problems are logged and surfaced via `startup_issue`.
     pub fn ensure(url: &str) -> Self {
         if !crate::rpc::is_loopback_url(url) {
             return Self::none();
@@ -255,20 +262,27 @@ impl DaemonSupervisor {
         match probe_health(&host, port, PROBE_TIMEOUT) {
             Health::Teacode => return Self::none(),
             Health::Other => {
-                eprintln!("[daemon] something else answers on {host}:{port}; not starting a daemon");
-                return Self::none();
+                let msg = format!(
+                    "Port {port} is already in use by another program, so teacode couldn't start its daemon. Close whatever is using {host}:{port} or set TEACODE_PORT to another port."
+                );
+                eprintln!("[daemon] {msg}");
+                return Self::none_with_issue(Some(msg));
             }
             Health::Down => {}
         }
         let Some(launch) = std::env::current_exe().ok().and_then(|exe| resolve_launch(&exe)) else {
-            eprintln!("[daemon] no daemon at {url} and none found to start (no teacode-daemon binary or repo checkout)");
-            return Self::none();
+            let msg = format!(
+                "No teacode daemon is running at {url} and teacode couldn't find teacode-daemon to start."
+            );
+            eprintln!("[daemon] {msg}");
+            return Self::none_with_issue(Some(msg));
         };
         match Self::spawn(url, &host, port, &launch) {
             Ok(sup) => sup,
             Err(err) => {
-                eprintln!("[daemon] failed to start {}: {err}", launch.program.display());
-                Self::none()
+                let msg = format!("Couldn't start teacode-daemon ({}): {err}", launch.program.display());
+                eprintln!("[daemon] {msg}");
+                Self::none_with_issue(Some(msg))
             }
         }
     }
@@ -315,6 +329,7 @@ impl DaemonSupervisor {
             child: Some(child),
             #[cfg(target_os = "windows")]
             job,
+            startup_issue: None,
         })
     }
 

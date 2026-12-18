@@ -343,7 +343,28 @@ impl SetupView {
             .child(toggle_switch(format!("toggle-{id}"), on, false, None, |_, _, _| {}))
     }
 
+    fn git_installed() -> bool {
+        let candidates = [
+            std::path::PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Git\cmd\git.exe"),
+        ];
+        if candidates.iter().any(|p| p.exists()) {
+            return true;
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = std::path::PathBuf::from(local).join("Programs").join("Git");
+            if base.join("cmd").join("git.exe").exists() || base.join("bin").join("bash.exe").exists() {
+                return true;
+            }
+        }
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("git.exe").exists() || dir.join("git").exists())
+        })
+    }
+
     fn options(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let has_git = Self::git_installed();
         let rows: Vec<gpui::AnyElement> = match self.stage {
             Stage::Welcome => vec![
                 self.option_row("login", "Start teacode when I sign in", Some("It waits in the tray, ready for your devices."), self.login, cx)
@@ -352,7 +373,11 @@ impl SetupView {
                 self.option_row(
                     "sandbox",
                     "Sandbox for Discord friends (recommended if you'll share the bot)",
-                    Some("Adds a hidden srt-sandbox Windows user with no access to your profile. Windows asks once."),
+                    Some(if has_git {
+                        "Adds a hidden srt-sandbox Windows user with no access to your profile. Requires Git for Windows (found). Windows asks once."
+                    } else {
+                        "Adds a hidden srt-sandbox Windows user with no access to your profile. Requires Git for Windows (not detected — install from git-scm.com or winget)."
+                    }),
                     self.sandbox,
                     cx,
                 )

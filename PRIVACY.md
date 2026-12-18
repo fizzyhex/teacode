@@ -38,6 +38,11 @@ sites whose icons are fetched see your IP address, as with any download.
   sends nothing anywhere. Microsoft's WebView2 runtime draws the pages; teacode
   turns its SmartScreen URL checks off, but the runtime is Microsoft's.
 - **Web fetch** (an agent tool) requests the URL the agent chose.
+- **Web search** (when you configure a search backend in Devices -> Web search): queries go to the SearXNG instance you configure (local or on a linked device), which in turn queries the upstream search engines configured on that SearXNG instance, or to `donsetch` if you pick it. No search requests are sent while Web search is off or unconfigured.
+- **Magic images** (when you turn it on in Devices -> Magic images): sends your agent's short image search words to Openverse (`api.openverse.org`) and downloads the chosen openly licensed photo (or Openverse's thumbnail proxy) into your session folder. If you use **Get a key**, the app name and email address you type are sent to Openverse's registration endpoint for that purpose only.
+- **Headless browser** (when you opt to install `agent-browser` in Devices -> Optional tools): installs `agent-browser` from npm into `~/.teacode/tools/agent-browser` and downloads headless Chrome for Discord and headless sessions.
+- **Sandbox toolchain** (when you opt in under Devices -> Optional tools -> Sandbox toolchain): downloads pinned releases of `pandoc`, `ImageMagick`, and `ripgrep` from GitHub Releases (verified against SHA-256 checksums) for use inside sandboxed sessions.
+- **Sandbox Python & yt-dlp** (when you opt in under Devices -> Optional tools -> Sandbox Python & yt-dlp): uses `uv` to download a managed Python runtime and packages (including `yt-dlp`) from PyPI / Astral's Python builds for use inside sandboxed sessions.
 - **Phone notifications**, once you turn them on in the phone app, are sent
   end-to-end encrypted through your phone browser's push service (Google, Mozilla,
   Apple or Microsoft).

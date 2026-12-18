@@ -1414,11 +1414,65 @@ export async function setWebSearch(webSearch: NonNullable<DaemonSettingsInfo["we
   try {
     const res = await rpc.call<DaemonSettingsInfo>("settings.set", { webSearch });
     if (res) daemonSettings.value = res;
+    void refreshDependencies();
   } catch (err) {
     daemonSettings.value = before;
     if (!isNotImplementedError(err)) {
       showToast(err instanceof Error ? err.message : "Could not update web search setting.");
     }
+  }
+}
+
+export const deviceDependencies = signal<import("../lib/protocol.ts").DeviceDependenciesInfo | null>(null);
+export const installingDependency = signal<string | null>(null);
+
+export async function refreshDependencies(): Promise<void> {
+  if (isDemoMesh()) return;
+  try {
+    const res = await rpc.call<import("../lib/protocol.ts").DeviceDependenciesInfo>("dependencies.status", {});
+    if (res) deviceDependencies.value = res;
+  } catch {
+    // Older daemon without dependencies.status
+  }
+}
+
+export async function setSandboxTools(patch: { toolchain?: boolean; python?: boolean }): Promise<void> {
+  const before = daemonSettings.value;
+  const next = { ...(before.sandboxTools ?? {}), ...patch };
+  daemonSettings.value = { ...before, sandboxTools: next };
+  if (isDemoMesh()) return;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { sandboxTools: next });
+    if (res) daemonSettings.value = res;
+    void refreshDependencies();
+  } catch (err) {
+    daemonSettings.value = before;
+    if (!isNotImplementedError(err)) {
+      showToast(err instanceof Error ? err.message : "Could not update sandbox tools setting.");
+    }
+  }
+}
+
+export async function installDependency(
+  target: "git" | "agent-browser" | "uv" | "sandbox-toolchain" | "sandbox-python",
+): Promise<{ ok: boolean; output: string }> {
+  if (isDemoMesh()) return { ok: true, output: "Demo mode" };
+  installingDependency.value = target;
+  try {
+    const res = await rpc.call<{
+      ok: boolean;
+      output: string;
+      dependencies?: import("../lib/protocol.ts").DeviceDependenciesInfo;
+    }>("dependencies.install", { target });
+    if (res?.dependencies) deviceDependencies.value = res.dependencies;
+    if (res?.output) showToast(res.output);
+    return { ok: Boolean(res?.ok), output: res?.output ?? "" };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : `Could not install ${target}.`;
+    showToast(msg);
+    return { ok: false, output: msg };
+  } finally {
+    installingDependency.value = null;
   }
 }
 

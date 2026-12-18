@@ -26,6 +26,33 @@ export const BASH_TOOL_DESCRIPTION =
   `Waits up to ${DEFAULT_YIELD_SECONDS}s by default, then the command moves to the background and you're notified when it ends; ` +
   "`tc ps` lists your running shells. stdin is empty, so use non-interactive flags (`-y`, `--no-pager`, `CI=1`, `GIT_EDITOR=true`).";
 
+/** Honest tool description for whatever shell is actually resolved (never call cmd.exe "bash"). */
+export function shellToolDescription(kind: "bash" | "wsl" | "cmd" | "powershell" = "bash"): string {
+  if (kind === "cmd") {
+    return (
+      "Run a Windows cmd.exe command (Git Bash / bash is not installed on this machine, so POSIX bash syntax is unavailable). " +
+      "The `teacode` (alias `tc`) CLI is on PATH; run `tc --help` for file/session tools. " +
+      `Waits up to ${DEFAULT_YIELD_SECONDS}s by default, then the command moves to the background and you're notified when it ends; ` +
+      "`tc ps` lists your running shells. stdin is empty, so use non-interactive flags."
+    );
+  }
+  return BASH_TOOL_DESCRIPTION;
+}
+
+export function shellToolInputSchema(kind: "bash" | "wsl" | "cmd" | "powershell" = "bash"): Record<string, unknown> {
+  if (kind !== "cmd") return BASH_TOOL_INPUT_SCHEMA;
+  return {
+    ...BASH_TOOL_INPUT_SCHEMA,
+    properties: {
+      ...(BASH_TOOL_INPUT_SCHEMA.properties as Record<string, unknown>),
+      command: {
+        type: "string",
+        description: "The Windows cmd.exe command to run.",
+      },
+    },
+  };
+}
+
 export const BASH_TOOL_INPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {

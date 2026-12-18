@@ -80,6 +80,7 @@ pub fn demo_settings() -> DaemonSettingsInfo {
         web_search: None,
         magic_images: None,
         open_search_results: Some(true),
+        sandbox_tools: None,
         app_icon: None,
     }
 }
@@ -87,25 +88,25 @@ pub fn demo_settings() -> DaemonSettingsInfo {
 pub fn demo_peers() -> Vec<PeerInfo> {
     vec![
         PeerInfo {
-            device_id: "dev-coi-sim".into(),
-            name: "coi-sim".into(),
+            device_id: "dev-lab-box".into(),
+            name: "lab-box".into(),
             host_name: Some("XRSimPC".into()),
             os: Some("win32".into()),
             tailscale: Some(PeerTailscale {
-                dns_name: "coi-sim.tail8a2f.ts.net".into(),
+                dns_name: "lab-box.tail0000.ts.net".into(),
                 ips: vec!["100.74.12.9".into()],
                 online: true,
-                user: Some("cayde@github".into()),
+                user: Some("alex@github".into()),
             }),
             teacode: Some(PeerTeacode {
                 version: "0.2.0".into(),
                 protocol: 2,
                 capabilities: vec!["mesh".into(), "mcp".into(), "model-stream".into()],
-                url: Some("https://coi-sim.tail8a2f.ts.net".into()),
+                url: Some("https://lab-box.tail0000.ts.net".into()),
             }),
             ssh: Some(PeerSsh {
-                alias: Some("coi-sim".into()),
-                host: "coi-sim".into(),
+                alias: Some("lab-box".into()),
+                host: "lab-box".into(),
                 installable: true,
             }),
             state: PeerLinkState::Linked,
@@ -119,20 +120,20 @@ pub fn demo_peers() -> Vec<PeerInfo> {
             host_name: None,
             os: Some("darwin".into()),
             tailscale: Some(PeerTailscale {
-                dns_name: "macbook-pro.tail8a2f.ts.net".into(),
+                dns_name: "macbook-pro.tail0000.ts.net".into(),
                 ips: vec!["100.74.18.42".into()],
                 online: true,
-                user: Some("cayde@github".into()),
+                user: Some("alex@github".into()),
             }),
             teacode: Some(PeerTeacode {
                 version: "0.2.0".into(),
                 protocol: 2,
                 capabilities: vec!["mesh".into(), "mcp".into()],
-                url: Some("https://macbook-pro.tail8a2f.ts.net".into()),
+                url: Some("https://macbook-pro.tail0000.ts.net".into()),
             }),
             ssh: Some(PeerSsh {
                 alias: None,
-                host: "macbook-pro.tail8a2f.ts.net".into(),
+                host: "macbook-pro.tail0000.ts.net".into(),
                 installable: false,
             }),
             state: PeerLinkState::Linked,
@@ -146,10 +147,10 @@ pub fn demo_peers() -> Vec<PeerInfo> {
             host_name: None,
             os: Some("linux".into()),
             tailscale: Some(PeerTailscale {
-                dns_name: "gpu-rig.tail8a2f.ts.net".into(),
+                dns_name: "gpu-rig.tail0000.ts.net".into(),
                 ips: vec!["100.74.31.7".into()],
                 online: true,
-                user: Some("cayde@github".into()),
+                user: Some("alex@github".into()),
             }),
             teacode: None,
             ssh: Some(PeerSsh {
@@ -168,7 +169,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
             host_name: None,
             os: Some("darwin".into()),
             tailscale: Some(PeerTailscale {
-                dns_name: "studio-mini.tail8a2f.ts.net".into(),
+                dns_name: "studio-mini.tail0000.ts.net".into(),
                 ips: vec!["100.74.40.15".into()],
                 online: true,
                 user: Some("teammate@github".into()),
@@ -177,7 +178,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
                 version: "0.2.0".into(),
                 protocol: 2,
                 capabilities: vec!["mesh".into(), "mcp".into()],
-                url: Some("https://studio-mini.tail8a2f.ts.net".into()),
+                url: Some("https://studio-mini.tail0000.ts.net".into()),
             }),
             ssh: None,
             state: PeerLinkState::Linkable,
@@ -191,16 +192,16 @@ pub fn demo_peers() -> Vec<PeerInfo> {
             host_name: None,
             os: Some("linux".into()),
             tailscale: Some(PeerTailscale {
-                dns_name: "build-box.tail8a2f.ts.net".into(),
+                dns_name: "build-box.tail0000.ts.net".into(),
                 ips: vec!["100.74.51.3".into()],
                 online: true,
-                user: Some("cayde@github".into()),
+                user: Some("alex@github".into()),
             }),
             teacode: Some(PeerTeacode {
                 version: "0.1.0".into(),
                 protocol: 1,
                 capabilities: vec![],
-                url: Some("https://build-box.tail8a2f.ts.net".into()),
+                url: Some("https://build-box.tail0000.ts.net".into()),
             }),
             ssh: Some(PeerSsh {
                 alias: Some("build-box".into()),
@@ -218,10 +219,10 @@ pub fn demo_peers() -> Vec<PeerInfo> {
             host_name: None,
             os: Some("linux".into()),
             tailscale: Some(PeerTailscale {
-                dns_name: "dev-laptop.tail8a2f.ts.net".into(),
+                dns_name: "dev-laptop.tail0000.ts.net".into(),
                 ips: vec!["100.74.99.2".into()],
                 online: false,
-                user: Some("cayde@github".into()),
+                user: Some("alex@github".into()),
             }),
             teacode: Some(PeerTeacode {
                 version: "0.2.0".into(),
@@ -240,8 +241,8 @@ pub fn demo_peers() -> Vec<PeerInfo> {
 
 pub fn demo_remote_models() -> Vec<ModelInfo> {
     let coi_sim = DeviceRef {
-        id: "dev-coi-sim".into(),
-        name: "coi-sim".into(),
+        id: "dev-lab-box".into(),
+        name: "lab-box".into(),
     };
     let macbook = DeviceRef {
         id: "dev-macbook".into(),
@@ -250,7 +251,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
     vec![
         ModelInfo {
             id: "teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M".into(),
-            provider: "remote:dev-coi-sim:ollama".into(),
+            provider: "remote:dev-lab-box:ollama".into(),
             transport: "remote".into(),
             display_name: "Qwen 3.5 9B Heretic".into(),
             agent_alias: "Qwen9B".into(),
@@ -269,7 +270,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             usage_limits: None,
             role: None,
             placeholder: false,
-            description: Some("Ollama on coi-sim".into()),
+            description: Some("Ollama on lab-box".into()),
             provider_label: Some("Ollama".into()),
             device: Some(coi_sim.clone()),
             runs_on: Some("remote-stream".into()),
@@ -281,7 +282,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
         },
         ModelInfo {
             id: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M".into(),
-            provider: "remote:dev-coi-sim:ollama".into(),
+            provider: "remote:dev-lab-box:ollama".into(),
             transport: "remote".into(),
             display_name: "Qwen 3.8 27B Heretic".into(),
             agent_alias: "Qwen27B".into(),
@@ -299,7 +300,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             usage_limits: None,
             role: None,
             placeholder: false,
-            description: Some("Ollama on coi-sim".into()),
+            description: Some("Ollama on lab-box".into()),
             provider_label: Some("Ollama".into()),
             device: Some(coi_sim.clone()),
             runs_on: Some("remote-stream".into()),
@@ -379,7 +380,7 @@ fn demo_agent_models(device: &DeviceRef, provider: &str, alias: &str, ids: &[&st
 }
 
 pub fn demo_peer_agent_models() -> Vec<ModelInfo> {
-    let coi_sim = DeviceRef { id: "dev-coi-sim".into(), name: "coi-sim".into() };
+    let coi_sim = DeviceRef { id: "dev-lab-box".into(), name: "lab-box".into() };
     let mut opencode: Vec<String> = vec!["default".into()];
     for vendor in ["anthropic", "openai", "google", "openrouter", "groq", "deepseek"] {
         for n in 1..=10 {
@@ -387,11 +388,11 @@ pub fn demo_peer_agent_models() -> Vec<ModelInfo> {
         }
     }
     let opencode: Vec<&str> = opencode.iter().map(|s| s.as_str()).take(60).collect();
-    let mut out = demo_agent_models(&coi_sim, "opencode", "OpenCode@coi-sim", &opencode);
+    let mut out = demo_agent_models(&coi_sim, "opencode", "OpenCode@lab-box", &opencode);
     out.extend(demo_agent_models(
         &coi_sim,
         "claude-code",
-        "Claude@coi-sim",
+        "Claude@lab-box",
         &[
             "default", "opus", "opus[1m]", "sonnet", "sonnet[1m]", "haiku", "claude-opus-4-5",
             "claude-opus-4-1", "claude-sonnet-4-5", "claude-sonnet-4", "claude-haiku-4-5",
@@ -404,9 +405,9 @@ pub fn demo_peer_agent_models() -> Vec<ModelInfo> {
 pub fn demo_peer_sessions() -> Vec<SessionSummary> {
     vec![
         SessionSummary {
-            id: "@dev-coi-sim/sim-bench-01".into(),
+            id: "@dev-lab-box/sim-bench-01".into(),
             title: "Benchmark Qwen3.8 27B on CUDA".into(),
-            cwd: Some("C:\\Projects\\coi-sim".into()),
+            cwd: Some("C:\\Projects\\lab-box".into()),
             pending_cwd: None,
             cwd_auto: false,
             created_at: "2026-12-07T14:20:00Z".into(),
@@ -426,15 +427,15 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             has_error: false,
             shared: false,
             device: Some(DeviceRef {
-                id: "dev-coi-sim".into(),
-                name: "coi-sim".into(),
+                id: "dev-lab-box".into(),
+                name: "lab-box".into(),
             }),
             offline: false,
         },
         SessionSummary {
             id: "@dev-macbook/ios-build-04".into(),
             title: "SwiftUI layout pass".into(),
-            cwd: Some("/Users/cayde/code/mobile".into()),
+            cwd: Some("/Users/alex/code/mobile".into()),
             pending_cwd: None,
             cwd_auto: false,
             created_at: "2026-12-07T13:10:00Z".into(),
@@ -462,7 +463,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
         SessionSummary {
             id: "@dev-laptop/kernel-trace".into(),
             title: "eBPF trace cleanup".into(),
-            cwd: Some("/home/cayde/trace".into()),
+            cwd: Some("/home/alex/trace".into()),
             pending_cwd: None,
             cwd_auto: false,
             created_at: "2026-12-07T09:00:00Z".into(),
@@ -496,8 +497,8 @@ pub fn demo_mcp_servers(local_id: &str, local_name: &str) -> Vec<McpServerInfo> 
         name: local_name.to_string(),
     };
     let coi_sim = DeviceRef {
-        id: "dev-coi-sim".into(),
-        name: "coi-sim".into(),
+        id: "dev-lab-box".into(),
+        name: "lab-box".into(),
     };
     let macbook = DeviceRef {
         id: "dev-macbook".into(),
@@ -570,7 +571,7 @@ pub fn demo_mcp_servers(local_id: &str, local_name: &str) -> Vec<McpServerInfo> 
             name: "linear".into(),
             device: local,
             source: "project".into(),
-            project_path: Some("C:\\Users\\cayde\\orca\\workspaces\\teacode\\mesh-ui".into()),
+            project_path: Some("C:\\Users\\alex\\projects\\teacode\\mesh-ui".into()),
             transport: "http".into(),
             command: None,
             args: None,
@@ -641,7 +642,7 @@ pub fn demo_mcp_servers(local_id: &str, local_name: &str) -> Vec<McpServerInfo> 
             name: "xcode".into(),
             device: macbook,
             source: "claude-project".into(),
-            project_path: Some("/Users/cayde/code/mobile".into()),
+            project_path: Some("/Users/alex/code/mobile".into()),
             transport: "stdio".into(),
             command: Some("xcrun".into()),
             args: Some(vec!["mcp-bridge".into()]),
@@ -738,7 +739,7 @@ pub fn demo_remote_settings(device_id: &str) -> Option<DaemonSettingsInfo> {
     use crate::protocol::{MagicImagesInfo, WebSearchSettingsInfo};
     let base = DaemonSettingsInfo { endpoints: Vec::new(), memory_dir: None, app_icon: None, ..demo_settings() };
     match device_id {
-        "dev-coi-sim" => Some(DaemonSettingsInfo {
+        "dev-lab-box" => Some(DaemonSettingsInfo {
             endpoints: vec![OpenAICompatEndpointInfo {
                 id: "strata".into(),
                 name: "Strata (GPU)".into(),

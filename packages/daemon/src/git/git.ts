@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { findGitExecutable } from "../tools/shell.ts";
 
 // --- folders a sandbox can write -------------------------------------------------
 //
@@ -175,6 +176,8 @@ export interface GitStatus {
   dirty?: number;
   worktrees?: GitWorktree[];
   branches?: GitBranch[];
+  /** True when `git` is not installed on this machine (distinct from a folder not being a repo). */
+  gitMissing?: boolean;
 }
 
 interface RunResult {
@@ -187,15 +190,15 @@ async function git(cwd: string, args: string[], opts: { hardened?: boolean } = {
   try {
     let argv: string[];
     let env: Record<string, string | undefined>;
+    const bin = findGitExecutable();
+    if (!bin) return { ok: false, stdout: "", stderr: "git not found" };
     if (opts.hardened) {
-      // By full path from the daemon's PATH, never a git.exe planted in the folder.
-      const bin = Bun.which("git");
-      if (!bin) return { ok: false, stdout: "", stderr: "git not found" };
+      // By full path from the daemon's PATH or standard Git install, never a git.exe planted in the folder.
       const paths = hardenedPaths();
       argv = [bin, ...hardenedGitArgs(paths.hooks), "--no-optional-locks", ...args];
       env = hardenedGitEnv(paths);
     } else {
-      argv = ["git", ...args];
+      argv = [bin, ...args];
       env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
     }
     const proc = Bun.spawn(argv, {
@@ -301,6 +304,7 @@ export function parseBranches(raw: string, currentBranch: string | null): GitBra
 /** Everything the branch switcher needs, in one call. Never throws. */
 export async function gitStatus(cwd: string | null, resolvedCwd: string): Promise<GitStatus> {
   const notRepo: GitStatus = { cwd, isRepo: false };
+  if (!findGitExecutable()) return { cwd, isRepo: false, gitMissing: true };
   if (!existsSync(resolvedCwd)) return notRepo;
   if (isSandboxWritable(resolvedCwd)) return sandboxedGitStatus(cwd, resolvedCwd);
 

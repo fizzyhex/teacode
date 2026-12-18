@@ -352,6 +352,103 @@ pub struct DaemonSettingsInfo {
     /// Sandboxed sessions open the sites a web search returned without asking. None: an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_search_results: Option<bool>,
+    /// Opt-in sandbox tools (toolchain + uv Python/yt-dlp). Off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_tools: Option<SandboxToolsSettings>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxToolsSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceDependenciesInfo {
+    pub git: GitDependencyInfo,
+    pub web_search: WebSearchDependencyInfo,
+    pub headless_browser: HeadlessBrowserDependencyInfo,
+    pub sandbox: SandboxDependencyInfo,
+    pub sandbox_toolchain: SandboxToolchainDependencyInfo,
+    pub sandbox_python: SandboxPythonDependencyInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDependencyInfo {
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub shell_kind: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchDependencyInfo {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub active_backend: String,
+    #[serde(default)]
+    pub donsetch_installed: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessBrowserDependencyInfo {
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub managed_path: String,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxDependencyInfo {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxToolchainDependencyInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub pandoc: String,
+    #[serde(default)]
+    pub imagemagick: String,
+    #[serde(default)]
+    pub ripgrep: String,
+    #[serde(default)]
+    pub ffmpeg: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxPythonDependencyInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub uv_installed: bool,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

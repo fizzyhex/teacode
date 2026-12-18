@@ -1592,6 +1592,62 @@ export const MagicImagesSetSchema = z.object({
 });
 export type MagicImagesSetInput = z.infer<typeof MagicImagesSetSchema>;
 
+/** Opt-in sandbox tools (`settings.get` / `settings.set`). Both off by default. */
+export const SandboxToolsSettingsSchema = z.object({
+  /** Opt-in download of pandoc, ImageMagick, and ripgrep inside the sandbox. */
+  toolchain: z.boolean().optional(),
+  /** Opt-in setup of uv-managed Python packages (including yt-dlp) inside the sandbox. */
+  python: z.boolean().optional(),
+});
+export type SandboxToolsSettings = z.infer<typeof SandboxToolsSettingsSchema>;
+
+export const DependencyInstallTargetSchema = z.enum([
+  "git",
+  "agent-browser",
+  "uv",
+  "sandbox-toolchain",
+  "sandbox-python",
+]);
+export type DependencyInstallTarget = z.infer<typeof DependencyInstallTargetSchema>;
+
+export const DeviceDependenciesInfoSchema = z.object({
+  git: z.object({
+    installed: z.boolean(),
+    shellKind: z.enum(["bash", "wsl", "cmd", "powershell"]),
+    path: z.string().optional(),
+  }),
+  webSearch: z.object({
+    available: z.boolean(),
+    activeBackend: z.enum(["searxng", "peer", "donsetch", "none"]),
+    donsetchInstalled: z.boolean(),
+    detail: z.string(),
+  }),
+  headlessBrowser: z.object({
+    installed: z.boolean(),
+    managedPath: z.string(),
+    binaryPath: z.string().optional(),
+    detail: z.string(),
+  }),
+  sandbox: z.object({
+    available: z.boolean(),
+    detail: z.string(),
+  }),
+  sandboxToolchain: z.object({
+    enabled: z.boolean(),
+    pandoc: z.string(),
+    imagemagick: z.string(),
+    ripgrep: z.string(),
+    ffmpeg: z.string(),
+  }),
+  sandboxPython: z.object({
+    enabled: z.boolean(),
+    uvInstalled: z.boolean(),
+    state: z.string(),
+    detail: z.string(),
+  }),
+});
+export type DeviceDependenciesInfo = z.infer<typeof DeviceDependenciesInfoSchema>;
+
 /**
  * The settings another device of the mesh may change here (`peer.settings.set`):
  * switches and choices only. Keys, the Discord token, model servers and
@@ -1655,6 +1711,8 @@ export const DaemonSettingsInfoSchema = z.object({
    * `tc web_search` returned open without an ask until the turn ends. Default on; missing (an older daemon): on.
    */
   openSearchResults: z.boolean().optional(),
+  /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep) and uv Python/yt-dlp. Off by default. */
+  sandboxTools: SandboxToolsSettingsSchema.optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -2427,6 +2485,15 @@ export const RpcMethods = {
     webSearch: WebSearchSettingsSchema.optional(),
     magicImages: MagicImagesSetSchema.optional(),
     openSearchResults: z.boolean().optional(),
+    sandboxTools: SandboxToolsSettingsSchema.optional(),
+  }),
+
+  /** Check necessary and optional dependencies on this device. */
+  "dependencies.status": z.object({}),
+
+  /** Opt-in install or enable an optional/necessary dependency on this device. */
+  "dependencies.install": z.object({
+    target: DependencyInstallTargetSchema,
   }),
 
   /** Register a new Openverse API key on behalf of the owner (`POST /v1/auth_tokens/register/`). */

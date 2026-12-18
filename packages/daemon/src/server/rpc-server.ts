@@ -53,6 +53,7 @@ import {
   mergeEndpointKeys,
   mergeMagicImages,
   parseAppIcon,
+  parseSandboxTools,
   parseWebSearch,
   nicknameKey,
   readSettings,
@@ -61,6 +62,7 @@ import {
   type MagicImagesSettings,
   type WebSearchSettings,
 } from "../storage/settings.ts";
+import { getDeviceDependenciesInfo, installDeviceDependency } from "../dependencies/dependencies.ts";
 import { BACKING_HEADER, faviconPeerRequest, type FaviconIcon } from "../tools/favicons.ts";
 import { fetchSearxngJson, resolveSearxngUrl } from "../tools/web-tools.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
@@ -109,7 +111,7 @@ import {
 } from "./web.ts";
 import { statTranscriptFiles } from "./file-stat.ts";
 import { TipService, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
-import { autostartDetector, claudeUpdateDetector } from "../tips/detectors.ts";
+import { autostartDetector, claudeUpdateDetector, missingGitDetector } from "../tips/detectors.ts";
 import { updateDetector } from "../tips/update-check.ts";
 
 interface ClientState {
@@ -328,6 +330,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.tips.setDetectors(
       opts.tips?.detectors ?? [
         autostartDetector({ endpoints: () => readSettings(this.home).endpoints }),
+        missingGitDetector(),
         claudeUpdateDetector({
           need: () => this.engine.approvals.claudeUpdateNeeded(),
           redetect: () => void this.engine.registry.providers?.detect("claude-code").catch(() => {}),
@@ -2239,6 +2242,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           webSearch?: WebSearchSettings;
           magicImages?: MagicImagesSettings;
           openSearchResults?: boolean;
+          sandboxTools?: ReturnType<typeof parseSandboxTools>;
         } = {};
         if (typeof params.memory === "boolean") patch.memory = params.memory;
         if (typeof params.openSearchResults === "boolean") patch.openSearchResults = params.openSearchResults;
@@ -2246,6 +2250,12 @@ export class DaemonRpcServer implements UiCommandRouter {
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);
         if (params.webSearch !== undefined) patch.webSearch = parseWebSearch(params.webSearch) ?? {};
+        if (params.sandboxTools !== undefined) {
+          patch.sandboxTools = parseSandboxTools({
+            ...(readSettings(this.home).sandboxTools ?? {}),
+            ...(params.sandboxTools as Record<string, unknown>),
+          }) ?? {};
+        }
         if (params.magicImages !== undefined) {
           patch.magicImages = mergeMagicImages(
             readSettings(this.home).magicImages,
@@ -2270,9 +2280,24 @@ export class DaemonRpcServer implements UiCommandRouter {
         // Off stops it; RemoteManager only ever removes the serve handler teacode configured.
         if (patch.availableToDevices === true) void this.remote.serveStart().catch(() => {});
         else if (patch.availableToDevices === false) void this.remote.serveStop().catch(() => {});
+        if (patch.sandboxTools?.toolchain === true) this.engine.sandbox.triggerToolchainSetup();
+        if (patch.sandboxTools?.python === true) this.engine.sandbox.triggerPythonSetup();
         const info: DaemonSettingsInfo = settingsInfo(saved, { memoryDir: memoryRoot(this.home) });
         this.broadcastEvent({ type: "settings.updated", settings: info });
         return info;
+      }
+
+      case "dependencies.status":
+        return getDeviceDependenciesInfo({ home: this.home, sandbox: this.engine.sandbox });
+      case "dependencies.install": {
+        const res = await installDeviceDependency(
+          params.target as Parameters<typeof installDeviceDependency>[0],
+          { home: this.home, sandbox: this.engine.sandbox },
+        );
+        const info: DaemonSettingsInfo = settingsInfo(readSettings(this.home), { memoryDir: memoryRoot(this.home) });
+        this.broadcastEvent({ type: "settings.updated", settings: info });
+        void this.tips.refresh();
+        return res;
       }
 
       // --- Tips (owner only) ------------------------------------------------------

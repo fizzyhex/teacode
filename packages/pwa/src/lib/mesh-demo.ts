@@ -67,7 +67,7 @@ export const DEMO_PAIRED_DEVICES: DeviceInfo[] = [
 
 /** Linked demo devices' settings, as `peer.settings.get` would bring them (secrets as has-flags only). */
 export const DEMO_REMOTE_SETTINGS: Record<string, DaemonSettingsInfo> = {
-  "dev-coi-sim": {
+  "dev-lab-box": {
     approvals: false,
     licensing: null,
     availableToDevices: true,
@@ -89,24 +89,24 @@ export const DEMO_REMOTE_SETTINGS: Record<string, DaemonSettingsInfo> = {
 
 export const DEMO_PEERS: PeerInfo[] = [
   {
-    deviceId: "dev-coi-sim",
-    name: "coi-sim",
+    deviceId: "dev-lab-box",
+    name: "lab-box",
     os: "win32",
     tailscale: {
-      dnsName: "coi-sim.tail8a2f.ts.net",
+      dnsName: "lab-box.tail0000.ts.net",
       ips: ["100.74.12.9"],
       online: true,
-      user: "cayde@github",
+      user: "alex@github",
     },
     teacode: {
       version: "0.2.0",
       protocol: 2,
       capabilities: ["mesh", "mcp", "model-stream"],
-      url: "https://coi-sim.tail8a2f.ts.net",
+      url: "https://lab-box.tail0000.ts.net",
     },
     ssh: {
-      alias: "coi-sim",
-      host: "coi-sim",
+      alias: "lab-box",
+      host: "lab-box",
       installable: true,
     },
     hostName: "XRSimPC",
@@ -120,19 +120,19 @@ export const DEMO_PEERS: PeerInfo[] = [
     name: "macbook-pro",
     os: "darwin",
     tailscale: {
-      dnsName: "macbook-pro.tail8a2f.ts.net",
+      dnsName: "macbook-pro.tail0000.ts.net",
       ips: ["100.74.18.42"],
       online: true,
-      user: "cayde@github",
+      user: "alex@github",
     },
     teacode: {
       version: "0.2.0",
       protocol: 2,
       capabilities: ["mesh", "mcp"],
-      url: "https://macbook-pro.tail8a2f.ts.net",
+      url: "https://macbook-pro.tail0000.ts.net",
     },
     ssh: {
-      host: "macbook-pro.tail8a2f.ts.net",
+      host: "macbook-pro.tail0000.ts.net",
       installable: false,
     },
     state: "linked",
@@ -145,10 +145,10 @@ export const DEMO_PEERS: PeerInfo[] = [
     name: "gpu-rig",
     os: "linux",
     tailscale: {
-      dnsName: "gpu-rig.tail8a2f.ts.net",
+      dnsName: "gpu-rig.tail0000.ts.net",
       ips: ["100.74.31.7"],
       online: true,
-      user: "cayde@github",
+      user: "alex@github",
     },
     teacode: null,
     ssh: {
@@ -165,7 +165,7 @@ export const DEMO_PEERS: PeerInfo[] = [
     name: "studio-mini",
     os: "darwin",
     tailscale: {
-      dnsName: "studio-mini.tail8a2f.ts.net",
+      dnsName: "studio-mini.tail0000.ts.net",
       ips: ["100.74.40.15"],
       online: true,
       user: "teammate@github",
@@ -174,7 +174,7 @@ export const DEMO_PEERS: PeerInfo[] = [
       version: "0.2.0",
       protocol: 2,
       capabilities: ["mesh", "mcp"],
-      url: "https://studio-mini.tail8a2f.ts.net",
+      url: "https://studio-mini.tail0000.ts.net",
     },
     ssh: null,
     state: "linkable",
@@ -186,16 +186,16 @@ export const DEMO_PEERS: PeerInfo[] = [
     name: "build-box",
     os: "linux",
     tailscale: {
-      dnsName: "build-box.tail8a2f.ts.net",
+      dnsName: "build-box.tail0000.ts.net",
       ips: ["100.74.51.3"],
       online: true,
-      user: "cayde@github",
+      user: "alex@github",
     },
     teacode: {
       version: "0.1.0",
       protocol: 1,
       capabilities: [],
-      url: "https://build-box.tail8a2f.ts.net",
+      url: "https://build-box.tail0000.ts.net",
     },
     ssh: {
       alias: "build-box",
@@ -211,10 +211,10 @@ export const DEMO_PEERS: PeerInfo[] = [
     name: "dev-laptop",
     os: "linux",
     tailscale: {
-      dnsName: "dev-laptop.tail8a2f.ts.net",
+      dnsName: "dev-laptop.tail0000.ts.net",
       ips: ["100.74.99.2"],
       online: false,
-      user: "cayde@github",
+      user: "alex@github",
     },
     teacode: {
       version: "0.2.0",
@@ -228,7 +228,7 @@ export const DEMO_PEERS: PeerInfo[] = [
   },
 ];
 
-const COI_SIM_REF: DeviceRef = { id: "dev-coi-sim", name: "coi-sim" };
+const COI_SIM_REF: DeviceRef = { id: "dev-lab-box", name: "lab-box" };
 const MACBOOK_REF: DeviceRef = { id: "dev-macbook", name: "macbook-pro" };
 const LOCAL_REF: DeviceRef = { id: "dev-workstation", name: "workstation" };
 
@@ -289,8 +289,8 @@ const titleCase = (id: string) =>
         .join(" ");
 
 const COI_SIM_AGENT_MODELS: ModelInfo[] = [
-  ...demoAgentModels("remote:dev-coi-sim:opencode", "OpenCode@coi-sim", OPENCODE_IDS, COI_SIM_REF, titleCase),
-  ...demoAgentModels("remote:dev-coi-sim:claude-code", "Claude@coi-sim", CLAUDE_CODE_IDS, COI_SIM_REF, titleCase),
+  ...demoAgentModels("remote:dev-lab-box:opencode", "OpenCode@lab-box", OPENCODE_IDS, COI_SIM_REF, titleCase),
+  ...demoAgentModels("remote:dev-lab-box:claude-code", "Claude@lab-box", CLAUDE_CODE_IDS, COI_SIM_REF, titleCase),
 ];
 
 export const DEMO_LOCAL_MODELS: ModelInfo[] = [
@@ -328,7 +328,7 @@ export const DEMO_LOCAL_MODELS: ModelInfo[] = [
 export const DEMO_REMOTE_MODELS: ModelInfo[] = [
   {
     id: "teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M",
-    provider: "remote:dev-coi-sim:ollama",
+    provider: "remote:dev-lab-box:ollama",
     transport: "remote",
     displayName: "Qwen 3.5 9B Heretic",
     agentAlias: "Qwen9B",
@@ -339,13 +339,13 @@ export const DEMO_REMOTE_MODELS: ModelInfo[] = [
     defaultReasoning: "medium",
     supportedReasoningLevels: ["none", "low", "medium", "high"],
     supportsPromptCache: false,
-    description: "Ollama on coi-sim",
+    description: "Ollama on lab-box",
     device: COI_SIM_REF,
     runsOn: "remote-stream",
   },
   {
     id: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M",
-    provider: "remote:dev-coi-sim:ollama",
+    provider: "remote:dev-lab-box:ollama",
     transport: "remote",
     displayName: "Qwen 3.8 27B Heretic",
     agentAlias: "Qwen27B",
@@ -355,7 +355,7 @@ export const DEMO_REMOTE_MODELS: ModelInfo[] = [
     defaultReasoning: "high",
     supportedReasoningLevels: ["low", "medium", "high"],
     supportsPromptCache: false,
-    description: "Ollama on coi-sim",
+    description: "Ollama on lab-box",
     device: COI_SIM_REF,
     runsOn: "remote-stream",
   },
@@ -381,7 +381,7 @@ export const DEMO_SESSIONS: SessionSummary[] = [
   {
     id: "local-mesh-ui",
     title: "Mesh UI polish & constellation",
-    cwd: "C:\\Users\\cayde\\orca\\workspaces\\teacode\\mesh-ui",
+    cwd: "C:\\Users\\alex\\projects\\teacode\\mesh-ui",
     createdAt: "2026-12-07T14:10:00Z",
     updatedAt: "2026-12-07T15:02:00Z",
     pinnedSections: [],
@@ -392,9 +392,9 @@ export const DEMO_SESSIONS: SessionSummary[] = [
     activeTurn: false,
   },
   {
-    id: "@dev-coi-sim/sim-bench-01",
+    id: "@dev-lab-box/sim-bench-01",
     title: "Benchmark Qwen3.8 27B on CUDA",
-    cwd: "C:\\Projects\\coi-sim",
+    cwd: "C:\\Projects\\lab-box",
     createdAt: "2026-12-07T14:20:00Z",
     updatedAt: "2026-12-07T15:01:00Z",
     pinnedSections: [],
@@ -410,7 +410,7 @@ export const DEMO_SESSIONS: SessionSummary[] = [
   {
     id: "@dev-macbook/ios-build-04",
     title: "SwiftUI layout pass",
-    cwd: "/Users/cayde/code/mobile",
+    cwd: "/Users/alex/code/mobile",
     createdAt: "2026-12-07T13:10:00Z",
     updatedAt: "2026-12-07T14:42:00Z",
     pinnedSections: [],
@@ -425,7 +425,7 @@ export const DEMO_SESSIONS: SessionSummary[] = [
   {
     id: "@dev-laptop/kernel-trace",
     title: "eBPF trace cleanup",
-    cwd: "/home/cayde/trace",
+    cwd: "/home/alex/trace",
     createdAt: "2026-12-07T09:00:00Z",
     updatedAt: "2026-12-07T11:20:00Z",
     pinnedSections: [],
@@ -446,17 +446,17 @@ export const DEMO_ACTIVE_SESSION: SessionDetail = {
     {
       id: "m-demo-1",
       text: "Compare latency on @Qwen27B vs local Claude for the mesh benchmark.",
-      mentions: [{ agent: "Qwen27B", provider: "remote:dev-coi-sim:ollama", model: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M" }],
+      mentions: [{ agent: "Qwen27B", provider: "remote:dev-lab-box:ollama", model: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M" }],
       timestamp: "2026-12-07T15:01:10Z",
     },
     {
       id: "m-demo-2",
-      text: '@model:"claude-code/opus" @model:"remote:dev-coi-sim:ollama/teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M" review the retry path, then ask @Gemini for a second opinion.',
+      text: '@model:"claude-code/opus" @model:"remote:dev-lab-box:ollama/teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M" review the retry path, then ask @Gemini for a second opinion.',
       mentions: [
         { agent: "ClaudeCode", provider: "claude-code", model: "opus" },
         {
           agent: "Qwen9B",
-          provider: "remote:dev-coi-sim:ollama",
+          provider: "remote:dev-lab-box:ollama",
           model: "teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M",
           reasoning: "medium",
         },
@@ -470,11 +470,11 @@ export const DEMO_ACTIVE_SESSION: SessionDetail = {
       path: "~/.chat/local-mesh-ui/response-00001.md",
       displayPath: "~/.chat/local-mesh-ui/response-00001.md",
       content:
-        "Streaming from **coi-sim** over Tailscale (`11 ms` RTT) while keeping file edits and bash tools local.\n\n- **Qwen 3.8 27B Heretic**: `64 tok/s`, first token `180 ms`\n- **Local tools**: zero file sync needed",
+        "Streaming from **lab-box** over Tailscale (`11 ms` RTT) while keeping file edits and bash tools local.\n\n- **Qwen 3.8 27B Heretic**: `64 tok/s`, first token `180 ms`\n- **Local tools**: zero file sync needed",
       pinned: false,
       author: {
         agent: "Qwen27B",
-        provider: "remote:dev-coi-sim:ollama",
+        provider: "remote:dev-lab-box:ollama",
         model: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M",
         label: "Qwen 3.8 27B Heretic",
       },
@@ -499,7 +499,7 @@ export const DEMO_ACTIVE_SESSION: SessionDetail = {
       startedAt: "2026-12-07T15:01:30Z",
       finishedAt: "2026-12-07T15:01:42Z",
       durationMs: 12_000,
-      error: "coi-sim stopped answering (model.stream timed out after 10 s)",
+      error: "lab-box stopped answering (model.stream timed out after 10 s)",
     },
   ],
   subagents: [],
@@ -546,7 +546,7 @@ export const DEMO_MCP_SERVERS: McpServerInfo[] = [
     name: "linear",
     device: LOCAL_REF,
     source: "project",
-    projectPath: "C:\\Users\\cayde\\orca\\workspaces\\teacode\\mesh-ui",
+    projectPath: "C:\\Users\\alex\\projects\\teacode\\mesh-ui",
     transport: "http",
     url: "https://mcp.linear.app/sse",
     headerKeys: ["Authorization"],
@@ -587,7 +587,7 @@ export const DEMO_MCP_SERVERS: McpServerInfo[] = [
     name: "xcode",
     device: MACBOOK_REF,
     source: "claude-project",
-    projectPath: "/Users/cayde/code/mobile",
+    projectPath: "/Users/alex/code/mobile",
     transport: "stdio",
     command: "xcrun",
     args: ["mcp-bridge"],

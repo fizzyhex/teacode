@@ -10,7 +10,7 @@ use gpui::{canvas, hsla, linear_color_stop, linear_gradient, point, px, size, Bo
 use super::device_settings::{mesh_layout, MeshNode, RemoteSettings, RemoteStatus};
 use super::*;
 use crate::protocol::{
-    AuthorKind, ClientKind, DaemonSettingsInfo, DeviceInfo, MagicImagesInfo,
+    AuthorKind, ClientKind, DaemonSettingsInfo, DeviceDependenciesInfo, DeviceInfo, MagicImagesInfo,
     OpenAICompatEndpointInfo, PairingCode, PeerInfo, PeerInstallProgress, PeerLinkState,
     RemoteServeStatus, WebSearchSettingsInfo,
 };
@@ -103,6 +103,8 @@ pub(super) struct DevicesUiState {
     pub remote: Option<RemoteSettings>,
     /// The mesh visual panning to a new centre: when it started, and where the nodes were.
     pub pan: Option<(Instant, HashMap<String, (f32, f32)>)>,
+    pub dependencies: Option<DeviceDependenciesInfo>,
+    pub installing_dep: Option<String>,
 }
 
 impl DevicesUiState {
@@ -147,6 +149,7 @@ impl DevicesUiState {
                 web_search: None,
                 magic_images: None,
                 open_search_results: None,
+                sandbox_tools: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -173,6 +176,8 @@ impl DevicesUiState {
             magic_busy: false,
             remote: None,
             pan: None,
+            dependencies: None,
+            installing_dep: None,
         }
     }
 }
@@ -196,6 +201,8 @@ pub(super) struct DevicesSheetSnapshot {
     pub magic_status: Option<String>,
     pub magic_busy: bool,
     pub remote: Option<RemoteSettings>,
+    pub dependencies: Option<DeviceDependenciesInfo>,
+    pub installing_dep: Option<String>,
 }
 
 /// An endpoint's display name as the daemon keeps it: trimmed, 1-40 characters, no control characters.
@@ -696,6 +703,7 @@ impl TeaCodeApp {
             self.devices_ui.peers_loading = true;
             self.client.call("peers.list", "peers.list", json!({}));
             self.client.call("settings.get", "settings.get", json!({}));
+            self.client.call("dependencies.status", "dependencies.status", json!({}));
         }
         cx.notify();
     }
@@ -735,6 +743,35 @@ impl TeaCodeApp {
     pub(super) fn set_open_search_results(&mut self, on: bool, cx: &mut Context<Self>) {
         self.shown_settings_mut().open_search_results = Some(on);
         self.send_settings_patch(json!({ "openSearchResults": on }));
+        cx.notify();
+    }
+
+    pub(super) fn set_sandbox_tools(&mut self, toolchain: Option<bool>, python: Option<bool>, cx: &mut Context<Self>) {
+        let mut next = self.devices_ui.settings.sandbox_tools.clone().unwrap_or_default();
+        if let Some(v) = toolchain {
+            next.toolchain = Some(v);
+        }
+        if let Some(v) = python {
+            next.python = Some(v);
+        }
+        self.devices_ui.settings.sandbox_tools = Some(next.clone());
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call("settings.set", "settings.set", json!({ "sandboxTools": next }));
+            self.client.call("dependencies.status", "dependencies.status", json!({}));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn install_dependency(&mut self, target: &'static str, cx: &mut Context<Self>) {
+        if self.devices_ui.installing_dep.is_some() {
+            return;
+        }
+        self.devices_ui.installing_dep = Some(target.to_string());
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call("dependencies.install", "dependencies.install", json!({ "target": target }));
+        } else {
+            self.devices_ui.installing_dep = None;
+        }
         cx.notify();
     }
 
@@ -1291,6 +1328,28 @@ impl TeaCodeApp {
                     if let Ok(settings) = serde_json::from_value::<DaemonSettingsInfo>(val) {
                         self.adopt_settings(settings, cx);
                     }
+                    if tag == "settings.set" {
+                        self.client.call("dependencies.status", "dependencies.status", json!({}));
+                    }
+                }
+                "dependencies.status" => {
+                    if let Ok(deps) = serde_json::from_value::<DeviceDependenciesInfo>(val) {
+                        self.devices_ui.dependencies = Some(deps);
+                        cx.notify();
+                    }
+                }
+                "dependencies.install" => {
+                    self.devices_ui.installing_dep = None;
+                    if let Some(deps_val) = val.get("dependencies").cloned() {
+                        if let Ok(deps) = serde_json::from_value::<DeviceDependenciesInfo>(deps_val) {
+                            self.devices_ui.dependencies = Some(deps);
+                        }
+                    }
+                    if let Some(msg) = val.get("output").and_then(|v| v.as_str()) {
+                        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.toast(msg.to_string(), !ok, cx);
+                    }
+                    cx.notify();
                 }
                 "magicImages.register" => {
                     self.devices_ui.magic_busy = false;
@@ -1318,6 +1377,9 @@ impl TeaCodeApp {
                 } else if tag == "magicImages.register" {
                     self.devices_ui.magic_busy = false;
                     self.devices_ui.magic_status = Some(err.clone());
+                } else if tag == "dependencies.install" {
+                    self.devices_ui.installing_dep = None;
+                    self.toast(err.clone(), true, cx);
                 }
                 if is_not_implemented(&err) {
                     if tag.starts_with("peer") {
@@ -1354,6 +1416,8 @@ impl TeaCodeApp {
             magic_status: self.devices_ui.magic_status.clone(),
             magic_busy: self.devices_ui.magic_busy,
             remote: self.devices_ui.remote.clone(),
+            dependencies: self.devices_ui.dependencies.clone(),
+            installing_dep: self.devices_ui.installing_dep.clone(),
         };
         Some(self.render_devices_sheet_panel(&snap, true, presence, cx))
     }
@@ -1576,6 +1640,192 @@ impl TeaCodeApp {
                 }
             }
         };
+
+        // 3b. Optional tools (this device only): advertised with what each adds and an opt-in.
+        let optional_tools_section: Option<AnyElement> = (selected_peer.is_none())
+            .then(|| snap.dependencies.as_ref())
+            .flatten()
+            .map(|deps| {
+                let busy = snap.installing_dep.is_some();
+                let installing = snap.installing_dep.as_deref();
+                let sbx = snap.settings.sandbox_tools.clone().unwrap_or_default();
+                let tc_on = sbx.toolchain == Some(true);
+                let py_on = sbx.python == Some(true);
+                let mut rows: Vec<AnyElement> = Vec::new();
+                if !deps.git.installed {
+                    rows.push(
+                        div()
+                            .py(px(9.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(heading(
+                                "Git for Windows".into(),
+                                "Needed for bash commands, git branches, and the sandbox.".into(),
+                            ))
+                            .child(
+                                sheet_button(
+                                    SharedString::from(format!("{id_pfx}-dep-git")),
+                                    None,
+                                    if installing == Some("git") { "Installing…" } else { "Install" },
+                                    ActionTone::Primary,
+                                    live && !busy,
+                                )
+                                .when(live && !busy, |b| {
+                                    b.on_click(cx.listener(|this, _ev, _w, cx| this.install_dependency("git", cx)))
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                rows.push(
+                    div()
+                        .py(px(9.0))
+                        .when(!rows.is_empty(), |d| d.border_t_1().border_color(colors::BORDER_SUBTLE()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(heading(
+                            "Headless browser".into(),
+                            if deps.headless_browser.installed {
+                                "Installed — Discord and headless sessions can browse web pages.".into()
+                            } else {
+                                "Lets Discord and headless sessions browse web pages via agent-browser and Chrome.".into()
+                            },
+                        ))
+                        .child(if deps.headless_browser.installed {
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(tint(colors::ACCENT_GREEN(), 0.14))
+                                .text_size(px(11.0))
+                                .text_color(colors::ACCENT_GREEN())
+                                .child("Installed")
+                                .into_any_element()
+                        } else {
+                            sheet_button(
+                                SharedString::from(format!("{id_pfx}-dep-ab")),
+                                None,
+                                if installing == Some("agent-browser") { "Installing…" } else { "Install" },
+                                ActionTone::Secondary,
+                                live && !busy,
+                            )
+                            .when(live && !busy, |b| {
+                                b.on_click(cx.listener(|this, _ev, _w, cx| this.install_dependency("agent-browser", cx)))
+                            })
+                            .into_any_element()
+                        })
+                        .into_any_element(),
+                );
+                let tc_summary = format!(
+                    "pandoc: {} · ImageMagick: {} · ripgrep: {} · ffmpeg: {}",
+                    deps.sandbox_toolchain.pandoc,
+                    deps.sandbox_toolchain.imagemagick,
+                    deps.sandbox_toolchain.ripgrep,
+                    deps.sandbox_toolchain.ffmpeg,
+                );
+                rows.push(
+                    div()
+                        .py(px(9.0))
+                        .border_t_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(heading(
+                                    "Sandbox toolchain".into(),
+                                    "Adds pandoc, ImageMagick, and ripgrep inside sandboxed sessions (plus system ffmpeg).".into(),
+                                ))
+                                .child(toggle_switch(
+                                    SharedString::from(format!("{id_pfx}-dep-tc-toggle")),
+                                    tc_on,
+                                    live,
+                                    None,
+                                    cx.listener(move |this, _ev, _w, cx| this.set_sandbox_tools(Some(!tc_on), None, cx)),
+                                )),
+                        )
+                        .when(tc_on, |d| {
+                            d.child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(tc_summary))
+                        })
+                        .into_any_element(),
+                );
+                let py_detail = deps.sandbox_python.detail.clone();
+                let uv_missing = !deps.sandbox_python.uv_installed;
+                rows.push(
+                    div()
+                        .py(px(9.0))
+                        .border_t_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(heading(
+                                    "Sandbox Python & yt-dlp".into(),
+                                    "Adds uv-managed Python packages and yt-dlp inside sandboxed sessions.".into(),
+                                ))
+                                .child(toggle_switch(
+                                    SharedString::from(format!("{id_pfx}-dep-py-toggle")),
+                                    py_on,
+                                    live,
+                                    None,
+                                    cx.listener(move |this, _ev, _w, cx| this.set_sandbox_tools(None, Some(!py_on), cx)),
+                                )),
+                        )
+                        .when(py_on, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().min_w_0().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(py_detail))
+                                    .when(uv_missing, |row| {
+                                        row.child(
+                                            sheet_button(
+                                                SharedString::from(format!("{id_pfx}-dep-uv")),
+                                                None,
+                                                if installing == Some("uv") { "Installing…" } else { "Install uv" },
+                                                ActionTone::Secondary,
+                                                live && !busy,
+                                            )
+                                            .when(live && !busy, |b| {
+                                                b.on_click(cx.listener(|this, _ev, _w, cx| this.install_dependency("uv", cx)))
+                                            }),
+                                        )
+                                    }),
+                            )
+                        })
+                        .into_any_element(),
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(section_label("Optional tools").px(px(2.0)))
+                    .child(
+                        card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
+                            .py(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .children(rows),
+                    )
+                    .into_any_element()
+            });
 
         // 4. This app (the desktop shell's own switches): only while this device is shown.
         let this_app_section: Option<AnyElement> = (cfg!(target_os = "windows") && selected_peer.is_none()).then(|| {
@@ -3064,6 +3314,7 @@ impl TeaCodeApp {
             .child(constellation)
             .child(this_device_section)
             .child(agents_section)
+            .children(optional_tools_section)
             .children(appearance_section)
             .children(this_app_section)
             .when(selected_peer.is_none(), |d| d.child(linked_section).child(tailnet_section).child(endpoints_section))

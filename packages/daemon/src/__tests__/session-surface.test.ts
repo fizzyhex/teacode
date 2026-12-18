@@ -160,9 +160,11 @@ describe("the built-in loop", () => {
   }
 
   test("a Discord session's system prompt carries the guide, byte for byte the same every turn; the tools don't change", async () => {
+    const expectedPlain = systemPromptFor("default", undefined, undefined, { webSearch: false, browser: false });
+    const expectedDiscord = systemPromptFor("default", "discord", undefined, { webSearch: false, browser: false });
     const plain = (await engine.createSession()).id;
     const plainTurn = await send(plain, "hello");
-    expect(plainTurn.systemPrompt).toBe(STATIC_SYSTEM_PROMPT);
+    expect(plainTurn.systemPrompt).toBe(expectedPlain);
     expect(plainTurn.surface).toBeUndefined();
 
     const id = (await engine.createSession()).id;
@@ -170,7 +172,7 @@ describe("the built-in loop", () => {
     expect((await store.loadMeta(id))!.surface).toBe("discord");
     const first = await send(id, "hi there");
     const second = await send(id, "and again");
-    expect(first.systemPrompt).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
+    expect(first.systemPrompt).toBe(expectedDiscord);
     expect(first.systemPrompt).toContain(PROSE);
     expect(first.systemPrompt).toContain(SEND_LINE);
     expect(second.systemPrompt).toBe(first.systemPrompt);
@@ -182,10 +184,11 @@ describe("the built-in loop", () => {
     // Back to TeaCode alone.
     await engine.setSessionSurface(id, undefined);
     expect((await store.loadMeta(id))!.surface).toBeUndefined();
-    expect((await send(id, "plain now")).systemPrompt).toBe(STATIC_SYSTEM_PROMPT);
+    expect((await send(id, "plain now")).systemPrompt).toBe(expectedPlain);
   });
 
   test("the surface persists, and a fork inherits it", async () => {
+    const expectedDiscord = systemPromptFor("default", "discord", undefined, { webSearch: false, browser: false });
     const src = (await engine.createSession()).id;
     await engine.setSessionSurface(src, "discord");
     await send(src, "before the fork");
@@ -195,7 +198,7 @@ describe("the built-in loop", () => {
 
     const fork = await engine.forkSession(src);
     expect((await store.loadMeta(fork.id))!.surface).toBe("discord");
-    expect((await send(fork.id, "in the fork")).systemPrompt).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
+    expect((await send(fork.id, "in the fork")).systemPrompt).toBe(expectedDiscord);
   });
 });
 

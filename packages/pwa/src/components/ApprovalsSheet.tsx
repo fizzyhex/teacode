@@ -337,7 +337,7 @@ export function ApprovalsSheet() {
                       <div class="mesh-row-copy">
                         <div class="mesh-row-title">Protected processes</div>
                         <div class="approvals-row-sub">
-                          Reviewers are told teacode depends on these: its daemon and model servers (Strata, Ollama, llama-server), plus any you add.
+                          Reviewers are told teacode depends on these: its daemon and any local model servers you run, plus any you add.
                         </div>
                       </div>
                       {config.protectedProcesses.length > 0 && (
