@@ -596,6 +596,7 @@ export class SessionEngine {
       fork: async (sessionId, forkOpts) => (await this.forkSession(sessionId, { ...forkOpts, sandboxed: true })).id,
       sessionChanged: (sessionId) => void this.emitSessionUpdated(sessionId),
       daemonUrl: () => this.daemonHttpUrl,
+      resolveHost: (host) => this.sandboxResolver(host),
       shell: () => {
         const shell = resolveBashExecutable();
         return shell.kind === "bash" ? shell.binary : null;

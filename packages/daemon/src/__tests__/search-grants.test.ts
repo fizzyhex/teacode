@@ -26,7 +26,11 @@ import { donsetchResultUrls, formatSearxngResults, pickSearxngResults, type Sear
 setDefaultTimeout(30_000);
 
 class FakeBackend implements SandboxBackend {
-  async initialize(_policy: WorkerPolicy, _ask: AskCallback): Promise<void> {}
+  /** srt's proxy asking about a destination no rule decided, as a sandboxed command's connection would. */
+  ask: AskCallback | null = null;
+  async initialize(_policy: WorkerPolicy, ask: AskCallback): Promise<void> {
+    this.ask = ask;
+  }
   async wrap(command: string) {
     return { argv: ["bash", "-c", command], env: { PATH: process.env.PATH ?? "" } };
   }
@@ -102,6 +106,7 @@ const asks: NetworkAsk[] = [];
 let answer: NetworkAnswer = "deny";
 const tools: ToolRunInfo[] = [];
 let prevSearx: string | undefined;
+let backend: FakeBackend;
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), "teacode-search-grants-"));
@@ -110,7 +115,7 @@ beforeAll(async () => {
   searx = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json(RESULTS) });
   prevSearx = process.env.TEACODE_SEARXNG_URL;
   process.env.TEACODE_SEARXNG_URL = `http://127.0.0.1:${searx.port}`;
-  const backend = new FakeBackend();
+  backend = new FakeBackend();
   const store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }, { sessionsRoot: () => join(root, "sessions") });
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[LOOP.provider, new QuietAdapter()]]) });
   registry.registerModels([LOOP]);
@@ -252,6 +257,54 @@ describe("the setting and the turn", () => {
     engine.sandbox.onTurnEnded(boxed);
     expect(await opens(boxed, "https://c.example/1")).toBe(false);
     expect(asks.map((a) => a.host)).toEqual(["c.example"]);
+  });
+});
+
+describe("sandboxed commands (srt's network asks)", () => {
+  /** A command in the sandboxed session connects to host:port (curl, pip, git). */
+  async function connect(host: string, port = 443) {
+    if (!backend.ask) await engine.sandbox.prepare(boxed);
+    for (let i = 0; i < 100 && !backend.ask; i++) await Bun.sleep(10);
+    return backend.ask!({ host, port });
+  }
+
+  test("curl to a result host during the turn doesn't ask; other hosts still do", async () => {
+    expect(await connect("tamarcrossings.org.uk")).toEqual({ allow: false, reason: expect.stringContaining("denied") });
+    expect(asks.map((a) => a.host)).toEqual(["tamarcrossings.org.uk"]);
+    asks.length = 0;
+    await engine.runWebSearch({ sessionId: boxed, query: "tamar bridge tolls" });
+    expect(await connect("tamarcrossings.org.uk")).toBe(true);
+    expect(await connect("www.bbc.co.uk")).toBe(true);
+    expect(await connect("bbc.co.uk", 80)).toBe(true);
+    expect(await connect("news.example", 8443)).toBe(true);
+    expect(asks).toEqual([]);
+    // Not a result: asked as before.
+    expect(await connect("snippet.example")).not.toBe(true);
+    expect(await connect("tamarcrossings.org.uk", 22)).not.toBe(true);
+    expect(asks.map((a) => a.host)).toEqual(["snippet.example", "tamarcrossings.org.uk"]);
+  });
+
+  test("a private or loopback name a search returned is still refused, without an ask", async () => {
+    await engine.runWebSearch({ sessionId: boxed, query: "tamar bridge tolls" });
+    engine.sandbox.grantSearchResults(boxed, ["https://loopy.example/", "http://127.0.0.1:4789/", "http://10.0.0.9/"]);
+    for (const [host, port] of [["intranet.example", 443], ["loopy.example", 443], ["127.0.0.1", 4789], ["10.0.0.9", 80]] as const) {
+      const got = await connect(host, port);
+      expect(got).not.toBe(true);
+      expect((got as { reason: string }).reason).toMatch(/private network/);
+    }
+    expect(asks).toEqual([]);
+  });
+
+  test("the setting off restores asking, and the grants end with the turn", async () => {
+    await engine.runWebSearch({ sessionId: boxed, query: "tamar bridge tolls" });
+    writeSettings(home, { openSearchResults: false });
+    expect(await connect("a.example")).not.toBe(true);
+    expect(asks.map((a) => a.host)).toEqual(["a.example"]);
+    writeSettings(home, { openSearchResults: true });
+    expect(await connect("a.example")).toBe(true);
+    engine.sandbox.onTurnEnded(boxed);
+    expect(await connect("a.example")).not.toBe(true);
+    expect(asks.map((a) => a.host)).toEqual(["a.example", "a.example"]);
   });
 });
 

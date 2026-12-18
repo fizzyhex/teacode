@@ -18,12 +18,14 @@
 // worker. The cost is one local round trip per new connection to such a host.
 //
 // Search grants (owner, 2026-12-18): the hosts a `tc web_search` returned in a
-// sandboxed session open without an ask for the daemon's own fetches and
-// navigation (checkNetwork) until the turn ends, unless the owner turned "Open
-// sites from web results without asking" off. Only the search's own results
-// grant (grantSearchResults, fed by the daemon's search backend, never by the
-// agent or a fetched page), and the caller's private-network refusal (vetHost)
-// runs before any of this.
+// sandboxed session open without an ask until the turn ends, for the daemon's
+// own fetches and navigation (checkNetwork) and for the session's commands
+// (handleAsk: `curl` to a result host doesn't ask), unless the owner turned
+// "Open sites from web results without asking" off. Only the search's own
+// results grant (grantSearchResults, fed by the daemon's search backend, never
+// by the agent or a fetched page). A name that resolves to this machine or a
+// private network is never opened by a search grant: the daemon's fetches vet
+// it before checkNetwork, and handleAsk vets it itself before allowing.
 
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -36,6 +38,7 @@ import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { DEFAULT_NETWORK_ALLOWLIST, DEFAULT_NETWORK_SUMMARY, onDefaultAllowlist } from "./allowlist.ts";
 import { probeAvailability } from "./availability.ts";
+import { systemResolver, vetHost, type HostResolver } from "./limits.ts";
 import { SandboxGrantsStore, grantFolderKey, type NetworkGrant } from "./grants-store.ts";
 import { processTransport, SandboxHost, type SandboxedProc, type WorkerTransport } from "./host.ts";
 import type { WorkerPolicy } from "./protocol.ts";
@@ -180,6 +183,8 @@ export interface SandboxServiceDeps {
   shell(): string | null;
   /** "Open sites from web results without asking" (default: settings.json's `openSearchResults`). */
   openSearchResults?: () => boolean;
+  /** Resolves names before a search grant lets a command reach them (default: the system's). */
+  resolveHost?: HostResolver;
   /** Test seams. */
   availability?: () => Promise<SandboxAvailability>;
   transport?: (sessionId: string, policy: WorkerPolicy, workerEnv: Record<string, string>) => WorkerTransport;
@@ -639,6 +644,12 @@ export class SandboxService implements SandboxControl {
       this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (this.turnGrants.get(sessionId)?.has(`${h}:${port}`)) return { allow: true };
+    if (this.searchGranted(sessionId, h, port)) {
+      // A search grant never opens this machine or a private network (the same refusal fetches get).
+      const vetted = await vetHost(h, this.deps.resolveHost ?? systemResolver);
+      if (!vetted.ok) return { allow: false, reason: vetted.reason };
+      return { allow: true };
+    }
     const asker = this.asker;
     if (!asker) return { allow: false, reason: `nobody can approve network access for this session right now (${h})` };
     const key = `${sessionId}|${h}|${port}`;
