@@ -82,7 +82,6 @@ import { OpenverseClient } from "../magic-images/openverse.ts";
 import { hasMagicImageSyntax, magicImagesFailureNote, resolveMagicImages } from "../magic-images/resolver.ts";
 import { detectWebSearchAvailability } from "../dependencies/dependencies.ts";
 import { locateAgentBrowser } from "../browser/agent-browser.ts";
-import { resolveBashExecutable } from "../tools/shell.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
 import {
@@ -4256,7 +4255,7 @@ export class SessionEngine {
         const magicImagesOn = this.magicImagesEnabled();
         const webSearchOn = detectWebSearchAvailability(readSettings(teacodeHome()).webSearch).available;
         const browserOn =
-          (this.uiCommandRouter?.canDispatch("browser") ?? false) ||
+          (this.uiRouter?.canDispatch?.("browser") ?? false) ||
           Boolean(await locateAgentBrowser(teacodeHome()));
         const shellKind = resolveBashExecutable().kind;
         const built = buildMessagesFromLog(logEntries, effectiveRole, {
