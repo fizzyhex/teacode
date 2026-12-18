@@ -1,7 +1,7 @@
 # Magic Images Evaluation (2026-12-18)
 
 Branch: `fizzyhex/magic-images`
-Commit deployed on `coi-sim`: `6514595` (`6514595a41e4`)
+Commit deployed on `coi-sim`: `b4199b8` (`b4199b88f09a`)
 Test model: `strata/qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored` @ `medium` on `coi-sim`
 Settings on `coi-sim`: `magicImages: { enabled: true, licence: "any", hideSensitive: true }` (anonymous Openverse mode, 10 searches/day limit; no key registered).
 
@@ -41,3 +41,22 @@ Settings on `coi-sim`: `magicImages: { enabled: true, licence: "any", hideSensit
 1. **Registered Openverse key for broader evals**: Anonymous mode worked for this 5-scenario smoke test (1 API call used), so no key was strictly required to finish v1. If you'd like to tune `selectBestImage` ranking or prompt recall across a larger 10–15 prompt illustration suite, registering an Openverse key (via Settings → Devices → This device → Magic images → Get a key) will lift the 10/day anonymous ceiling.
 2. **Always use Openverse's thumbnail proxy vs. original host first**: Openverse's thumbnail proxy avoids slow/flaky third-party hosts (like the 14.8s wait we saw on `mi-red-kite`) and already caps dimensions. Would you prefer trying the thumbnail proxy first (falling back to `url` only if the proxy fails), or keeping original-first for images ≤1600px?
 3. **Live Discord check**: Once you test a magic image reply in a Discord channel, let us know whether single credited images look better as a `MediaGallery` (current implementation, matching the design doc) or as a `Section` thumbnail.
+
+## Fix-up (`magic-images-v2`, commit `b4199b8`)
+
+Four targeted fixes were implemented, tested, visually verified on desktop via `TEACODE_AUTOMATION`, deployed to `coi-sim`, and re-measured on the 5-scenario illustration suite (after clearing `coi-sim`'s `magic-cache` so search & download ran fresh):
+
+1. **Desktop Settings rows** (`crates/teacode-ui/src/app/devices.rs`, `protocol.rs`, `app.rs`, `app_icon_picker.rs`): Added **Magic images** (toggle, "I have a key", "Get a key" registration + waiting-for-confirmation status, licence pills, "Hide sensitive images" toggle on by default) and **Web search** (Auto/SearXNG/donsetch/None, local URL or linked peer source, opt-in share toggle) directly next to Memory. Secrets stay in `settings.json`; only `hasKey` and `verified` reach the UI.
+2. **Desktop credit rendering** (`crates/teacode-ui/src/markdown.rs`, `app.rs`, `user_md.rs`): Added `MdBlock::Sub` for `<sub>...</sub>` credit lines (both immediately below an image and standalone), rendering as small (`11.5px`) muted text with clickable `[source]` links instead of raw tags. Verified on screen via `TEACODE_AUTOMATION` (`cargo test -p teacode-ui markdown::tests`: 19/19 pass).
+3. **Faster downloads** (`packages/daemon/src/magic-images/resolver.ts`): Tightened search/original timeouts (5s search, 3.5s original) and raced slow original hosts against Openverse's thumbnail proxy after a 1.2s head-start.
+4. **Better image picks** (`packages/daemon/src/magic-images/openverse.ts`): Updated `selectBestImage(results, query)` to score valid candidates by query-word overlap in `title` and `tags` (preferring all-word matches and title matches over partial/tag-only matches while preserving size/aspect filters). Unit tests in `magic-images.test.ts`: **15/15** pass.
+
+### Re-measured Illustration Suite (`magic-images-v2` vs `magic-images-v1`)
+
+| Run | Commit | Use rate (helps / doesn't) | Resolved | Relevance (hand-graded) | End-of-turn extra time | API calls | Cache hits | Chosen image for `mi-red-kite` |
+|---|---|---|---|---|---|---|---|---|
+| **v1** (`magic-images-v1`) | `6514595` | 1/3 (33%) / 0/2 (0%) | 1 / 1 | **1 / 2** | **14.8s** (`14830ms`) | 1 | 0 | `"Black Kite"` by AntoGros (perched, wrong species, corner watermark) |
+| **v2** (`magic-images-v2`) | `b4199b8` | 1/3 (33%) / 0/2 (0%) | 1 / 1 | **2 / 2** | **1.64s** (`1644ms`) | 1 | 0 | `"Red Kite - Milvus milvus"` by Alan Saunders (soaring red kite in flight, forked orange-red tail, no watermark) |
+
+- **9× faster end-of-turn resolution**: `14.8s` → **`1.64s`** (`mi-red-kite` total turn wall dropped from `20.8s` to `3.9s`).
+- **Relevance jumped 1/2 → 2/2**: Title/tag scoring picked an actual soaring *Milvus milvus* over `"Black Kite"` at zero extra API cost (1 anonymous Openverse call used).
