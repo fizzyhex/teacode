@@ -186,6 +186,11 @@ fn fetch(session_id: &str, norm: &str) -> Option<PathBuf> {
 
 /// `GET <path>` from the daemon this window talks to (plain HTTP, its token): the body of a 200.
 pub(super) fn daemon_get(path: &str) -> Option<Vec<u8>> {
+    daemon_get_with_headers(path).map(|(body, _)| body)
+}
+
+/// Like `daemon_get`, with the response's headers (name lower-cased, value trimmed).
+pub(super) fn daemon_get_with_headers(path: &str) -> Option<(Vec<u8>, Vec<(String, String)>)> {
     let url = daemon_url()?;
     let scheme = url.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_else(|| "ws".into());
     if scheme != "ws" && scheme != "http" {
@@ -193,11 +198,15 @@ pub(super) fn daemon_get(path: &str) -> Option<Vec<u8>> {
     }
     let (host, port) = crate::daemon_supervisor::host_port(&url)?;
     let token = crate::rpc::resolve_token(&url)?;
-    http_get(&host, port, path, &token).ok()
+    http_get_full(&host, port, path, &token).ok()
 }
 
 /// One `GET` over plain HTTP/1.1: the body of a 200, else an error.
 fn http_get(host: &str, port: u16, path: &str, token: &str) -> Result<Vec<u8>, String> {
+    http_get_full(host, port, path, token).map(|(body, _)| body)
+}
+
+fn http_get_full(host: &str, port: u16, path: &str, token: &str) -> Result<(Vec<u8>, Vec<(String, String)>), String> {
     let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
@@ -209,7 +218,21 @@ fn http_get(host: &str, port: u16, path: &str, token: &str) -> Result<Vec<u8>, S
     stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    parse_response(&raw)
+    let body = parse_response(&raw)?;
+    Ok((body, response_headers(&raw)))
+}
+
+/// A response's headers: (lower-case name, trimmed value).
+fn response_headers(raw: &[u8]) -> Vec<(String, String)> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&raw[..split])
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect()
 }
 
 /// A whole HTTP/1.1 response → the body of a 200 (sized or chunked), else an error.

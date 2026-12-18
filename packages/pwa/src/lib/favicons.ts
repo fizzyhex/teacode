@@ -2,7 +2,9 @@
 // 2026-12-18). The daemon fetches each icon from the site itself and serves it
 // at `GET /favicon/<host>` (the CSP allows images from 'self', blob: and data:
 // only, and a third-party favicon service would learn every site agents open);
-// it comes as a blob URL here. A missing icon is a letter tile.
+// it comes as a blob URL here. A missing icon is a letter tile. An icon that is
+// mostly dark on a transparent background (the daemon says so with
+// `X-Teacode-Icon-Backing: light`) sits on a small light square.
 
 import type { ToolRunInfo, ToolSite } from "./protocol.ts";
 import { resolveDaemonEndpoints } from "./routing.ts";
@@ -56,11 +58,23 @@ export function chipsCaption(tool: Pick<ToolRunInfo, "tool" | "sites">): string 
   return tool.tool === "browser" ? "Opened:" : "Read from:";
 }
 
-const cache = new Map<string, string | null>();
-const inflight = new Map<string, Promise<string | null>>();
+/** A site's icon as a chip shows it. */
+export interface FaviconLook {
+  url: string;
+  /** Put a light square behind it (a dark icon on a transparent background). */
+  backing: boolean;
+}
 
-/** The icon's blob URL, or null when the daemon has none. Cached for the page's life. */
-export function fetchFavicon(host: string, token: string): Promise<string | null> {
+/** Whether the daemon's response asks for a light square behind the icon. */
+export function wantsBacking(headers: Pick<Headers, "get">): boolean {
+  return headers.get("X-Teacode-Icon-Backing")?.trim().toLowerCase() === "light";
+}
+
+const cache = new Map<string, FaviconLook | null>();
+const inflight = new Map<string, Promise<FaviconLook | null>>();
+
+/** The icon's blob URL and look, or null when the daemon has none. Cached for the page's life. */
+export function fetchFavicon(host: string, token: string): Promise<FaviconLook | null> {
   if (cache.has(host)) return Promise.resolve(cache.get(host)!);
   const pending = inflight.get(host);
   if (pending) return pending;
@@ -68,9 +82,9 @@ export function fetchFavicon(host: string, token: string): Promise<string | null
     try {
       const { httpBase } = resolveDaemonEndpoints();
       const res = await fetch(`${httpBase}/favicon/${encodeURIComponent(host)}`, { headers: { Authorization: `Bearer ${token}` } });
-      const url = res.ok ? URL.createObjectURL(await res.blob()) : null;
-      cache.set(host, url);
-      return url;
+      const look = res.ok ? { url: URL.createObjectURL(await res.blob()), backing: wantsBacking(res.headers) } : null;
+      cache.set(host, look);
+      return look;
     } catch {
       return null;
     } finally {

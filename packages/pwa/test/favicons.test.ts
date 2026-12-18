@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel } from "../src/lib/favicons.ts";
+import { chipsCaption, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel, wantsBacking } from "../src/lib/favicons.ts";
 
 describe("favicon chips", () => {
   const sites = [{ host: "www.bbc.co.uk", via: "search" as const }, { host: "tamarcrossings.org.uk" }];
@@ -32,5 +32,11 @@ describe("favicon chips", () => {
     expect(siteLetter("-.example")).toBe("E");
     expect(siteTileHue("bbc.co.uk")).toBe(siteTileHue("www.bbc.co.uk"));
     expect(siteTileHue("a.example")).toBeGreaterThanOrEqual(0);
+  });
+
+  test("a light backing only when the daemon asks for one", () => {
+    expect(wantsBacking(new Headers({ "X-Teacode-Icon-Backing": "light" }))).toBe(true);
+    expect(wantsBacking(new Headers())).toBe(false);
+    expect(wantsBacking(new Headers({ "X-Teacode-Icon-Backing": "none" }))).toBe(false);
   });
 });

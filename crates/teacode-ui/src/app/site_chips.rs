@@ -2,7 +2,9 @@
 //! 2026-12-18), as in the PWA (`packages/pwa/src/components/SiteChips.tsx`).
 //! The daemon fetches each site's icon from the site itself and serves it at
 //! `GET /favicon/<host>`; each is fetched once, in the background, and kept for
-//! the window's life. A missing icon is a letter tile. In a sandboxed session
+//! the window's life. A missing icon is a letter tile, and an icon that is
+//! mostly dark on a transparent background (`X-Teacode-Icon-Backing: light`)
+//! sits on a small light square. In a sandboxed session
 //! each chip is also marked with how its site was approved.
 
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 enum Icon16 {
     Loading,
-    Ready(Arc<gpui::Image>),
+    Ready(Arc<gpui::Image>, bool),
     Missing(Instant),
 }
 
@@ -89,11 +91,16 @@ fn encode(host: &str) -> String {
         .collect()
 }
 
-/// The host's icon when it's here; starts fetching it the first time it's asked about.
-fn icon_for(host: &str) -> Option<Arc<gpui::Image>> {
+/// Whether the daemon's response asks for a light square behind the icon.
+pub(super) fn wants_backing(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| k == "x-teacode-icon-backing" && v.eq_ignore_ascii_case("light"))
+}
+
+/// The host's icon (and whether it wants a light backing) when it's here; starts fetching it the first time it's asked about.
+fn icon_for(host: &str) -> Option<(Arc<gpui::Image>, bool)> {
     let mut map = icons().lock().unwrap_or_else(|e| e.into_inner());
     match map.get(host) {
-        Some(Icon16::Ready(img)) => return Some(img.clone()),
+        Some(Icon16::Ready(img, backing)) => return Some((img.clone(), *backing)),
         Some(Icon16::Loading) => return None,
         Some(Icon16::Missing(at)) if at.elapsed() < RETRY_AFTER => return None,
         _ => {}
@@ -101,11 +108,11 @@ fn icon_for(host: &str) -> Option<Arc<gpui::Image>> {
     map.insert(host.to_string(), Icon16::Loading);
     let host = host.to_string();
     std::thread::spawn(move || {
-        let got = super::session_files::daemon_get(&format!("/favicon/{}", encode(&host)))
-            .filter(|b| b.starts_with(b"\x89PNG"))
-            .map(|b| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, b)));
+        let got = super::session_files::daemon_get_with_headers(&format!("/favicon/{}", encode(&host)))
+            .filter(|(b, _)| b.starts_with(b"\x89PNG"))
+            .map(|(b, headers)| Icon16::Ready(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, b)), wants_backing(&headers)));
         let mut map = icons().lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(host, got.map(Icon16::Ready).unwrap_or_else(|| Icon16::Missing(Instant::now())));
+        map.insert(host, got.unwrap_or_else(|| Icon16::Missing(Instant::now())));
         CHANGED.store(true, Ordering::Release);
     });
     None
@@ -124,7 +131,16 @@ fn site_chip(site: &ToolSite, show_via: bool) -> AnyElement {
         _ => colors::BORDER_SUBTLE(),
     };
     let icon_el: AnyElement = match icon_for(&site.host) {
-        Some(image) => img(image).size(px(14.0)).flex_shrink_0().rounded(px(3.0)).object_fit(ObjectFit::Contain).into_any_element(),
+        // A dark icon on a transparent background would vanish on the chip: a light square behind it.
+        Some((image, true)) => div()
+            .size(px(14.0))
+            .flex_shrink_0()
+            .rounded(px(3.0))
+            .bg(gpui::rgb(0xe9e9ec))
+            .p(px(1.0))
+            .child(img(image).size(px(12.0)).rounded(px(2.0)).object_fit(ObjectFit::Contain))
+            .into_any_element(),
+        Some((image, false)) => img(image).size(px(14.0)).flex_shrink_0().rounded(px(3.0)).object_fit(ObjectFit::Contain).into_any_element(),
         None => div()
             .size(px(14.0))
             .flex_shrink_0()
@@ -229,6 +245,13 @@ mod tests {
         }))
         .unwrap();
         assert!(tool_sites(&old).is_empty());
+    }
+
+    #[test]
+    fn a_light_backing_only_when_the_daemon_asks_for_one() {
+        assert!(wants_backing(&[("x-teacode-icon-backing".into(), "light".into())]));
+        assert!(!wants_backing(&[("content-type".into(), "image/png".into())]));
+        assert!(!wants_backing(&[]));
     }
 
     #[test]

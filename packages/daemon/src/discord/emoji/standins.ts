@@ -393,3 +393,19 @@ export function pickStandin(img: Rgba): StandinColour {
   }
   return lightness / opaque >= 0.45 ? "grey" : "dark";
 }
+
+/** The share of an icon's pixels that must be see-through for it to count as "on a transparent background". */
+const BACKING_MIN_CLEAR = 0.2;
+
+/**
+ * A favicon that is mostly dark on a transparent background (GitHub's): it
+ * vanishes on a dark chip, so the chips put a small light square behind it.
+ * "Mostly dark" is the stand-in analysis's own call (`pickStandin` says dark).
+ */
+export function needsLightBacking(img: Rgba): boolean {
+  const pixels = img.data.length / 4;
+  if (pixels === 0) return false;
+  let clear = 0;
+  for (let i = 3; i < img.data.length; i += 4) if (img.data[i]! < 128) clear++;
+  return clear / pixels >= BACKING_MIN_CLEAR && pickStandin(img) === "dark";
+}

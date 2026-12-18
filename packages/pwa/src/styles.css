@@ -1715,6 +1715,20 @@ button:disabled {
   image-rendering: auto;
 }
 
+.site-chip-backing {
+  display: inline-flex;
+  flex: none;
+  padding: 1px;
+  border-radius: 4px;
+  background: #e9e9ec;
+}
+
+.site-chip-backing .site-chip-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+
 .site-chip-letter {
   display: inline-flex;
   align-items: center;

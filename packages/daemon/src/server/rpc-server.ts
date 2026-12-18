@@ -61,6 +61,7 @@ import {
   type MagicImagesSettings,
   type WebSearchSettings,
 } from "../storage/settings.ts";
+import { BACKING_HEADER } from "../tools/favicons.ts";
 import { fetchSearxngJson, resolveSearxngUrl } from "../tools/web-tools.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize, levelAtLeast, preauthAllowed, ruleFor } from "../auth/authorization.ts";
@@ -775,10 +776,14 @@ export class DaemonRpcServer implements UiCommandRouter {
       } catch {
         return notFound();
       }
-      const png = await this.engine.favicons.icon(host).catch(() => null);
-      if (!png) return new Response("No icon.", { status: 404, headers: { "Cache-Control": "no-store" } });
-      return new Response(req.method === "HEAD" ? null : png, {
-        headers: { "Content-Type": "image/png", "Cache-Control": "private, max-age=86400" },
+      const icon = await this.engine.favicons.iconInfo(host).catch(() => null);
+      if (!icon) return new Response("No icon.", { status: 404, headers: { "Cache-Control": "no-store" } });
+      return new Response(req.method === "HEAD" ? null : icon.png, {
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "private, max-age=86400",
+          ...(icon.backing ? { [BACKING_HEADER]: "light" } : {}),
+        },
       });
     }
 

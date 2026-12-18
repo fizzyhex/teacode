@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decodePng } from "../discord/emoji/standins.ts";
+import { decodePng, needsLightBacking } from "../discord/emoji/standins.ts";
 import type { HostResolver } from "../sandbox/limits.ts";
 import { decodeDib, drawIcon, encodePng, FaviconService, iconLinks, isFaviconHost } from "../tools/favicons.ts";
 
@@ -122,5 +122,44 @@ describe("favicon fetching", () => {
     ]);
     const dib = decodeDib(bmpIco([1, 2, 3]).subarray(22));
     expect([dib.width, dib.height, ...dib.data.subarray(0, 4)]).toEqual([16, 16, 1, 2, 3, 255]);
+  });
+});
+
+/** A 16x16 icon: a `rgb` disc on a transparent background, or filling the square when `opaque`. */
+function discPng(rgb: [number, number, number], opaque = false): Uint8Array<ArrayBuffer> {
+  const w = 16;
+  const data = new Uint8Array(w * w * 4);
+  for (let y = 0; y < w; y++)
+    for (let x = 0; x < w; x++) {
+      const inside = opaque || (x - 7.5) ** 2 + (y - 7.5) ** 2 <= 36;
+      data.set(inside ? [rgb[0], rgb[1], rgb[2], 255] : [0, 0, 0, 0], (y * w + x) * 4);
+    }
+  return encodePng(w, w, data);
+}
+
+describe("light backing", () => {
+  test("a mostly dark icon on a transparent background gets one; light, coloured or opaque dark ones don't", () => {
+    const rgba = (png: Uint8Array) => decodePng(png);
+    expect(needsLightBacking(rgba(discPng([24, 23, 23])))).toBe(true);
+    expect(needsLightBacking(rgba(discPng([240, 240, 240])))).toBe(false);
+    expect(needsLightBacking(rgba(discPng([40, 90, 220])))).toBe(false);
+    expect(needsLightBacking(rgba(discPng([24, 23, 23], true)))).toBe(false);
+  });
+
+  test("the service keeps the decision with the icon, and decides it for icons kept before", async () => {
+    const dir = join(root, "backing");
+    const svc = service(dir, {
+      "dark.example/favicon.ico": () => new Response(discPng([24, 23, 23])),
+      "light.example/favicon.ico": () => new Response(discPng([240, 240, 240])),
+    });
+    svc.allow(["dark.example", "light.example"]);
+    expect((await svc.iconInfo("dark.example"))?.backing).toBe(true);
+    expect((await svc.iconInfo("light.example"))?.backing).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, "dark.example.json"), "utf8")).backing).toBe(true);
+    // An icon kept before backings: decided from the kept PNG.
+    const meta = JSON.parse(readFileSync(join(dir, "dark.example.json"), "utf8"));
+    delete meta.backing;
+    writeFileSync(join(dir, "dark.example.json"), JSON.stringify(meta));
+    expect((await service(dir, {}).iconInfo("dark.example"))?.backing).toBe(true);
   });
 });

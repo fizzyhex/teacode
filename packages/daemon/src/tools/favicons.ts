@@ -13,13 +13,15 @@
 //    nearest-neighbour), with `<host>.json` holding its stand-in colour, for
 //    30 days; an icon that couldn't be had is tried again after a day.
 //  - The PWA (CSP `img-src 'self' blob: data:`) and the desktop load them
-//    from `GET /favicon/<host>`; a missing one is a letter tile there.
+//    from `GET /favicon/<host>`; a missing one is a letter tile there. An icon
+//    that is mostly dark on a transparent background comes with
+//    `X-Teacode-Icon-Backing: light`, and the chips put a light square behind it.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { parseHTML } from "linkedom";
-import { isPng, pickStandin, pngSize, STANDIN_COLOURS, type StandinColour } from "../discord/emoji/standins.ts";
+import { decodePng, isPng, needsLightBacking, pickStandin, pngSize, STANDIN_COLOURS, type StandinColour } from "../discord/emoji/standins.ts";
 import { rasterizeIcon } from "../discord/raster.ts";
 import { systemResolver, vetHost, type HostResolver } from "../sandbox/limits.ts";
 import { isTestRun } from "../vendor-guard.ts";
@@ -38,7 +40,18 @@ export interface FaviconMeta {
   fetchedAt: number;
   /** No icon could be had (the letter tile shows; the colour is grey). */
   missing?: boolean;
+  /** Mostly dark on a transparent background: the chips put a light square behind it. */
+  backing?: boolean;
 }
+
+/** A host's icon as the route serves it. */
+export interface FaviconIcon {
+  png: Uint8Array<ArrayBuffer>;
+  /** Show it on a light square (needsLightBacking). */
+  backing: boolean;
+}
+
+export const BACKING_HEADER = "X-Teacode-Icon-Backing";
 
 /** A host name a favicon may be kept under: letters, digits, dots and dashes. */
 export function isFaviconHost(host: string): boolean {
@@ -121,6 +134,11 @@ export class FaviconService {
 
   /** The 32px PNG for a host, fetching it first when allowed; null when there is none. */
   async icon(raw: string): Promise<Uint8Array<ArrayBuffer> | null> {
+    return (await this.iconInfo(raw))?.png ?? null;
+  }
+
+  /** The 32px PNG for a host and whether it needs a light backing; null when there is none. */
+  async iconInfo(raw: string): Promise<FaviconIcon | null> {
     const h = normaliseHost(raw);
     if (!isFaviconHost(h)) return null;
     let m = this.readMeta(h);
@@ -130,11 +148,29 @@ export class FaviconService {
       if (!m) return null;
     }
     if (m.missing) return null;
+    let png: Uint8Array<ArrayBuffer>;
     try {
-      return new Uint8Array(readFileSync(this.pngPath(h)));
+      png = new Uint8Array(readFileSync(this.pngPath(h)));
     } catch {
       return null;
     }
+    if (m.backing === undefined) {
+      // Kept before backings were decided: decided from the kept icon, once.
+      let backing = false;
+      try {
+        backing = needsLightBacking(decodePng(png));
+      } catch {
+        // An unreadable PNG gets no backing.
+      }
+      m = { ...m, backing };
+      this.meta.set(h, m);
+      try {
+        writeFileSync(this.metaPath(h), JSON.stringify(m));
+      } catch {
+        // Decided again next time.
+      }
+    }
+    return { png, backing: m.backing === true };
   }
 
   private pngPath(h: string): string {
@@ -152,7 +188,12 @@ export class FaviconService {
     try {
       const raw = JSON.parse(readFileSync(this.metaPath(h), "utf8")) as Partial<FaviconMeta>;
       if (typeof raw.fetchedAt !== "number" || !STANDIN_COLOURS.includes(raw.colour as StandinColour)) return null;
-      const m: FaviconMeta = { colour: raw.colour as StandinColour, fetchedAt: raw.fetchedAt, ...(raw.missing ? { missing: true } : {}) };
+      const m: FaviconMeta = {
+        colour: raw.colour as StandinColour,
+        fetchedAt: raw.fetchedAt,
+        ...(raw.missing ? { missing: true } : {}),
+        ...(typeof raw.backing === "boolean" ? { backing: raw.backing } : {}),
+      };
       if (!m.missing && !existsSync(this.pngPath(h))) return null;
       this.meta.set(h, m);
       return m;
@@ -174,7 +215,7 @@ export class FaviconService {
       let meta: FaviconMeta;
       try {
         const got = await this.fetchFavicon(h);
-        meta = got ? { colour: got.colour, fetchedAt: this.now() } : { colour: "grey", fetchedAt: this.now(), missing: true };
+        meta = got ? { colour: got.colour, fetchedAt: this.now(), backing: got.backing } : { colour: "grey", fetchedAt: this.now(), missing: true };
         mkdirSync(this.opts.dir, { recursive: true });
         if (got) writeFileSync(this.pngPath(h), got.png);
         writeFileSync(this.metaPath(h), JSON.stringify(meta));
@@ -245,7 +286,7 @@ export class FaviconService {
   }
 
   /** The site's icon drawn at 32px, and its stand-in colour; null when it has none we can read. */
-  private async fetchFavicon(host: string): Promise<{ png: Uint8Array; colour: StandinColour } | null> {
+  private async fetchFavicon(host: string): Promise<{ png: Uint8Array; colour: StandinColour; backing: boolean } | null> {
     const tried = new Set<string>();
     const attempt = async (url: string) => {
       if (tried.has(url)) return null;
@@ -293,11 +334,12 @@ export function iconLinks(html: string, base: string): string[] {
   return out.sort((a, b) => b.score - a.score).map((x) => x.href);
 }
 
-/** Bytes of an icon -> a 32px PNG and its stand-in colour. */
-export async function drawIcon(bytes: Uint8Array): Promise<{ png: Uint8Array; colour: StandinColour }> {
+/** Bytes of an icon -> a 32px PNG, its stand-in colour, and whether it needs a light backing. */
+export async function drawIcon(bytes: Uint8Array): Promise<{ png: Uint8Array; colour: StandinColour; backing: boolean }> {
   const { data, mime, width } = iconImage(bytes);
   const drawn = await rasterizeIcon(data, mime, FAVICON_SIZE, { nearest: width > 0 && width < FAVICON_SIZE });
-  return { png: drawn.png, colour: pickStandin({ width: FAVICON_SIZE, height: FAVICON_SIZE, data: drawn.pixels }) };
+  const img = { width: FAVICON_SIZE, height: FAVICON_SIZE, data: drawn.pixels };
+  return { png: drawn.png, colour: pickStandin(img), backing: needsLightBacking(img) };
 }
 
 /** Sniffs an icon file: what resvg can draw (an ICO's best entry, a BMP one re-encoded as PNG), and its width when known. */

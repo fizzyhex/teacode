@@ -2,22 +2,26 @@
 // favicon chips under the card (lib/favicons.ts). In a sandboxed session each
 // chip also says how its site was approved.
 import { useEffect, useState } from "preact/hooks";
-import { chipsCaption, fetchFavicon, MAX_SITE_CHIPS, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel } from "../lib/favicons.ts";
+import { chipsCaption, fetchFavicon, type FaviconLook, MAX_SITE_CHIPS, siteLabel, siteLetter, siteTileHue, toolSites, viaLabel } from "../lib/favicons.ts";
 import type { ToolRunInfo, ToolSite } from "../lib/protocol.ts";
 import { storedAuth } from "../state/store.ts";
 
 function Favicon({ host }: { host: string }) {
   const token = storedAuth.value?.token ?? "";
-  const [src, setSrc] = useState<string | null>(null);
+  const [look, setLook] = useState<FaviconLook | null>(null);
   useEffect(() => {
     let live = true;
-    setSrc(null);
-    if (token) void fetchFavicon(host, token).then((url) => live && setSrc(url));
+    setLook(null);
+    if (token) void fetchFavicon(host, token).then((got) => live && setLook(got));
     return () => {
       live = false;
     };
   }, [host, token]);
-  if (src) return <img class="site-chip-icon" src={src} alt="" width={16} height={16} />;
+  if (look) {
+    const icon = <img class="site-chip-icon" src={look.url} alt="" width={16} height={16} />;
+    // A dark icon on a transparent background would vanish on the chip: a light square behind it.
+    return look.backing ? <span class="site-chip-backing">{icon}</span> : icon;
+  }
   return (
     <span class="site-chip-icon site-chip-letter" style={{ background: `hsl(${siteTileHue(host)} 45% 42%)` }} aria-hidden="true">
       {siteLetter(host)}
