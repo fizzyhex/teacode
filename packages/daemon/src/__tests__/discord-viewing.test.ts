@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { ComponentType } from "discord-api-types/v10";
+import { ComponentType, type APIMessageTopLevelComponent } from "discord-api-types/v10";
 import { placeDetailsFooter } from "../discord/answer.ts";
 import { emojiSetFrom } from "../discord/emoji/sync.ts";
 import { labelTail } from "../discord/progress.ts";
@@ -45,7 +45,7 @@ describe("the viewing line", () => {
   });
 
   test("the answer's footer: the viewing line above the Details button, on the last message", () => {
-    const messages = [{ components: [textDisplay("The tolls are £2.60.")] }];
+    const messages: { components: APIMessageTopLevelComponent[] }[] = [{ components: [textDisplay("The tolls are £2.60.")] }];
     const { footer, separate } = placeDetailsFooter(messages, { sessionId: "s1", turnId: "t1", durationMs: 1, toolCalls: 2, viewing: "viewing: 🌐 bbc.co.uk" });
     expect(separate).toBe(false);
     expect(footer).toHaveLength(2);
