@@ -8,7 +8,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { ComponentType, type APIMessageTopLevelComponent, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
-import { componentChars, componentCost, LIMITS, textDisplay } from "./render/components.ts";
+import { collapsible, componentChars, componentCost, LIMITS, textDisplay } from "./render/components.ts";
 import {
   SUPPRESS_NOTIFICATIONS,
   isLinkedMedia,
@@ -50,6 +50,10 @@ const MAX_FILES_PER_MESSAGE = 10;
 const DEFAULT_MAX_MESSAGES = 3;
 /** Longest error a failed turn's note shows. */
 const MAX_ERROR_CHARS = 300;
+/** The label of the Collapsible that holds a turn's earlier replies above its answer. */
+export const EARLIER_LABEL = "Earlier in this turn";
+/** How the renderer ends a message cut short (markdown-v2.ts), and what the earlier replies' one says instead. */
+const CONTINUED_NOTE = "-# Continued in response.md";
 
 /** custom_id of a turn's Details button: `tc:d:<sessionId>:<turnId>` (Discord allows 100 characters). */
 export function detailsCustomId(sessionId: string, turnId: string): string | undefined {
@@ -174,7 +178,14 @@ function isInside(path: string, root: string): boolean {
  */
 export function renderAnswer(
   markdown: string,
-  opts: { cwd?: string; denyRoots: string[]; allowRoots?: readonly string[]; emoji?: (key: string) => string | undefined },
+  opts: {
+    cwd?: string;
+    denyRoots: string[];
+    allowRoots?: readonly string[];
+    emoji?: (key: string) => string | undefined;
+    /** File names already used in the message this render may join (taken here too). */
+    taken?: Set<string>;
+  },
   renderOpts: RenderOptions = {},
 ): RenderResult & { files: Map<string, string> } {
   const named = new Set<string>();
@@ -191,7 +202,7 @@ export function renderAnswer(
   });
   const embeds = new Map<string, LocalEmbed>();
   const files = new Map<string, string>();
-  const used = new Set<string>();
+  const used = opts.taken ?? new Set<string>();
   const nameFor = (abs: string, ext: string): string => {
     const stem = basename(abs, extname(abs)).replace(/[^\w.-]+/g, "_").slice(0, 60) || "file";
     let name = `${stem}${ext}`;
@@ -377,8 +388,65 @@ function clipFence(text: string, room: number): string {
   return fence(lang, `${m[2]!.slice(0, budget)}\n…`);
 }
 
+/** A name for an upload that none of `taken` has (and now it's taken). */
+function freshName(taken: Set<string>, stem: string, ext: string): string {
+  let name = `${stem}${ext}`;
+  for (let i = 2; taken.has(name); i++) name = `${stem}-${i}${ext}`;
+  taken.add(name);
+  return name;
+}
+
+/**
+ * A turn's earlier replies (all but its answer) as one message: a collapsed
+ * Collapsible ("Earlier in this turn") holding them, rendered like an answer
+ * (pictures, files and diagrams included: an item may hold every component the
+ * renderer makes). Past one message, the rest goes in earlier.md, a file at the
+ * end of the Collapsible. Null when they render to nothing.
+ */
+export async function prepareEarlier(
+  markdown: string,
+  opts: { cwd?: string; denyRoots: string[]; allowRoots?: readonly string[]; emoji?: (key: string) => string | undefined; taken: Set<string> },
+  log: (msg: string) => void,
+): Promise<PreparedMessage | null> {
+  const rendered = renderAnswer(markdown, opts, { maxMessages: 1 });
+  const [m] = await prepareRendered(rendered, log);
+  if (!m || m.components.length === 0) return null;
+  let children = m.components;
+  const files = [...m.files];
+  if (rendered.overflow) {
+    const roomForFile = files.length < MAX_FILES_PER_MESSAGE;
+    const name = roomForFile ? freshName(opts.taken, "earlier", ".md") : "";
+    const note = roomForFile ? `-# Continued in ${name}` : "-# Cut short here.";
+    children = children.map((c) =>
+      c.type === ComponentType.TextDisplay && c.content.endsWith(CONTINUED_NOTE)
+        ? { ...c, content: `${c.content.slice(0, -CONTINUED_NOTE.length)}${note}` }
+        : c,
+    );
+    if (roomForFile) {
+      children.push({ type: ComponentType.File, file: { url: `attachment://${name}` } });
+      files.push({ name, data: new TextEncoder().encode(markdown), contentType: "text/markdown" });
+    }
+  }
+  // The Collapsible itself counts too: what doesn't fit comes off the end (earlier.md stays last).
+  const keepLast = rendered.overflow && children.at(-1)?.type === ComponentType.File ? 1 : 0;
+  const cost = () => 1 + children.reduce((n, c) => n + componentCost(c), 0);
+  while (cost() > LIMITS.components && children.length > 1 + keepLast) children.splice(children.length - 1 - keepLast, 1);
+  return { components: [collapsible(EARLIER_LABEL, children)], files };
+}
+
+/**
+ * Puts `before` (the earlier replies' Collapsible) at the top of `m` when the two
+ * fit one message (components, text and files); false: it goes on its own.
+ */
+export function joinEarlier(m: PreparedMessage, before: PreparedMessage): boolean {
+  if (!fitsFooter(m.components, before.components) || m.files.length + before.files.length > MAX_FILES_PER_MESSAGE) return false;
+  m.components = [...before.components, ...m.components];
+  m.files = [...before.files, ...m.files];
+  return true;
+}
+
 /** Adds the footer to the last message when it fits there; otherwise it goes on its own. */
-function fitsFooter(components: APIMessageTopLevelComponent[], footer: APIMessageTopLevelComponent | APIMessageTopLevelComponent[]): boolean {
+export function fitsFooter(components: APIMessageTopLevelComponent[], footer: APIMessageTopLevelComponent | APIMessageTopLevelComponent[]): boolean {
   const more = Array.isArray(footer) ? footer : [footer];
   const cost = components.reduce((n, c) => n + componentCost(c), 0) + more.reduce((n, c) => n + componentCost(c), 0);
   const chars = components.reduce((n, c) => n + componentChars(c), 0) + more.reduce((n, c) => n + componentChars(c), 0);
@@ -416,6 +484,8 @@ export async function postAnswer(opts: {
   /** Where it goes instead of `target.channelId` (an interaction's response, where the bot isn't). */
   out?: Outlet;
   markdown: string;
+  /** The turn's earlier replies (not posted already): in a Collapsible above the answer. */
+  earlier?: string;
   turn: TurnSummary;
   cwd?: string;
   denyRoots: string[];
@@ -429,15 +499,25 @@ export async function postAnswer(opts: {
   const out = opts.out ?? channelOutlet(rest, target.channelId);
   // Only so many messages fit where it goes: the rest is the response.md.
   const room = out.room();
-  const rendered = renderAnswer(
-    opts.markdown,
-    { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, emoji: opts.emoji },
-    Number.isFinite(room) ? { maxMessages: Math.max(1, Math.min(DEFAULT_MAX_MESSAGES, room)) } : {},
-  );
-  const prepared = await prepareRendered(rendered, opts.log);
-  const last = prepared[prepared.length - 1];
-  if (rendered.overflow && last) {
-    last.files.push({ name: "response.md", data: new TextEncoder().encode(rendered.overflow.markdown), contentType: "text/markdown" });
+  const files = { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, emoji: opts.emoji };
+  const taken = new Set<string>();
+  let before = opts.earlier?.trim() ? await prepareEarlier(opts.earlier, { ...files, taken }, opts.log) : null;
+  const render = async (max: number): Promise<PreparedMessage[]> => {
+    const rendered = renderAnswer(opts.markdown, { ...files, taken: new Set(taken) }, Number.isFinite(max) ? { maxMessages: max } : {});
+    const prepared = await prepareRendered(rendered, opts.log);
+    const last = prepared[prepared.length - 1];
+    if (rendered.overflow && last) {
+      last.files.push({ name: "response.md", data: new TextEncoder().encode(rendered.overflow.markdown), contentType: "text/markdown" });
+    }
+    return prepared;
+  };
+  let prepared = await render(Number.isFinite(room) ? Math.max(1, Math.min(DEFAULT_MAX_MESSAGES, room)) : Infinity);
+  // The earlier replies go at the top of the answer's first message, else in one of their own just before it
+  // (where messages are counted, the answer gives up one for it; with only one left, they're left out).
+  if (before && prepared[0] && joinEarlier(prepared[0], before)) before = null;
+  else if (before && Number.isFinite(room) && prepared.length + 1 > room) {
+    if (room > 1) prepared = await render(Math.max(1, Math.min(DEFAULT_MAX_MESSAGES, room - 1)));
+    else before = null;
   }
 
   const opening = prepared[0];
@@ -449,10 +529,13 @@ export async function postAnswer(opts: {
   const { footer, separate: separateFooter } = placeDetailsFooter(prepared, turn, opts.emoji);
 
   const ids: string[] = [];
+  if (before) ids.push(await out.send({ ...messageBody(before.components, SUPPRESS_NOTIFICATIONS), allowed_mentions: { parse: [] } }, before.files));
+  let answered = false;
   for (const m of prepared) {
     if (m.components.length === 0 && m.files.length === 0) continue;
     // Only the first message notifies (a reply that pings the prompter); the rest of it is silent.
-    const first = ids.length === 0;
+    const first = !answered;
+    answered = true;
     const body: RESTPostAPIChannelMessageJSONBody = {
       ...messageBody(m.components, first ? 0 : SUPPRESS_NOTIFICATIONS),
       allowed_mentions: {

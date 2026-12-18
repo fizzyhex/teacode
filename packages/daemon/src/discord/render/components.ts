@@ -30,6 +30,44 @@ export const LIMITS = {
 
 export type ActionRow = APIActionRowComponent<APIComponentInMessageActionRow>;
 
+/**
+ * Discord's Collapsible (Components V2, IS_COMPONENTS_V2 only). discord-api-types
+ * 0.38.62 doesn't have it yet. Reference: "Collapsible" in
+ * https://github.com/discord/discord-api-docs/blob/main/developers/components/reference.mdx
+ * (added by discord-api-docs PR #8780, 2026-12-17): type 24, `items` (1 to 10),
+ * each `{ label (1-100, plain text), description?, expanded? (default false),
+ * components }`; an item holds action rows, sections, text displays, media
+ * galleries, files and separators. The Collapsible and the components in its
+ * items count toward the 40-component limit (the items don't), and their text
+ * displays toward the 4000 characters. Top level or in a Container, never in
+ * another Collapsible; expanding it is the viewer's own and sends nothing.
+ */
+export const COLLAPSIBLE = 24;
+export const COLLAPSIBLE_LABEL_CHARS = 100;
+
+export interface CollapsibleItem {
+  label: string;
+  description?: string;
+  expanded?: boolean;
+  components: APIMessageTopLevelComponent[];
+}
+
+export interface APICollapsibleComponent {
+  type: typeof COLLAPSIBLE;
+  id?: number;
+  items: CollapsibleItem[];
+}
+
+/** A Collapsible of one item, collapsed. Typed as a top-level component for the message unions it goes in. */
+export const collapsible = (label: string, components: APIMessageTopLevelComponent[]): APIMessageTopLevelComponent =>
+  ({
+    type: COLLAPSIBLE,
+    items: [{ label: label.slice(0, COLLAPSIBLE_LABEL_CHARS), components }],
+  }) satisfies APICollapsibleComponent as unknown as APIMessageTopLevelComponent;
+
+const asCollapsible = (c: APIMessageTopLevelComponent): APICollapsibleComponent | null =>
+  (c.type as number) === COLLAPSIBLE ? (c as unknown as APICollapsibleComponent) : null;
+
 export const textDisplay = (content: string): APITextDisplayComponent => ({ type: ComponentType.TextDisplay, content });
 
 export const separator = (): APISeparatorComponent => ({
@@ -76,6 +114,8 @@ export const actionButton = (label: string, customId: string): APIButtonComponen
 
 /** The cost of a top-level component in the 40-component budget (itself plus everything nested). */
 export function componentCost(c: APIMessageTopLevelComponent): number {
+  const folded = asCollapsible(c);
+  if (folded) return 1 + folded.items.reduce((n, i) => n + i.components.reduce((m, x) => m + componentCost(x), 0), 0);
   switch (c.type) {
     case ComponentType.ActionRow:
       return 1 + c.components.length;
@@ -90,6 +130,8 @@ export function componentCost(c: APIMessageTopLevelComponent): number {
 
 /** Characters a top-level component spends from the 4000-character text budget. */
 export function componentChars(c: APIMessageTopLevelComponent): number {
+  const folded = asCollapsible(c);
+  if (folded) return folded.items.reduce((n, i) => n + i.components.reduce((m, x) => m + componentChars(x), 0), 0);
   if (c.type === ComponentType.TextDisplay) return c.content.length;
   if (c.type === ComponentType.Section) return c.components.reduce((n, t) => n + t.content.length, 0);
   return 0;

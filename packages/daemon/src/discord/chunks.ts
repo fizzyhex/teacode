@@ -7,11 +7,15 @@
 // grows with the line. A reply from a turn that ran tools ends with its Details
 // button under the last line (the turn's time and tool count are in there):
 // every line is a standard message, the button an action row.
+// A turn's earlier replies (answer.ts `prepareEarlier`) go in a Collapsible at the
+// top of the first line's message (a V2 message then), or, when they don't fit
+// there, in one @silent message of their own just before it.
 
 import { ComponentType, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
-import { detailsCustomId, type AnswerTarget, type TurnSummary } from "./answer.ts";
-import { actionRow } from "./render/components.ts";
-import { detailsButton, renderMarkdown } from "./render/markdown-v2.ts";
+import { detailsCustomId, joinEarlier, type AnswerTarget, type PreparedMessage, type TurnSummary } from "./answer.ts";
+import { actionRow, textDisplay } from "./render/components.ts";
+import { detailsButton, renderMarkdown, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
+import { messageBody } from "./render/plain.ts";
 import { channelOutlet, type Outlet } from "./outlet.ts";
 import type { DiscordRest } from "./rest.ts";
 
@@ -82,6 +86,8 @@ export async function postChunks(opts: {
   /** Where it goes instead of `target.channelId`. */
   out?: Outlet;
   lines: string[];
+  /** The turn's earlier replies, in their Collapsible (answer.ts `prepareEarlier`). */
+  before?: PreparedMessage | null;
   turn: TurnSummary;
   emoji?: (key: string) => string | undefined;
   /** The wait before a later line (default chunkDelayMs). */
@@ -111,9 +117,19 @@ export async function postChunks(opts: {
       : { parse: [] };
     const lead = first && target.lead ? target.lead : undefined;
     const detailsId = last && (turn.toolCalls > 0 || turn.viewed) ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
+    const content = lead ? `${lead}\n${line}` : line;
+    const row = detailsId ? [actionRow([detailsButton(detailsId, opts.emoji)])] : [];
+    if (first && opts.before) {
+      const m: PreparedMessage = { components: [textDisplay(content), ...row], files: [] };
+      if (joinEarlier(m, opts.before)) {
+        ids.push(await out.send({ ...messageBody(m.components), allowed_mentions: allowed, ...reply }, m.files));
+        continue;
+      }
+      ids.push(await out.send({ ...messageBody(opts.before.components, SUPPRESS_NOTIFICATIONS), allowed_mentions: { parse: [] } }, opts.before.files));
+    }
     const body: RESTPostAPIChannelMessageJSONBody = {
-      content: lead ? `${lead}\n${line}` : line,
-      ...(detailsId ? { components: [actionRow([detailsButton(detailsId, opts.emoji)])] } : {}),
+      content,
+      ...(row.length ? { components: row } : {}),
       allowed_mentions: allowed,
       ...reply,
     };

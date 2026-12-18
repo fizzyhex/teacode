@@ -25,7 +25,7 @@ import { readSettings, writeSettings, type DiscordSettings } from "../storage/se
 import { interimReplyIds } from "../storage/step-replies.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
 import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
-import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
+import { parseDetailsCustomId, postAnswer, postErrorNote, prepareEarlier, type AnswerTarget, type TurnSummary } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
 import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
 import { describe, Presence, type Trigger } from "./presence.ts";
@@ -1426,9 +1426,13 @@ export class DiscordService {
       return seq !== null && t?.startSeq !== undefined && seq >= t.startSeq && (endSeq === undefined || seq < endSeq);
     });
     sections.sort((a, b) => (sectionSeq(a.id) ?? 0) - (sectionSeq(b.id) ?? 0));
-    const markdown = sections
+    // The last reply is the answer; those before it go in a Collapsible above it.
+    const said = sections.filter((s) => s.content.trim());
+    const final = said.at(-1);
+    const markdown = final?.content.trim() ?? "";
+    const earlier = said
+      .slice(0, -1)
       .map((s) => s.content.trim())
-      .filter(Boolean)
       .join("\n\n");
     if (this.running !== r) return;
 
@@ -1438,19 +1442,25 @@ export class DiscordService {
         r.store.recordMessage({ messageId: id, channelId: out.channelOf(id) ?? target.channelId, sessionId: e.sessionId, role, turnId: e.turnId, userId: null });
       }
     };
+    const emoji = emojiLookup(() => r.emoji);
+    const turn: TurnSummary = {
+      sessionId: e.sessionId,
+      turnId: e.turnId,
+      durationMs: e.durationMs ?? 0,
+      toolCalls: t?.tools.size ?? 0,
+      error: e.error,
+      // Its sites are in Details, not under the answer.
+      viewed: Boolean(t?.sites.length),
+    };
     if (markdown) {
-      const emoji = emojiLookup(() => r.emoji);
-      const turn = {
-        sessionId: e.sessionId,
-        turnId: e.turnId,
-        durationMs: e.durationMs ?? 0,
-        toolCalls: t?.tools.size ?? 0,
-        error: e.error,
-        // Its sites are in Details, not under the answer.
-        viewed: Boolean(t?.sites.length),
+      // Share and /paste re-render the answer from these: the answer itself, not the replies before it.
+      r.store.setAnswerSections(e.sessionId, e.turnId, [final!.id]);
+      const files = {
+        cwd: meta?.cwd,
+        denyRoots: this.deps?.denyRoots ?? [this.opts.home],
+        ...(meta?.sandbox?.enabled && this.engine ? { allowRoots: this.engine.sandbox.sessionRoots(meta) } : {}),
+        emoji,
       };
-      // Share re-renders the answer from these.
-      r.store.setAnswerSections(e.sessionId, e.turnId, sections.map((s) => s.id));
       const lines = e.error ? null : shortReplyLines(markdown, emoji);
       const ids = lines
         ? await postChunks({
@@ -1458,6 +1468,7 @@ export class DiscordService {
             target,
             out,
             lines,
+            before: earlier ? await prepareEarlier(earlier, { ...files, taken: new Set() }, this.log) : null,
             turn,
             emoji,
             delayMs: this.opts.chunkDelayMs,
@@ -1469,12 +1480,10 @@ export class DiscordService {
             target,
             out,
             markdown,
+            ...(earlier ? { earlier } : {}),
             turn,
-            cwd: meta?.cwd,
-            denyRoots: this.deps?.denyRoots ?? [this.opts.home],
-            ...(meta?.sandbox?.enabled && this.engine ? { allowRoots: this.engine.sandbox.sessionRoots(meta) } : {}),
+            ...files,
             log: this.log,
-            emoji,
           });
       record(ids, "answer");
       if (announces) r.store.markAnnounced(e.sessionId);

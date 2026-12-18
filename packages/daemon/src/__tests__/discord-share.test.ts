@@ -288,17 +288,14 @@ describe("a turn's own files", () => {
     return h.posted.slice(before).filter((p) => p.body.content && !p.body.attachments && p.channel === "C1");
   }
 
-  test("Share on a middle line of a multi-part answer, then /paste: the response as posted, with the video the turn posted", async () => {
+  test("Share on a middle line of a multi-part answer, then /paste: the answer as posted, with the video the turn posted", async () => {
     await h.configured({ now: () => clock });
     const answer = await videoTurn();
-    expect(answer.map((p) => p.body.content)).toEqual([
-      "ffmpeg's here; yt-dlp needs installing.",
-      "Done — the video's up in the channel.",
-      "Ms Puff on screen for the full `10s` clip.",
-      "Anything else?",
-    ]);
-    await h.callback(share(answer[1]!.id));
-    expect(h.server.discord.store!.clipboard(OWNER.id)!.sectionIds).toEqual(["response-00001", "response-00002"]);
+    // The reply before the answer is in a Collapsible on the first line's message (V2: no content).
+    expect(answer.map((p) => p.body.content)).toEqual(["Ms Puff on screen for the full `10s` clip.", "Anything else?"]);
+    await h.callback(share(answer[0]!.id));
+    // Share copies the answer, not the replies before it.
+    expect(h.server.discord.store!.clipboard(OWNER.id)!.sectionIds).toEqual(["response-00002"]);
 
     // Anywhere: a server with the bot, one without it, a DM and a group DM.
     const places: Record<string, any>[] = [
@@ -312,7 +309,7 @@ describe("a turn's own files", () => {
       expect(cb.type).toBe(4);
       // Just what the answer posted, with the video as a plain attachment (it plays there).
       expect(cb.data.content).toBe(
-        [`-# shared by <@${OWNER.id}>`, "ffmpeg's here; yt-dlp needs installing.", "", ...answer.slice(1).map((p) => p.body.content)].join("\n"),
+        [`-# shared by <@${OWNER.id}>`, "Done — the video's up in the channel.", ...answer.map((p) => p.body.content)].join("\n"),
       );
       expect(cb.data.flags).toBeUndefined();
       expect(cb.data.attachments).toEqual([{ id: 0, filename: "puff.mp4" }]);
