@@ -1,3 +1,4 @@
+import type { WebSearchBackend } from "@teacode/protocol";
 import { spawn } from "bun";
 import { extractReadableMarkdown } from "./web-extract.ts";
 
@@ -5,8 +6,12 @@ export interface WebSearchOptions {
   query: string;
   limit?: number;
   timeoutMs?: number;
+  /** Backend selection: "auto" (default), "searxng", "donsetch", or "none". */
+  backend?: WebSearchBackend;
   /** Configured SearXNG base URL (falls back to `TEACODE_SEARXNG_URL` env var). */
   searxngUrl?: string;
+  /** Optional mesh peer SearXNG provider returning raw SearXNG JSON. */
+  peerSearch?: (query: string, limit: number) => Promise<SearxngResponse>;
   /** Optional callback to assign short session reference IDs (e.g. "w1") to result URLs. */
   registerUrl?: (url: string) => string;
 }
@@ -76,7 +81,7 @@ interface SearxngInfobox {
   urls?: Array<{ title?: string; url?: string }>;
 }
 
-interface SearxngResponse {
+export interface SearxngResponse {
   results?: SearxngResultItem[];
   answers?: Array<string | { answer?: string }>;
   infoboxes?: SearxngInfobox[];
@@ -87,6 +92,54 @@ function cleanSnippet(raw: string, maxLen = 320): string {
   const collapsed = raw.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxLen) return collapsed;
   return `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+/**
+ * Validates a search result URL and unwraps Google redirect links (including
+ * hostless `http:///url?opi=...&q=...` leaked by SearXNG's google engine).
+ * Returns the recovered http(s) URL, or null to drop the result.
+ */
+export function sanitizeSearchResultUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  // Handle hostless redirect URLs like `http:///url?opi=...&q=...` where `new URL` may vary across runtimes.
+  const hostlessMatch = /^https?:\/\/\/+(.*)$/i.exec(trimmed);
+  if (hostlessMatch) {
+    try {
+      const dummy = new URL(`https://placeholder.invalid/${hostlessMatch[1]}`);
+      const target = dummy.searchParams.get("q") ?? dummy.searchParams.get("url");
+      if (target && /^https?:\/\//i.test(target.trim())) {
+        return sanitizeSearchResultUrl(target);
+      }
+    } catch {
+      // fall through
+    }
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === "placeholder.invalid" || (!host.includes(".") && host !== "localhost")) {
+    return null;
+  }
+
+  // Unwrap standard Google redirect links (`https://www.google.com/url?q=https://...`)
+  if ((host === "google.com" || host.endsWith(".google.com")) && parsed.pathname === "/url") {
+    const target = parsed.searchParams.get("q") ?? parsed.searchParams.get("url");
+    if (target && /^https?:\/\//i.test(target.trim())) {
+      return sanitizeSearchResultUrl(target);
+    }
+    return null;
+  }
+
+  return parsed.toString();
 }
 
 export function formatSearxngResults(
@@ -111,7 +164,8 @@ export function formatSearxngResults(
       const boxLines: string[] = [];
       if (box.infobox) boxLines.push(`Summary: ${box.infobox.trim()}`);
       if (box.content) boxLines.push(cleanSnippet(box.content, 400));
-      const officialUrl = box.urls?.find((u) => u.url)?.url;
+      const rawOfficial = box.urls?.find((u) => u.url)?.url;
+      const officialUrl = rawOfficial ? sanitizeSearchResultUrl(rawOfficial) : null;
       if (officialUrl) {
         const ref = registerUrl ? `[${registerUrl(officialUrl)}] ` : "";
         boxLines.push(`URL: ${ref}${officialUrl}`);
@@ -121,19 +175,19 @@ export function formatSearxngResults(
   }
 
   const seenUrls = new Set<string>();
-  const items: SearxngResultItem[] = [];
+  const items: Array<SearxngResultItem & { cleanUrl: string }> = [];
   for (const r of data.results ?? []) {
-    const url = r.url?.trim();
+    const url = r.url ? sanitizeSearchResultUrl(r.url) : null;
     if (!url || seenUrls.has(url)) continue;
     seenUrls.add(url);
-    items.push(r);
+    items.push({ ...r, cleanUrl: url });
     if (items.length >= limit) break;
   }
 
   if (items.length > 0) {
     const formatted = items.map((r, i) => {
-      const title = cleanSnippet(r.title ?? r.url ?? "(untitled)", 160);
-      const url = r.url!.trim();
+      const title = cleanSnippet(r.title ?? r.cleanUrl ?? "(untitled)", 160);
+      const url = r.cleanUrl;
       const prefix = registerUrl ? `[${registerUrl(url)}]` : `${i + 1}.`;
       const snippet = r.content ? cleanSnippet(r.content, 320) : "";
       const date = r.publishedDate ? r.publishedDate.trim().slice(0, 10) : "";
@@ -148,13 +202,11 @@ export function formatSearxngResults(
   return sections.join("\n\n").trim() || "(no search results)";
 }
 
-async function executeSearxngSearch(
+export async function fetchSearxngJson(
   baseUrl: string,
   query: string,
-  limit: number,
-  timeoutMs: number,
-  registerUrl?: (url: string) => string,
-): Promise<WebSearchResult> {
+  timeoutMs = 30_000,
+): Promise<SearxngResponse> {
   const endpoint = new URL(`${baseUrl}/search`);
   endpoint.searchParams.set("q", query);
   endpoint.searchParams.set("format", "json");
@@ -173,22 +225,40 @@ async function executeSearxngSearch(
       const body = await res.text().catch(() => "");
       throw new Error(`SearXNG HTTP ${res.status} ${res.statusText}${body ? `: ${body.slice(0, 200)}` : ""}`);
     }
-    const data = (await res.json()) as SearxngResponse;
-    const output = formatSearxngResults(data, limit, registerUrl);
-    if (
-      output === "(no search results)" &&
-      Array.isArray(data.unresponsive_engines) &&
-      data.unresponsive_engines.length > 0
-    ) {
-      throw new Error(`SearXNG returned 0 results (${data.unresponsive_engines.length} upstream engines throttled)`);
-    }
-    return {
-      backend: "searxng",
-      output,
-    };
+    return (await res.json()) as SearxngResponse;
   } finally {
     clearTimeout(timer);
   }
+}
+
+function finalizeSearxngResponse(
+  data: SearxngResponse,
+  limit: number,
+  registerUrl?: (url: string) => string,
+): WebSearchResult {
+  const output = formatSearxngResults(data, limit, registerUrl);
+  if (
+    output === "(no search results)" &&
+    Array.isArray(data.unresponsive_engines) &&
+    data.unresponsive_engines.length > 0
+  ) {
+    throw new Error(`SearXNG returned 0 results (${data.unresponsive_engines.length} upstream engines throttled)`);
+  }
+  return {
+    backend: "searxng",
+    output,
+  };
+}
+
+async function executeSearxngSearch(
+  baseUrl: string,
+  query: string,
+  limit: number,
+  timeoutMs: number,
+  registerUrl?: (url: string) => string,
+): Promise<WebSearchResult> {
+  const data = await fetchSearxngJson(baseUrl, query, timeoutMs);
+  return finalizeSearxngResponse(data, limit, registerUrl);
 }
 
 async function runSubprocess(
@@ -233,6 +303,11 @@ export async function executeWebSearch(opts: WebSearchOptions): Promise<WebSearc
     throw new Error("Missing search query.");
   }
 
+  const mode: WebSearchBackend = opts.backend ?? "auto";
+  if (mode === "none") {
+    throw new Error("Web search is disabled in Settings (webSearch.backend = none).");
+  }
+
   const limit =
     typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0
       ? Math.min(Math.floor(opts.limit), 20)
@@ -242,21 +317,35 @@ export async function executeWebSearch(opts: WebSearchOptions): Promise<WebSearc
   const searxngUrl = resolveSearxngUrl(opts.searxngUrl);
   const donsetchBin = resolveDonsetchBinary();
 
-  if (searxngUrl) {
-    try {
-      return await executeSearxngSearch(searxngUrl, query, limit, timeoutMs, opts.registerUrl);
-    } catch (err) {
-      if (!donsetchBin) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`SearXNG search failed (${searxngUrl}): ${msg}`);
+  if (mode === "auto" || mode === "searxng") {
+    if (opts.peerSearch) {
+      try {
+        const data = await opts.peerSearch(query, limit);
+        return finalizeSearxngResponse(data, limit, opts.registerUrl);
+      } catch (err) {
+        if (mode === "searxng" || !donsetchBin) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`Mesh peer SearXNG search failed: ${msg}`);
+        }
       }
-      // Fall through to donsetch when installed
+    } else if (searxngUrl) {
+      try {
+        return await executeSearxngSearch(searxngUrl, query, limit, timeoutMs, opts.registerUrl);
+      } catch (err) {
+        if (mode === "searxng" || !donsetchBin) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`SearXNG search failed (${searxngUrl}): ${msg}`);
+        }
+        // In "auto" mode, fall through to donsetch when installed
+      }
+    } else if (mode === "searxng") {
+      throw new Error("SearXNG backend is selected, but no SearXNG URL or mesh peer is configured in Settings.");
     }
   }
 
   if (!donsetchBin) {
     throw new Error(
-      "No web search backend configured. Set `webSearch.searxngUrl` in settings.json (or TEACODE_SEARXNG_URL), or install donsetch on PATH.",
+      "No web search backend configured. Set `webSearch.searxngUrl` in settings.json (or TEACODE_SEARXNG_URL), choose a mesh peer, or install donsetch on PATH.",
     );
   }
 

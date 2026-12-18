@@ -121,7 +121,7 @@ import { attachVendorSandboxes, type VendorSandboxes } from "../sandbox/vendor-h
 import { AgentTokens } from "../auth/agent-tokens.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
-import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
+import { executeWebFetch, executeWebSearch, type SearxngResponse } from "../tools/web-tools.ts";
 import { WebEvidenceStore } from "../tools/web-evidence.ts";
 import { executeReadFile } from "../tools/file-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
@@ -1406,6 +1406,12 @@ export class SessionEngine {
   }
 
   private readonly webEvidence = new WebEvidenceStore();
+  private peerWebSearch: ((deviceId: string, query: string, limit?: number) => Promise<unknown>) | null = null;
+
+  /** Registers the mesh RPC hook for querying a linked peer's shared SearXNG instance. */
+  setPeerWebSearch(fn: ((deviceId: string, query: string, limit?: number) => Promise<unknown>) | null): void {
+    this.peerWebSearch = fn;
+  }
 
   async runWebSearch(opts: {
     sessionId: string;
@@ -1421,27 +1427,36 @@ export class SessionEngine {
         : 8;
     const title = query.slice(0, 80) || "web_search";
 
-    const cached = this.webEvidence.getCachedSearch(opts.sessionId, query, limit);
-    if (cached) {
-      await this.reportCliToolEvent({
-        sessionId: opts.sessionId,
-        subagentId: opts.subagentId,
-        parentToolId: opts.parentToolId,
-        tool: "web_search",
-        title,
-        status: "completed",
-        detail: cached.backend,
-        output: cached.output,
-      });
-      return { output: cached.output, backend: cached.backend };
+    const ws = readSettings(teacodeHome()).webSearch;
+    if (ws?.backend !== "none") {
+      const cached = this.webEvidence.getCachedSearch(opts.sessionId, query, limit);
+      if (cached) {
+        await this.reportCliToolEvent({
+          sessionId: opts.sessionId,
+          subagentId: opts.subagentId,
+          parentToolId: opts.parentToolId,
+          tool: "web_search",
+          title,
+          status: "completed",
+          detail: cached.backend,
+          output: cached.output,
+        });
+        return { output: cached.output, backend: cached.backend };
+      }
     }
 
-    const searxngUrl = readSettings(teacodeHome()).webSearch?.searxngUrl;
+    const peerId = ws?.peerId;
+    const peerSearch =
+      peerId && this.peerWebSearch
+        ? async (q: string, lim: number) => (await this.peerWebSearch!(peerId, q, lim)) as SearxngResponse
+        : undefined;
     try {
       const res = await executeWebSearch({
         query,
         limit,
-        searxngUrl,
+        backend: ws?.backend,
+        searxngUrl: ws?.searxngUrl,
+        peerSearch,
         registerUrl: (u) => this.webEvidence.registerUrl(opts.sessionId, u),
       });
       this.webEvidence.putSearch(opts.sessionId, query, limit, res.output, res.backend);
@@ -4436,7 +4451,11 @@ export class SessionEngine {
           const unseen = this.webEvidence.findUnseenUrls(sessionId, assistantText);
           if (unseen.length > 0) {
             unseenUrlNudged = true;
-            await this.injectNote(sessionId, unseenUrlsNote(unseen), opts.subagentId);
+            await this.injectNote(
+              sessionId,
+              unseenUrlsNote(unseen, persistedPlainTextSection?.displayPath),
+              opts.subagentId,
+            );
             continue;
           }
         }

@@ -22,6 +22,7 @@ import {
   revokePairedDevice,
   setAvailableToDevices,
   setMemory,
+  setWebSearch,
   unlinkPeer,
   devicesFocus,
 } from "../state/store.ts";
@@ -165,6 +166,11 @@ export function DevicesSheet() {
   const [linkCode, setLinkCode] = useState("");
   const [installSandbox, setInstallSandbox] = useState(false);
   const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
+  const settings = daemonSettings.value;
+  const [searxngDraft, setSearxngDraft] = useState(settings.webSearch?.searxngUrl ?? "");
+  useEffect(() => {
+    setSearxngDraft(settings.webSearch?.searxngUrl ?? "");
+  }, [settings.webSearch?.searxngUrl]);
   const [addingEndpoint, setAddingEndpoint] = useState(false);
   const [epName, setEpName] = useState("");
   const [epUrl, setEpUrl] = useState("");
@@ -187,7 +193,6 @@ export function DevicesSheet() {
 
   const localName = daemonIdentity.value?.deviceName || hostName.value || "This device";
   const localOs = daemonIdentity.value?.os;
-  const settings = daemonSettings.value;
   const allPeers = peers.value;
   const linked = allPeers.filter((p) => p.state === "linked");
   const tailnet = allPeers.filter((p) => p.state !== "linked");
@@ -292,6 +297,92 @@ export function DevicesSheet() {
                   <span class="switch-knob" />
                 </button>
               </label>
+              <div class="mesh-setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: "8px" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                  <span class="mesh-setting-label">Web search</span>
+                  <select
+                    aria-label="Web search backend"
+                    value={settings.webSearch?.backend ?? "auto"}
+                    onChange={(e) => {
+                      const backend = (e.currentTarget as HTMLSelectElement).value as "auto" | "searxng" | "donsetch" | "none";
+                      void setWebSearch({ ...settings.webSearch, backend });
+                    }}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="searxng">SearXNG</option>
+                    <option value="donsetch">donsetch</option>
+                    <option value="none">None</option>
+                  </select>
+                </div>
+                {(settings.webSearch?.backend ?? "auto") !== "donsetch" && (settings.webSearch?.backend ?? "auto") !== "none" && (
+                  <>
+                    {linked.length > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                        <span class="mesh-row-sub">SearXNG source</span>
+                        <select
+                          aria-label="SearXNG source"
+                          value={settings.webSearch?.peerId ?? ""}
+                          onChange={(e) => {
+                            const peerId = (e.currentTarget as HTMLSelectElement).value || undefined;
+                            void setWebSearch({ ...settings.webSearch, peerId });
+                          }}
+                        >
+                          <option value="">Local URL</option>
+                          {linked.map((p) => (
+                            <option key={p.deviceId} value={p.deviceId}>
+                              Peer: {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    {!settings.webSearch?.peerId && (
+                      <div style={{ display: "flex", gap: "6px" }}>
+                        <input
+                          type="url"
+                          aria-label="SearXNG URL"
+                          placeholder="http://127.0.0.1:8888"
+                          value={searxngDraft}
+                          onInput={(e) => setSearxngDraft((e.currentTarget as HTMLInputElement).value)}
+                          onBlur={() => {
+                            const next = searxngDraft.trim() || undefined;
+                            if (next !== settings.webSearch?.searxngUrl) {
+                              void setWebSearch({ ...settings.webSearch, searxngUrl: next });
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              const next = searxngDraft.trim() || undefined;
+                              void setWebSearch({ ...settings.webSearch, searxngUrl: next });
+                            }
+                          }}
+                          style={{ flex: 1, minWidth: 0 }}
+                        />
+                      </div>
+                    )}
+                    {settings.webSearch?.searxngUrl && !settings.webSearch?.peerId && (
+                      <label class="mesh-setting-row" style={{ padding: 0, borderTop: "none" }} title="Allow linked mesh devices to search through this device's SearXNG">
+                        <span class="mesh-row-sub">Share SearXNG with linked devices</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={settings.webSearch?.shareSearxng === true}
+                          aria-label="Share SearXNG with linked devices"
+                          class={settings.webSearch?.shareSearxng ? "switch switch-on" : "switch"}
+                          onClick={() =>
+                            void setWebSearch({
+                              ...settings.webSearch,
+                              shareSearxng: !settings.webSearch?.shareSearxng,
+                            })
+                          }
+                        >
+                          <span class="switch-knob" />
+                        </button>
+                      </label>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
             <AppIconPicker />
           </section>

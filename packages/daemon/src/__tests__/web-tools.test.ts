@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executeWebSearch, formatSearxngResults, resolveSearxngUrl } from "../tools/web-tools.ts";
-import { readSettings, writeSettings } from "../storage/settings.ts";
+import { executeWebSearch, formatSearxngResults, resolveSearxngUrl, sanitizeSearchResultUrl } from "../tools/web-tools.ts";
+import { readSettings, settingsInfo, writeSettings } from "../storage/settings.ts";
+import { unseenUrlsNote } from "../context/system-prompt.ts";
 
 describe("web-tools SearXNG backend & settings", () => {
   let prevSearxng: string | undefined;
@@ -120,6 +121,82 @@ describe("web-tools SearXNG backend & settings", () => {
     await expect(
       executeWebSearch({ query: "test", searxngUrl: `http://127.0.0.1:${server.port}` }),
     ).rejects.toThrow("upstream engines throttled");
+  });
+
+  it("recovers real target URLs from Google redirects and drops hostless opaque redirects", () => {
+    // Opaque Google redirect token with no host (real example from SearXNG google engine) -> drop
+    expect(
+      sanitizeSearchResultUrl(
+        "http:///url?opi=89978449&q=CAEShgEBxCJF11cYdVKbfs4EohD9n3OyBAPP2Rcyx4&sa=U&ved=2ahUKEwi",
+      ),
+    ).toBeNull();
+
+    // Hostless redirect with real target in `q` -> recover
+    expect(
+      sanitizeSearchResultUrl(
+        "http:///url?opi=89978449&q=https%3A%2F%2Fwww.kew.org%2Fkew-gardens%2Fvisit&sa=U",
+      ),
+    ).toBe("https://www.kew.org/kew-gardens/visit");
+
+    // Standard google.com/url redirect -> recover
+    expect(
+      sanitizeSearchResultUrl(
+        "https://www.google.com/url?q=https://ottotorquay.co.uk/about/&sa=U",
+      ),
+    ).toBe("https://ottotorquay.co.uk/about/");
+
+    // formatSearxngResults drops opaque hostless links and deduplicates recovered links
+    const formatted = formatSearxngResults(
+      {
+        results: [
+          { title: "Opaque Redirect", url: "http:///url?opi=1&q=CAESopaqueToken&sa=U", content: "Junk" },
+          { title: "Recovered Kew", url: "http:///url?opi=1&q=https%3A%2F%2Fwww.kew.org%2Fhours&sa=U", content: "Hours" },
+          { title: "Duplicate Kew", url: "https://www.kew.org/hours", content: "Dup" },
+        ],
+      },
+      5,
+    );
+    expect(formatted).not.toContain("Opaque Redirect");
+    expect(formatted).toContain("1. Recovered Kew");
+    expect(formatted).toContain("URL: https://www.kew.org/hours");
+    expect(formatted).not.toContain("Duplicate Kew");
+  });
+
+  it("supports webSearch backend modes (none, searxng, peerSearch) and settingsInfo", async () => {
+    await expect(executeWebSearch({ query: "test", backend: "none" })).rejects.toThrow("disabled in Settings");
+    await expect(executeWebSearch({ query: "test", backend: "searxng" })).rejects.toThrow("no SearXNG URL or mesh peer");
+
+    const peerRes = await executeWebSearch({
+      query: "torquay",
+      backend: "searxng",
+      peerSearch: async () => ({
+        results: [{ title: "Peer Hit", url: "https://peer.example/page", content: "From peer" }],
+      }),
+    });
+    expect(peerRes.backend).toBe("searxng");
+    expect(peerRes.output).toContain("Peer Hit");
+
+    const dir = mkdtempSync(join(tmpdir(), "teacode-settings-ws2-"));
+    try {
+      const saved = writeSettings(dir, {
+        webSearch: { backend: "searxng", searxngUrl: "http://127.0.0.1:8888/", shareSearxng: true },
+      });
+      const info = settingsInfo(saved);
+      expect(info.webSearch).toEqual({
+        backend: "searxng",
+        searxngUrl: "http://127.0.0.1:8888",
+        shareSearxng: true,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("unseenUrlsNote includes responsePath and tc edit example when given", () => {
+    const note = unseenUrlsNote(["https://example.com/bad"], "~/.chat/abc/response-00003.md");
+    expect(note).toContain("~/.chat/abc/response-00003.md");
+    expect(note).toContain("tc edit ~/.chat/abc/response-00003.md");
+    expect(note).toContain("https://example.com/bad");
   });
 });
 

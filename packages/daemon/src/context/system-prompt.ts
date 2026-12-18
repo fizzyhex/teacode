@@ -278,8 +278,14 @@ export function thinkingOnlyNote(): string {
 }
 
 /** Helpful non-guardrail note when a reply cites URLs that never appeared in tool outputs. */
-export function unseenUrlsNote(urls: string[]): string {
+export function unseenUrlsNote(urls: string[], responsePath?: string): string {
   const list = urls.slice(0, 5).join(", ");
+  if (responsePath) {
+    return formatNote(
+      `These URL(s) in your reply did not appear in tool outputs this session: ${list}. ` +
+        `You can verify them with \`tc web_fetch\` and, if any need fixing, update your reply in place in \`${responsePath}\` (the user always sees the latest version), e.g. \`tc edit ${responsePath} --old "<old>" --new "<new>"\`.`,
+    );
+  }
   return formatNote(
     `These URL(s) in your reply did not appear in tool outputs this session: ${list}. You can verify them with \`tc web_fetch\` or update your reply if needed.`,
   );

@@ -18,6 +18,9 @@ import {
   type OpenAICompatEndpointInput,
   type LicensingPreference,
   type OpenAICompatEndpoint,
+  WebSearchBackendSchema,
+  type WebSearchBackend,
+  type WebSearchSettingsInfo,
 } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import { cleanIdleMinutes } from "../push/attendance.ts";
@@ -70,8 +73,14 @@ export interface DaemonSettings {
 }
 
 export interface WebSearchSettings {
+  /** "auto" (SearXNG if configured, else donsetch), "searxng", "donsetch", or "none". */
+  backend?: WebSearchBackend;
   /** Base URL of a self-hosted SearXNG instance with JSON format enabled (e.g. `http://127.0.0.1:8888`). */
   searxngUrl?: string;
+  /** Linked mesh peer `deviceId` whose shared SearXNG instance to use. */
+  peerId?: string;
+  /** Opt-in: allow linked mesh peers to query this device's local SearXNG instance. */
+  shareSearxng?: boolean;
 }
 
 export interface DiscordSettings {
@@ -235,18 +244,32 @@ function parseNicknames(raw: unknown): Record<string, string> {
   return out;
 }
 
-function parseWebSearch(raw: unknown): WebSearchSettings | undefined {
+export function parseWebSearch(raw: unknown): WebSearchSettings | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
+  const parsedBackend = WebSearchBackendSchema.safeParse(r.backend);
+  const backend = parsedBackend.success ? parsedBackend.data : undefined;
   const rawUrl = typeof r.searxngUrl === "string" ? r.searxngUrl.trim() : "";
-  if (!rawUrl) return undefined;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-    return { searxngUrl: rawUrl.replace(/\/+$/, "") };
-  } catch {
-    return undefined;
+  let searxngUrl: string | undefined;
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        searxngUrl = rawUrl.replace(/\/+$/, "");
+      }
+    } catch {
+      // ignore invalid URL
+    }
   }
+  const peerId = typeof r.peerId === "string" && r.peerId.trim() ? r.peerId.trim() : undefined;
+  const shareSearxng = r.shareSearxng === true ? true : undefined;
+  if (!backend && !searxngUrl && !peerId && !shareSearxng) return undefined;
+  return {
+    ...(backend ? { backend } : {}),
+    ...(searxngUrl ? { searxngUrl } : {}),
+    ...(peerId ? { peerId } : {}),
+    ...(shareSearxng ? { shareSearxng } : {}),
+  };
 }
 
 /** Reads the settings; a missing or corrupt file gives the defaults. */
@@ -324,6 +347,11 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
   if (patch.licensing === null) {
     delete next.licensing;
   }
+  if (patch.webSearch !== undefined) {
+    const cleaned = parseWebSearch(patch.webSearch);
+    if (cleaned) next.webSearch = cleaned;
+    else delete next.webSearch;
+  }
   // Endpoints saved before ids get theirs (the name they were known by) whenever the file is saved.
   if (!patch.endpoints && Array.isArray(next.endpoints)) next.endpoints = next.endpoints.map(withId);
   // `defaultModel: undefined` in the patch clears it (JSON leaves undefined out).
@@ -400,5 +428,6 @@ export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = 
       : {}),
     memory: s.memory,
     ...(extra.memoryDir ? { memoryDir: extra.memoryDir } : {}),
+    ...(s.webSearch ? { webSearch: s.webSearch as WebSearchSettingsInfo } : {}),
   };
 }

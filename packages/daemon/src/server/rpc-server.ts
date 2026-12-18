@@ -50,11 +50,14 @@ import {
   cleanNickname,
   mergeEndpointKeys,
   parseAppIcon,
+  parseWebSearch,
   nicknameKey,
   readSettings,
   settingsInfo,
   writeSettings,
+  type WebSearchSettings,
 } from "../storage/settings.ts";
+import { fetchSearxngJson, resolveSearxngUrl } from "../tools/web-tools.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize, levelAtLeast, preauthAllowed, ruleFor } from "../auth/authorization.ts";
 import { HandoffManager } from "../auth/handoff.ts";
@@ -429,6 +432,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
     // Linked devices' MCP servers join this daemon's /mcp list and agent tools.
     this.engine.mcp.setPeerProvider(this.mesh.mcp);
+    this.engine.setPeerWebSearch((deviceId, query, limit) => this.mesh.callPeerWebSearch(deviceId, query, limit));
     // `@device` mentions: notes from this daemon's view of the mesh.
     this.engine.setDeviceDirectory({
       self: () => ({
@@ -2067,6 +2071,19 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.remote.shareStop();
 
       // --- Discord -------------------------------------------------------------
+      case "web.search": {
+        const ws = readSettings(this.home).webSearch;
+        const searxngUrl = resolveSearxngUrl(ws?.searxngUrl);
+        if (!ws?.shareSearxng || !searxngUrl) {
+          throw new RpcFailure(
+            RpcErrorCodes.forbidden,
+            "This device is not sharing a SearXNG instance over the mesh.",
+          );
+        }
+        const data = await fetchSearxngJson(searxngUrl, String(params.query ?? "").trim(), 25_000);
+        return { data };
+      }
+
       case "discord.configure": {
         const result = await this.discord.configure(params.token as string);
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
@@ -2153,11 +2170,13 @@ export class DaemonRpcServer implements UiCommandRouter {
           pushIdleMinutes?: number;
           appIcon?: ReturnType<typeof parseAppIcon>;
           memory?: boolean;
+          webSearch?: WebSearchSettings;
         } = {};
         if (typeof params.memory === "boolean") patch.memory = params.memory;
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);
+        if (params.webSearch !== undefined) patch.webSearch = parseWebSearch(params.webSearch) ?? {};
         if (Array.isArray(params.endpoints)) {
           patch.endpoints = mergeEndpointKeys(
             readSettings(this.home).endpoints,

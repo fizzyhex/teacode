@@ -212,6 +212,7 @@ export const METHOD_RULES = {
   "mcp.remove": owner,
   "mcp.restart": owner,
   "mcp.call": owner,
+  "web.search": owner,
 } as const satisfies Record<RpcMethodName, MethodRule>;
 
 const LEVEL_RANK: Record<AccessLevel, number> = { view: 0, chat: 1, drive: 2 };

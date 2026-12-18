@@ -767,6 +767,13 @@ export class MeshService {
     return this.namespaceSummary(deviceId, created);
   }
 
+  /** Query a linked peer's opt-in shared SearXNG instance (`web.search`). */
+  async callPeerWebSearch(deviceId: string, query: string, limit?: number): Promise<unknown> {
+    const link = this.openLink(deviceId);
+    const res = await link.call<{ data: unknown }>("web.search", { query, ...(limit ? { limit } : {}) }, 30_000);
+    return res?.data;
+  }
+
   /**
    * Proxy a SESSION_REF_PARAMS call to the peer that owns the session, with the
    * plain id there, and map ids in the result back to the namespaced one.

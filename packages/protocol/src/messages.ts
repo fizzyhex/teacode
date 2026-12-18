@@ -1528,6 +1528,22 @@ export const AppIconVariantSchema = z.enum(APP_ICON_VARIANTS);
 export const AppIconFormSchema = z.enum(APP_ICON_FORMS);
 export const AppIconSchema = z.object({ variant: AppIconVariantSchema, form: AppIconFormSchema });
 
+/** Web search backend choice (`settings.get` / `settings.set`). */
+export const WebSearchBackendSchema = z.enum(["auto", "searxng", "donsetch", "none"]);
+export type WebSearchBackend = z.infer<typeof WebSearchBackendSchema>;
+
+export const WebSearchSettingsSchema = z.object({
+  /** "auto" (SearXNG if configured, else donsetch), "searxng", "donsetch", or "none". */
+  backend: WebSearchBackendSchema.optional(),
+  /** Local SearXNG base URL (e.g. `http://127.0.0.1:8888`). */
+  searxngUrl: z.string().max(512).optional(),
+  /** Linked mesh peer `deviceId` whose shared SearXNG instance to query. */
+  peerId: z.string().max(128).optional(),
+  /** Opt-in: allow linked mesh peers to query this device's local SearXNG instance. Default off. */
+  shareSearxng: z.boolean().optional(),
+});
+export type WebSearchSettingsInfo = z.infer<typeof WebSearchSettingsSchema>;
+
 /** `settings.get` / `settings.updated`. */
 export const DaemonSettingsInfoSchema = z.object({
   /** The default approval mode is not "unrestricted" (kept for older clients; see approvalMode). */
@@ -1556,6 +1572,8 @@ export const DaemonSettingsInfoSchema = z.object({
   memory: z.boolean().optional(),
   /** Where memory is kept on the daemon's machine (`<TEACODE_HOME>/memory`), for "open folder". */
   memoryDir: z.string().optional(),
+  /** Web search backend configuration (SearXNG URL or mesh peer, donsetch, none/auto, and opt-in mesh sharing). */
+  webSearch: WebSearchSettingsSchema.optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -2325,6 +2343,13 @@ export const RpcMethods = {
     endpoints: z.array(OpenAICompatEndpointInputSchema).max(32).optional(),
     appIcon: AppIconSchema.optional(),
     memory: z.boolean().optional(),
+    webSearch: WebSearchSettingsSchema.optional(),
+  }),
+
+  /** Mesh peer opt-in SearXNG proxy: query this device's local SearXNG when `webSearch.shareSearxng` is enabled. */
+  "web.search": z.object({
+    query: z.string().min(1).max(1000),
+    limit: z.number().int().min(1).max(20).optional(),
   }),
 
   // --- Discord (owner only): chat with teacode from Discord ---
