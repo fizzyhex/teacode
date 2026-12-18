@@ -219,10 +219,70 @@ function paragraph(inline: Token, env: Env): Block[] {
   const kids = inline.children ?? [];
   collectMedia(kids, env);
   if (env.top) {
-    const special = linkRow(kids, env.ctx) ?? creditedImageBlock(kids, env) ?? imageRow(kids, env.ctx) ?? subOnlyBlock(kids, env.ctx);
+    const special =
+      linkRow(kids, env.ctx) ?? creditedImageBlock(kids, env) ?? imageRow(kids, env.ctx) ?? subOnlyBlock(kids, env.ctx) ?? mixedImages(kids, env);
     if (special) return special;
   }
   return text(escapeLineStarts(inlineToDiscord(kids, env.ctx)));
+}
+
+/** A paragraph's tokens cut at its line breaks; each line after the first starts with its break. */
+function paragraphLines(kids: Token[]): Token[][] {
+  const lines: Token[][] = [[]];
+  for (const t of kids) {
+    if (t.type === "softbreak" || t.type === "hardbreak") lines.push([t]);
+    else lines[lines.length - 1]!.push(t);
+  }
+  return lines;
+}
+
+const isBreak = (t: Token) => t.type === "softbreak" || t.type === "hardbreak";
+
+/** What a line of a paragraph holds: pictures only, a `<sub>` credit only, or anything else. */
+function lineKind(line: Token[]): "image" | "sub" | "text" | "gap" {
+  const meaningful = line.filter((t) => !isGap(t));
+  if (!meaningful.length) return "gap";
+  if (meaningful.every((t) => t.type === "image")) return "image";
+  if (meaningful[0]!.type === "tc_sub_open" && meaningful[meaningful.length - 1]!.type === "tc_sub_close") return "sub";
+  return "text";
+}
+
+/**
+ * A paragraph that mixes prose and pictures (no blank line between a label and its images):
+ * lines of only pictures (with any `<sub>` credits after them) become a picture row where
+ * they stand, the prose around them stays text, in reading order. A picture mid-sentence
+ * keeps its alt text there and shows in a gallery straight after the text it's in.
+ * Null when the paragraph has no pictures.
+ */
+function mixedImages(kids: Token[], env: Env): Block[] | null {
+  if (!kids.some((t) => t.type === "image")) return null;
+  const out: Block[] = [];
+  let prose: Token[][] = [];
+  const flushProse = () => {
+    const lines = prose.filter((l) => lineKind(l) !== "gap");
+    prose = [];
+    if (!lines.length) return;
+    const tokens = lines.flatMap((l, i) => (i === 0 && l[0] && isBreak(l[0]) ? l.slice(1) : l));
+    out.push(...text(escapeLineStarts(inlineToDiscord(tokens, env.ctx))));
+    // Pictures mid-sentence: the sentence keeps their alt text, the pictures follow it.
+    const inline = tokens.filter((t) => t.type === "image");
+    if (inline.length) out.push(...(imageRow(inline, env.ctx, true) ?? []));
+  };
+  const lines = paragraphLines(kids);
+  for (let i = 0; i < lines.length; ) {
+    if (lineKind(lines[i]!) !== "image") {
+      prose.push(lines[i]!);
+      i++;
+      continue;
+    }
+    // A run of picture lines, and the credit lines among and after them (blank lines too).
+    const run: Token[] = [];
+    while (i < lines.length && ["image", "sub", "gap"].includes(lineKind(lines[i]!))) run.push(...lines[i++]!);
+    flushProse();
+    out.push(...(creditedImageBlock(run, env) ?? imageRow(run, env.ctx) ?? []));
+  }
+  flushProse();
+  return out;
 }
 
 /** A standalone `<sub>...</sub>` paragraph becomes `-# ...` subtext. */
@@ -404,8 +464,11 @@ function linkRow(kids: Token[], ctx: RenderContext): Block[] | null {
   return rows;
 }
 
-/** A paragraph of nothing but pictures: one becomes a Section with a thumbnail, several a gallery. */
-function imageRow(kids: Token[], ctx: RenderContext): Block[] | null {
+/**
+ * A paragraph of nothing but pictures: one becomes a Section with a thumbnail, several a gallery.
+ * `gallery`: always a gallery (pictures whose alt text is already in the prose before them).
+ */
+function imageRow(kids: Token[], ctx: RenderContext, gallery = false): Block[] | null {
   const imgs = kids.filter((t) => !isGap(t));
   if (!imgs.length || imgs.some((t) => t.type !== "image")) return null;
 
@@ -437,7 +500,7 @@ function imageRow(kids: Token[], ctx: RenderContext): Block[] | null {
   }
 
   const out: Block[] = [];
-  if (media.length === 1) {
+  if (media.length === 1 && !gallery) {
     const m = media[0]!;
     out.push({ t: "section", text: escapeText(m.label), url: m.url, description: m.description, ...m.assets });
   } else {

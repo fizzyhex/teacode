@@ -10,6 +10,7 @@ import {
   type RenderContext,
 } from "../discord/render/markdown-v2.ts";
 import { splitText } from "../discord/render/split.ts";
+import { shortReplyLines } from "../discord/chunks.ts";
 
 const ctx: RenderContext = {
   localImage: (p) => (p.endsWith(".png") ? { name: p.split("/").pop()! } : undefined),
@@ -203,8 +204,48 @@ describe("images", () => {
     expect(c.map((x) => (x as { items: unknown[] }).items.length)).toEqual([10, 2]);
   });
 
-  test("an image inside prose is a plain link", () => {
-    expect(texts("look ![pic](https://i.dev/p.png) here")).toEqual(["look [pic](https://i.dev/p.png) here"]);
+  test("an image mid-sentence keeps its alt text there, and shows in a gallery straight after the paragraph", () => {
+    expect(texts("look ![pic](https://i.dev/p.png) here\n\nnext")).toEqual(["look [pic](https://i.dev/p.png) here", "<12>", "next"]);
+    const m = first("Look ![menu](./a.png) here", ctx);
+    expect(m.components).toEqual([
+      { type: ComponentType.TextDisplay, content: "Look `menu` here" },
+      { type: ComponentType.MediaGallery, items: [{ media: { url: "attachment://a.png" }, description: "menu" }] },
+    ]);
+    expect(m.attachments).toEqual([{ name: "a.png", path: "./a.png" }]);
+  });
+
+  test("a label line right above images (one paragraph): the text, then the pictures where they stand, then the text after", () => {
+    const m = first("Brunch:\n![page 1](./a.png)\n![page 2](https://img.dev/b.png)\nEnjoy.", ctx);
+    expect(m.components).toEqual([
+      { type: ComponentType.TextDisplay, content: "Brunch:" },
+      {
+        type: ComponentType.MediaGallery,
+        items: [
+          { media: { url: "attachment://a.png" }, description: "page 1" },
+          { media: { url: "https://img.dev/b.png" }, description: "page 2" },
+        ],
+      },
+      { type: ComponentType.TextDisplay, content: "Enjoy." },
+    ]);
+    expect(m.attachments).toEqual([{ name: "a.png", path: "./a.png" }]);
+    // One picture on its own line: a section with its thumbnail, like a picture paragraph.
+    expect(texts("Brunch:\n![page 1](https://img.dev/a.png)\nand more")).toEqual(["Brunch:", "<9>", "and more"]);
+    // A picture too big to attach still says so.
+    const big: RenderContext = { localImage: () => ({ kind: "too-big", name: "a.png" }) };
+    expect(texts("Brunch:\n![page 1](./a.png)", big)).toEqual(["Brunch:\n\n-# a.png is too big to attach."]);
+  });
+
+  test("magic images under a label: the gallery, then their credit lines", () => {
+    expect(texts("Cats:\n![a cat](https://i.dev/c.png)\n<sub>Photo by A on Openverse</sub>\n![another](https://i.dev/d.png)\n<sub>Photo by B</sub>")).toEqual([
+      "Cats:",
+      "<12>",
+      "-# Photo by A on Openverse\n-# Photo by B",
+    ]);
+  });
+
+  test("an answer with a picture anywhere is never a short reply", () => {
+    expect(shortReplyLines("Brunch:\n![page 1](./a.png)")).toBeNull();
+    expect(shortReplyLines("Look ![x](https://i.dev/p.png) here")).toBeNull();
   });
 });
 

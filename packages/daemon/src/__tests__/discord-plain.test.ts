@@ -110,6 +110,16 @@ describe("local files an answer embeds", () => {
     expect(m!.files.map((f) => f.name).sort()).toEqual(["a.png", "clip.mp3"]);
   });
 
+  test("pictures right under a label line (no blank line) go up with the answer", async () => {
+    writeFileSync(join(root, "p1.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]));
+    writeFileSync(join(root, "p2.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]));
+    const [m] = await answer("Brunch:\n![Brunch menu page 1](./p1.png)\n![Brunch menu page 2](./p2.png)");
+    expect(m!.files.map((f) => f.name).sort()).toEqual(["p1.png", "p2.png"]);
+    expect(m!.body.components.map((c: any) => c.type)).toEqual([ComponentType.TextDisplay, ComponentType.MediaGallery]);
+    const [inline] = await answer("Look ![x](./p1.png) here");
+    expect(inline!.files.map((f) => f.name)).toEqual(["p1.png"]);
+  });
+
   test("a local .svg is rasterized to WebP in a gallery, its alt text the description", async () => {
     writeFileSync(join(root, "fish.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="teal"/></svg>');
     const [m] = await answer("![fish in the foggy maze](./fish.svg)");
