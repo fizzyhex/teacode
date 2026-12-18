@@ -731,3 +731,42 @@ pub fn demo_install_sequence(target: &str) -> Vec<PeerInstallProgress> {
         },
     ]
 }
+
+/// A linked demo device's settings, as `peer.settings.get` would bring them (secrets as has-flags only).
+pub fn demo_remote_settings(device_id: &str) -> Option<DaemonSettingsInfo> {
+    use crate::protocol::{MagicImagesInfo, WebSearchSettingsInfo};
+    let base = DaemonSettingsInfo { endpoints: Vec::new(), memory_dir: None, app_icon: None, ..demo_settings() };
+    match device_id {
+        "dev-coi-sim" => Some(DaemonSettingsInfo {
+            endpoints: vec![OpenAICompatEndpointInfo {
+                id: "strata".into(),
+                name: "Strata (GPU)".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                has_api_key: true,
+                autostart: None,
+            }],
+            memory: true,
+            web_search: Some(WebSearchSettingsInfo {
+                backend: Some("searxng".into()),
+                searxng_url: Some("http://127.0.0.1:8888".into()),
+                peer_id: None,
+                share_searxng: Some(true),
+            }),
+            magic_images: Some(MagicImagesInfo {
+                enabled: true,
+                has_key: true,
+                verified: true,
+                licence: "commercial".into(),
+                hide_sensitive: true,
+            }),
+            ..base
+        }),
+        "dev-macbook" => Some(DaemonSettingsInfo {
+            memory: false,
+            web_search: Some(WebSearchSettingsInfo { backend: Some("auto".into()), ..Default::default() }),
+            magic_images: Some(MagicImagesInfo::default()),
+            ..base
+        }),
+        _ => None,
+    }
+}

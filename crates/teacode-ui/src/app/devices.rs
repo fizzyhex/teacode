@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{canvas, hsla, linear_color_stop, linear_gradient, point, px, size, Bounds, PaintQuad};
 
+use super::device_settings::{mesh_layout, MeshNode, RemoteSettings, RemoteStatus};
 use super::*;
 use crate::protocol::{
     AuthorKind, ClientKind, DaemonSettingsInfo, DeviceInfo, MagicImagesInfo,
@@ -98,6 +99,10 @@ pub(super) struct DevicesUiState {
     pub magic_reg_email_input: Entity<TextInput>,
     pub magic_status: Option<String>,
     pub magic_busy: bool,
+    /// A linked device being configured over the mesh (None: this device).
+    pub remote: Option<RemoteSettings>,
+    /// The mesh visual panning to a new centre: when it started, and where the nodes were.
+    pub pan: Option<(Instant, HashMap<String, (f32, f32)>)>,
 }
 
 impl DevicesUiState {
@@ -165,6 +170,8 @@ impl DevicesUiState {
             magic_reg_email_input,
             magic_status: None,
             magic_busy: false,
+            remote: None,
+            pan: None,
         }
     }
 }
@@ -187,6 +194,7 @@ pub(super) struct DevicesSheetSnapshot {
     pub magic_mode: MagicImagesUiMode,
     pub magic_status: Option<String>,
     pub magic_busy: bool,
+    pub remote: Option<RemoteSettings>,
 }
 
 /// An endpoint's display name as the daemon keeps it: trimmed, 1-40 characters, no control characters.
@@ -338,17 +346,27 @@ fn render_pairing_code_glyphs(code: &str, expired: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// Draws a live constellation graph of this device at center and tailnet peers
-/// around it. Link lines pulse at a rate tied to each peer's `rtt_ms`.
+/// A node's click: show that device's settings.
+pub(super) type MeshPick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Draws the mesh: the device being configured in the centre, the others on
+/// an orbit around it. Lines are this device's links, their pulse paced by each
+/// peer's `rtt_ms`. A linked device that answers is clickable (`picks`).
+#[allow(clippy::too_many_arguments)]
 fn render_mesh_constellation(
-    local_name: String,
-    local_os: Option<String>,
-    peers: Vec<PeerInfo>,
+    nodes: Vec<MeshNode>,
+    edges: Vec<String>,
+    pos: HashMap<String, (f32, f32)>,
+    self_id: String,
     opened_at: Instant,
     motion_live: &std::cell::Cell<bool>,
+    mut picks: HashMap<String, MeshPick>,
+    id_pfx: &str,
 ) -> AnyElement {
     let reduce = crate::theme::reduce_motion();
-    let has_linked = peers.iter().any(|p| p.state == PeerLinkState::Linked);
+    let has_linked = nodes
+        .iter()
+        .any(|n| n.peer.as_ref().is_some_and(|p| p.state == PeerLinkState::Linked));
     if !reduce && has_linked {
         motion_live.set(true);
     }
@@ -357,24 +375,13 @@ fn render_mesh_constellation(
     } else {
         opened_at.elapsed().as_secs_f32() * 1000.0
     };
-
-    let shown_peers: Vec<PeerInfo> = peers.into_iter().take(6).collect();
-    let count = shown_peers.len();
-
-    // Compute normalized node positions (0..1) on an elliptical orbit around (0.5, 0.5).
-    let positions: Vec<(f32, f32)> = (0..count)
-        .map(|i| {
-            let angle = -std::f32::consts::FRAC_PI_2
-                + (i as f32 / count.max(1) as f32) * std::f32::consts::TAU
-                + if count == 2 { 0.45 } else { 0.25 };
-            let rx = 0.36;
-            let ry = 0.35;
-            (0.5 + rx * angle.cos(), 0.5 + ry * angle.sin())
-        })
+    let at = |id: &str| pos.get(id).copied().unwrap_or((0.5, 0.5));
+    let from = at(&self_id);
+    let lines: Vec<(PeerInfo, (f32, f32), (f32, f32))> = nodes
+        .iter()
+        .filter(|n| edges.contains(&n.id))
+        .filter_map(|n| n.peer.clone().map(|p| (p, from, at(&n.id))))
         .collect();
-
-    let peers_for_canvas = shown_peers.clone();
-    let pos_for_canvas = positions.clone();
 
     let bg_canvas = canvas(
         |_bounds, _window, _cx| {},
@@ -386,8 +393,6 @@ fn render_mesh_constellation(
             }
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
-            let cx_pt = ox + w * 0.5;
-            let cy_pt = oy + h * 0.5;
 
             // Subtle top-down ambient sheen
             window.paint_quad(PaintQuad {
@@ -420,16 +425,13 @@ fn render_mesh_constellation(
                 });
             }
 
-            // A line is a link: only linked devices get one, its pulse paced by
-            // the round trip. Devices merely on the tailnet float unconnected.
-            for (peer, &(nx, ny)) in peers_for_canvas.iter().zip(pos_for_canvas.iter()) {
-                if peer.state != PeerLinkState::Linked {
-                    continue;
-                }
-                let px_end = ox + nx * w;
-                let py_end = oy + ny * h;
-                let dx = px_end - cx_pt;
-                let dy = py_end - cy_pt;
+            // A line is a link of this device's: live ones pulse with the round
+            // trip, ones gone offline stay faint. The tailnet floats unconnected.
+            for (peer, (fx, fy), (nx, ny)) in lines.iter() {
+                let x0 = ox + fx * w;
+                let y0 = oy + fy * h;
+                let dx = ox + nx * w - x0;
+                let dy = oy + ny * h - y0;
                 let dist = (dx * dx + dy * dy).sqrt().max(1.0);
                 let is_linked = peer.state == PeerLinkState::Linked;
                 let health = peer_health_color(peer);
@@ -445,17 +447,9 @@ fn render_mesh_constellation(
 
                 for s in 3..steps.saturating_sub(3) {
                     let frac = s as f32 / steps.max(1) as f32;
-                    let x = cx_pt + dx * frac;
-                    let y = cy_pt + dy * frac;
-
-                    let base_alpha = if is_linked {
-                        0.26
-                    } else if peer.state == PeerLinkState::Offline {
-                        0.09
-                    } else {
-                        0.16
-                    };
-
+                    let x = x0 + dx * frac;
+                    let y = y0 + dy * frac;
+                    let base_alpha = if is_linked { 0.26 } else { 0.09 };
                     let pulse_boost = if is_linked && !reduce {
                         let d1 = (frac - phase).abs();
                         let wrap_d = d1.min(1.0 - d1);
@@ -463,14 +457,12 @@ fn render_mesh_constellation(
                     } else {
                         0.0
                     };
-
                     let dot_r = if pulse_boost > 0.25 { 2.0 } else { 1.25 };
                     let color = if is_linked {
                         mix(colors::ACCENT_LEAF(), health, 0.35)
                     } else {
                         health
                     };
-
                     window.paint_quad(PaintQuad {
                         bounds: Bounds::new(
                             point(px(x - dot_r), px(y - dot_r)),
@@ -493,102 +485,111 @@ fn render_mesh_constellation(
     let cw = 464.0_f32;
     let ch = 144.0_f32;
 
-    let center_node = div()
-        .absolute()
-        .left(px(cw * 0.5 - 52.0))
-        .top(px(ch * 0.5 - 15.0))
-        .w(px(104.0))
-        .h(px(30.0))
-        .px(px(8.0))
-        .rounded(px(999.0))
-        .bg(colors::BG_ELEVATED())
-        .border_1()
-        .border_color(tint(colors::ACCENT_LEAF(), 0.55))
-        .shadow(vec![leaf_glow(0.32, 12.0, 0.0)])
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .child(icon(os_icon(local_os.as_deref()), 12.0, colors::ACCENT_LEAF()))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT_PRIMARY())
-                .child(local_name),
-        );
-
-    let peer_nodes: Vec<AnyElement> = shown_peers
-        .iter()
-        .zip(positions.iter())
-        .map(|(peer, &(nx, ny))| {
-            let health = peer_health_color(peer);
-            let is_linked = peer.state == PeerLinkState::Linked;
-            // Sized to the name (and round trip) so short names don't float in a wide pill.
-            let rtt_w = if peer.rtt_ms.is_some() { 30.0 } else { 0.0 };
-            let node_w = (peer.name.chars().count() as f32 * 6.2 + 36.0 + rtt_w).clamp(72.0, 150.0);
-            let node_h = 26.0_f32;
-            let left = (nx * cw - node_w * 0.5).clamp(6.0, cw - node_w - 6.0);
-            let top = (ny * ch - node_h * 0.5).clamp(6.0, ch - node_h - 6.0);
-            let rtt_str = peer.rtt_ms.map(|r| format!("{}ms", r.round() as u32));
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(node_w))
-                .h(px(node_h))
-                .px(px(7.0))
-                .rounded(px(999.0))
-                .bg(if is_linked {
-                    colors::BG_ELEVATED()
-                } else {
-                    tint(colors::BG_SURFACE(), 0.92)
-                })
-                .border_1()
-                .border_color(if is_linked {
-                    tint(health, 0.42)
-                } else {
-                    colors::BORDER_SUBTLE()
-                })
-                .when(peer.state == PeerLinkState::Offline, |d| d.opacity(0.6))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                // Linked: the mark takes the link's health; the rest stay grey.
-                .child(icon(
-                    os_icon(peer.os.as_deref()),
-                    11.0,
-                    if is_linked { health } else { colors::TEXT_MUTED() },
-                ))
-                .child(
+    let mut node_els: Vec<AnyElement> = Vec::new();
+    // The centre last, so it sits over anything passing under it mid-pan.
+    let mut ordered = nodes.clone();
+    ordered.sort_by_key(|n| n.centre);
+    for n in ordered {
+        let (nx, ny) = at(&n.id);
+        let linked = n.peer.as_ref().is_some_and(|p| p.state == PeerLinkState::Linked);
+        let offline = n.peer.as_ref().is_some_and(|p| p.state == PeerLinkState::Offline);
+        let health = n.peer.as_ref().map(peer_health_color).unwrap_or_else(colors::ACCENT_LEAF);
+        let rtt_str = n.peer.as_ref().and_then(|p| p.rtt_ms).map(|r| format!("{}ms", r.round() as u32));
+        let tag = (n.is_self && !n.centre).then_some("this");
+        let extra_w = if rtt_str.is_some() { 30.0 } else { 0.0 } + if tag.is_some() { 22.0 } else { 0.0 };
+        let (node_w, node_h) = if n.centre {
+            ((n.name.chars().count() as f32 * 6.6 + 44.0 + extra_w).clamp(104.0, 170.0), 30.0_f32)
+        } else {
+            ((n.name.chars().count() as f32 * 6.2 + 36.0 + extra_w).clamp(72.0, 150.0), 26.0_f32)
+        };
+        let left = (nx * cw - node_w * 0.5).clamp(6.0, cw - node_w - 6.0);
+        let top = (ny * ch - node_h * 0.5).clamp(6.0, ch - node_h - 6.0);
+        let mark = if n.centre {
+            if n.is_self { colors::ACCENT_LEAF() } else { health }
+        } else if n.is_self {
+            colors::ACCENT_LEAF()
+        } else if linked {
+            health
+        } else {
+            colors::TEXT_MUTED()
+        };
+        let tip: String = if n.centre {
+            format!("Showing {}'s settings", n.name)
+        } else if n.selectable {
+            format!("Show {}'s settings", n.name)
+        } else if offline {
+            format!("{} is offline", n.name)
+        } else {
+            format!("Link {} to change its settings from here", n.name)
+        };
+        let pick = (!n.centre).then(|| picks.remove(&n.id)).flatten();
+        let el = div()
+            .id(SharedString::from(format!("{id_pfx}-mesh-node-{}", n.id)))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(node_w))
+            .h(px(node_h))
+            .px(px(if n.centre { 8.0 } else { 7.0 }))
+            .rounded(px(999.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(if n.centre { 6.0 } else { 5.0 }))
+            .when(n.centre, |d| {
+                d.bg(colors::BG_ELEVATED())
+                    .border_1()
+                    .border_color(tint(if n.is_self { colors::ACCENT_LEAF() } else { health }, 0.55))
+                    .shadow(vec![leaf_glow(0.32, 12.0, 0.0)])
+            })
+            .when(!n.centre, |d| {
+                d.bg(if linked || n.is_self { colors::BG_ELEVATED() } else { tint(colors::BG_SURFACE(), 0.92) })
+                    .border_1()
+                    .border_color(if n.is_self {
+                        tint(colors::ACCENT_LEAF(), 0.42)
+                    } else if linked {
+                        tint(health, 0.42)
+                    } else {
+                        colors::BORDER_SUBTLE()
+                    })
+            })
+            .when(offline, |d| d.opacity(0.6))
+            .tooltip(tooltip(tip, None))
+            .child(icon(os_icon(n.os.as_deref()), if n.centre { 12.0 } else { 11.0 }, mark))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(if n.centre { 11.0 } else { 10.5 }))
+                    .font_weight(if n.centre { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if n.centre || linked || n.is_self {
+                        colors::TEXT_PRIMARY()
+                    } else {
+                        colors::TEXT_SECONDARY()
+                    })
+                    .child(n.name.clone()),
+            )
+            .when_some(tag, |d, t| {
+                d.child(div().flex_shrink_0().text_size(px(9.0)).text_color(colors::ACCENT_LEAF()).child(t))
+            })
+            .when_some(rtt_str, |d, r| {
+                d.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_linked {
-                            colors::TEXT_PRIMARY()
-                        } else {
-                            colors::TEXT_SECONDARY()
-                        })
-                        .child(peer.name.clone()),
+                        .flex_shrink_0()
+                        .font_family(MONO_FONT)
+                        .text_size(px(9.0))
+                        .text_color(colors::TEXT_MUTED())
+                        .child(r),
                 )
-                .when_some(rtt_str, |d, r| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(MONO_FONT)
-                            .text_size(px(9.0))
-                            .text_color(colors::TEXT_MUTED())
-                            .child(r),
-                    )
-                })
-                .into_any_element()
-        })
-        .collect();
+            })
+            .when_some(pick, |d, f| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(colors::BG_HOVER()).border_color(tint(colors::ACCENT_LEAF(), 0.6)))
+                    .on_click(f)
+            });
+        node_els.push(el.into_any_element());
+    }
 
     div()
         .relative()
@@ -602,8 +603,7 @@ fn render_mesh_constellation(
         .overflow_hidden()
         .child(bg_canvas)
         .child(rim_light(0.06))
-        .children(peer_nodes)
-        .child(center_node)
+        .children(node_els)
         .into_any_element()
 }
 
@@ -668,6 +668,9 @@ impl TeaCodeApp {
         self.devices_ui.open = true;
         self.devices_ui.opened_at = Instant::now();
         self.devices_ui.focus_device = None;
+        // The sheet opens on this device; a linked one is a click on the mesh away.
+        self.devices_ui.remote = None;
+        self.devices_ui.pan = None;
         self.devices_ui.peers_requested = true;
         self.devices_ui.loading = true;
         self.devices_ui.renaming_id = None;
@@ -723,15 +726,13 @@ impl TeaCodeApp {
     }
 
     pub(super) fn set_memory(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.devices_ui.settings.memory = enabled;
-        if !mesh_demo::is_demo_mesh() {
-            self.client.call("settings.set", "settings.set", json!({ "memory": enabled }));
-        }
+        self.shown_settings_mut().memory = enabled;
+        self.send_settings_patch(json!({ "memory": enabled }));
         cx.notify();
     }
 
     pub(super) fn set_magic_images(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
-        let cur = self.devices_ui.settings.magic_images.get_or_insert_with(MagicImagesInfo::default);
+        let cur = self.shown_settings_mut().magic_images.get_or_insert_with(MagicImagesInfo::default);
         if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
             cur.enabled = enabled;
         }
@@ -745,9 +746,7 @@ impl TeaCodeApp {
             cur.has_key = false;
             cur.verified = false;
         }
-        if !mesh_demo::is_demo_mesh() {
-            self.client.call("settings.set", "settings.set", json!({ "magicImages": patch }));
-        }
+        self.send_settings_patch(json!({ "magicImages": patch }));
         cx.notify();
     }
 
@@ -794,16 +793,14 @@ impl TeaCodeApp {
     }
 
     pub(super) fn set_web_search(&mut self, next: WebSearchSettingsInfo, cx: &mut Context<Self>) {
-        self.devices_ui.settings.web_search = Some(next.clone());
-        if !mesh_demo::is_demo_mesh() {
-            self.client.call("settings.set", "settings.set", json!({ "webSearch": next }));
-        }
+        self.shown_settings_mut().web_search = Some(next.clone());
+        self.send_settings_patch(json!({ "webSearch": next }));
         cx.notify();
     }
 
     pub(super) fn save_searxng_url(&mut self, cx: &mut Context<Self>) {
         let raw = self.devices_ui.searxng_url_input.read(cx).value().trim().to_string();
-        let mut next = self.devices_ui.settings.web_search.clone().unwrap_or_default();
+        let mut next = self.shown_settings_mut().web_search.clone().unwrap_or_default();
         next.searxng_url = if raw.is_empty() { None } else { Some(raw) };
         self.set_web_search(next, cx);
     }
@@ -1232,6 +1229,10 @@ impl TeaCodeApp {
         result: Result<Value, String>,
         cx: &mut Context<Self>,
     ) {
+        if tag.starts_with("peer.settings.") {
+            self.handle_remote_settings_response(tag, result, cx);
+            return;
+        }
         match result {
             Ok(val) => match tag {
                 "devices.list" => {
@@ -1256,6 +1257,7 @@ impl TeaCodeApp {
                     self.devices_ui.mesh_not_implemented = false;
                     if let Ok(list) = serde_json::from_value::<Vec<PeerInfo>>(val) {
                         self.devices_ui.peers = list;
+                        self.drop_unreachable_target(cx);
                     }
                 }
                 "peer.link" => {
@@ -1343,6 +1345,7 @@ impl TeaCodeApp {
             magic_mode: self.devices_ui.magic_mode,
             magic_status: self.devices_ui.magic_status.clone(),
             magic_busy: self.devices_ui.magic_busy,
+            remote: self.devices_ui.remote.clone(),
         };
         Some(self.render_devices_sheet_panel(&snap, true, presence, cx))
     }
@@ -1400,685 +1403,258 @@ impl TeaCodeApp {
                 )
         };
 
-        // 1. Constellation visual
-        let constellation = render_mesh_constellation(
-            local_name.clone(),
-            local_os.clone(),
-            snap.peers.clone(),
-            self.devices_ui.opened_at,
-            &self.motion_live,
+        // 1. The mesh: the device being configured in the centre; a click on
+        // another linked device pans it there and shows its settings below.
+        let self_id = self.local_device_id().unwrap_or_else(|| "self".into());
+        let remote = snap.remote.clone();
+        let selected_peer: Option<PeerInfo> = remote.as_ref().and_then(|r| {
+            snap.peers
+                .iter()
+                .find(|p| p.device_id == r.device_id && super::device_settings::can_configure(p))
+                .cloned()
+        });
+        let (nodes, edges) = mesh_layout(
+            &self_id,
+            &local_name,
+            local_os.as_deref(),
+            &snap.peers,
+            selected_peer.as_ref().map(|p| p.device_id.as_str()),
         );
-
-        // 2. "This device" section + Available to my devices toggle + Phone/Browser pairing
-        let avail = snap.settings.available_to_devices;
-        let this_device_card = card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
+        let pos = self.mesh_positions(&nodes);
+        let mut picks: HashMap<String, MeshPick> = HashMap::new();
+        if live {
+            for n in nodes.iter().filter(|n| n.selectable && !n.centre) {
+                let target = (!n.is_self).then(|| n.id.clone());
+                picks.insert(
+                    n.id.clone(),
+                    Box::new(cx.listener(move |this, _ev, _w, cx| this.select_devices_target(target.clone(), cx))),
+                );
+            }
+        }
+        let has_linked = snap.peers.iter().any(|p| p.state == PeerLinkState::Linked);
+        let constellation = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .size(px(scale::CONTROL))
-                            .flex_shrink_0()
-                            .rounded(px(scale::RADIUS))
-                            .bg(tint(colors::ACCENT_LEAF(), 0.10))
-                            .border_1()
-                            .border_color(tint(colors::ACCENT_LEAF(), 0.30))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(os_icon(local_os.as_deref()), scale::ICON, colors::ACCENT_LEAF())),
-                    )
-                    .child(heading(local_name.clone().into(), format!("This device · teacode {}", env!("CARGO_PKG_VERSION")).into()))
-            )
-            .child({
-                // This machine's switches, one per line: reach from other devices,
-                // and (desktop shell) the tray's background and startup options.
-                let setting = |label: &'static str, toggle: AnyElement| {
+            .gap(px(6.0))
+            .child(render_mesh_constellation(
+                nodes,
+                edges,
+                pos,
+                self_id.clone(),
+                self.devices_ui.opened_at,
+                &self.motion_live,
+                picks,
+                id_pfx,
+            ))
+            .when(has_linked, |d| {
+                d.child(
                     div()
-                        .h(px(scale::CONTROL))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_MUTED())
+                        .child(match &selected_peer {
+                            Some(p) => format!("Configuring {} over the mesh.", p.name),
+                            None => "Click a linked device to configure it from here.".to_string(),
+                        }),
+                )
+            })
+            .into_any_element();
+
+        // 2. The device being configured: who it is and how it's reached.
+        let shown_settings: Option<DaemonSettingsInfo> = match (&selected_peer, &remote) {
+            (Some(_), Some(r)) => r.settings.clone(),
+            _ => Some(snap.settings.clone()),
+        };
+        let remote_name = selected_peer.as_ref().map(|p| p.name.clone());
+        let this_device_card = card(
+            if selected_peer.is_some() { tint(colors::ACCENT_GREEN(), 0.32) } else { colors::BORDER_SUBTLE() },
+            colors::BG_SURFACE(),
+        )
+        .py(px(0.0))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .when(shown_settings.is_some(), |d| d.border_b_1().border_color(colors::BORDER_SUBTLE()))
+                .child({
+                    let accent = if selected_peer.is_some() { colors::ACCENT_GREEN() } else { colors::ACCENT_LEAF() };
+                    let os = selected_peer.as_ref().map(|p| p.os.clone()).unwrap_or_else(|| local_os.clone());
+                    div()
+                        .size(px(scale::CONTROL))
+                        .flex_shrink_0()
+                        .rounded(px(scale::RADIUS))
+                        .bg(tint(accent, 0.10))
+                        .border_1()
+                        .border_color(tint(accent, 0.30))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(os_icon(os.as_deref()), scale::ICON, accent))
+                })
+                .child(match &selected_peer {
+                    Some(p) => heading(
+                        p.name.clone().into(),
+                        [
+                            Some(p.rtt_ms.map_or("Linked".to_string(), |r| format!("Linked · {} ms", r.round() as u32))),
+                            p.teacode.as_ref().map(|t| format!("teacode {}", t.version)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                        .into(),
+                    ),
+                    None => heading(local_name.clone().into(), format!("This device · teacode {}", env!("CARGO_PKG_VERSION")).into()),
+                })
+                .when(selected_peer.is_some(), |d| {
+                    d.child(pill("Over the mesh".into(), colors::ACCENT_GREEN())).child(
+                        inline_action(
+                            SharedString::from(format!("{id_pfx}-mesh-back")),
+                            format!("Back to {local_name}"),
+                            ActionTone::Quiet,
+                        )
+                        .when(live, |b| b.on_click(cx.listener(|this, _ev, _w, cx| this.select_devices_target(None, cx)))),
+                    )
+                }),
+        )
+        .when_some(shown_settings.clone(), |d, s| {
+            d.child(self.render_availability_row(&s, remote_name.as_deref(), id_pfx, live, cx))
+        });
+
+        // 3. Agents: what the device's agents can do.
+        let agents_section: AnyElement = match &shown_settings {
+            Some(s) => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("Agents").px(px(2.0)))
+                .child(self.render_device_agents(
+                    s,
+                    remote_name.as_deref(),
+                    &snap.peers,
+                    snap.magic_mode,
+                    snap.magic_status.clone(),
+                    snap.magic_busy,
+                    id_pfx,
+                    live,
+                    cx,
+                ))
+                .into_any_element(),
+            None => {
+                let name = remote_name.clone().unwrap_or_default();
+                match remote.as_ref().map(|r| r.status.clone()) {
+                    Some(RemoteStatus::Error(msg)) => card(tint(colors::ACCENT_RED(), 0.35), colors::BG_SURFACE())
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .child(div().text_size(px(12.0)).text_color(colors::TEXT_SECONDARY()).child(label))
-                        .child(toggle)
-                };
-                let prefs = cx.global::<crate::Shell>().prefs;
-                let (background, startup) = (prefs.run_in_background, prefs.launch_at_startup);
-                let (notifs, sound, flash) = (prefs.notifications, prefs.notification_sound, prefs.flash_on_done);
-                // A shell pref toggle: saved at once, the tray menu follows.
-                let pref_toggle = |id: &str, on: bool, enabled: bool, tip: &'static str, set: fn(&mut App, bool), cx: &mut Context<Self>| {
-                    toggle_switch(
-                        SharedString::from(format!("{id_pfx}-{id}")),
-                        on,
-                        enabled,
-                        Some(tip),
-                        cx.listener(move |_this, _ev, _w, cx| {
-                            let me = cx.entity();
-                            cx.defer(move |cx| {
-                                set(cx, !on);
-                                me.update(cx, |_, cx| cx.notify());
-                            });
-                        }),
-                    )
-                    .into_any_element()
-                };
-                div()
-                    .pt(px(6.0))
-                    .border_t_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .flex()
-                    .flex_col()
-                    .child(setting(
-                        "Available to my devices",
-                        toggle_switch(
-                            SharedString::from(format!("{id_pfx}-avail-toggle")),
-                            avail,
-                            live,
-                            Some("Keep tailscale serve on so linked devices can reach this one"),
-                            cx.listener(move |this, _ev, _w, cx| {
-                                this.set_available_to_devices(!avail, cx);
-                            }),
+                        .child(div().flex_1().min_w_0().text_size(px(11.5)).text_color(colors::TEXT_SECONDARY()).child(msg))
+                        .child(
+                            inline_action(SharedString::from(format!("{id_pfx}-mesh-retry")), "Retry", ActionTone::Quiet)
+                                .when(live, |b| b.on_click(cx.listener(|this, _ev, _w, cx| this.retry_remote_settings(cx)))),
                         )
                         .into_any_element(),
-                    ))
-                    .child({
-                        // Memory: the daemon's switch, and its folder when it is on this machine.
-                        let memory = snap.settings.memory;
-                        let folder = snap
-                            .settings
-                            .memory_dir
-                            .clone()
-                            .filter(|d| memory && std::path::Path::new(d).is_dir());
-                        setting(
-                            "Memory",
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .when_some(folder, |d, dir| {
-                                    d.child(
-                                        row_icon_button(
-                                            SharedString::from(format!("{id_pfx}-memory-folder")),
-                                            Icon::Folder,
-                                            colors::TEXT_SECONDARY(),
-                                            false,
-                                        )
-                                        .when(live, |b| {
-                                            b.tooltip(tooltip("Open memory folder", None)).on_click(cx.listener(
-                                                move |this, _ev, _w, cx| {
-                                                    if let Err(e) = open_path_external(std::path::Path::new(&dir)) {
-                                                        this.toast(format!("Couldn't open the memory folder: {e}"), true, cx);
-                                                    }
-                                                },
-                                            ))
-                                        }),
-                                    )
-                                })
-                                .child(toggle_switch(
-                                    SharedString::from(format!("{id_pfx}-memory-toggle")),
-                                    memory,
-                                    live,
-                                    Some("Agents remember your preferences and project facts across sessions"),
-                                    cx.listener(move |this, _ev, _w, cx| this.set_memory(!memory, cx)),
-                                ))
-                                .into_any_element(),
-                        )
-                    })
-                    .child({
-                        // Magic images: Openverse stock photos via ![caption](✨words).
-                        let magic = snap.settings.magic_images.clone().unwrap_or_default();
-                        let enabled = magic.enabled;
-                        let has_key = magic.has_key;
-                        let verified = magic.verified;
-                        let licence = magic.licence.clone();
-                        let hide_sensitive = magic.hide_sensitive;
-                        let mode = snap.magic_mode;
-                        let status_line = if has_key {
-                            if verified {
-                                "Openverse key active."
-                            } else {
-                                "Waiting for email confirmation — anonymous limit (10 searches/day) applies until confirmed."
-                            }
-                        } else {
-                            "No Openverse key yet (anonymous limit is 10 searches/day)."
-                        };
-                        let pill = |id: String, label: &'static str, selected: bool| {
-                            div()
-                                .id(SharedString::from(id))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .text_size(px(11.0))
-                                .border_1()
-                                .border_color(if selected {
-                                    colors::ACCENT_LEAF()
-                                } else {
-                                    colors::BORDER_SUBTLE()
-                                })
-                                .bg(if selected {
-                                    tint(colors::ACCENT_LEAF(), 0.16)
-                                } else {
-                                    colors::BG_ELEVATED()
-                                })
-                                .text_color(if selected {
-                                    colors::TEXT_PRIMARY()
-                                } else {
-                                    colors::TEXT_SECONDARY()
-                                })
-                                .cursor_pointer()
-                                .child(label)
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(setting(
-                                "Magic images",
-                                toggle_switch(
-                                    SharedString::from(format!("{id_pfx}-magic-toggle")),
-                                    enabled,
-                                    live,
-                                    Some("Agents can illustrate replies with openly licensed Openverse photos"),
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        this.set_magic_images(json!({ "enabled": !enabled }), cx);
-                                    }),
-                                )
-                                .into_any_element(),
-                            ))
-                            .when(enabled, |d| {
-                                d.pb(px(6.0))
-                                    .pl(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(colors::TEXT_MUTED())
-                                            .child(status_line),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                sheet_button(
-                                                    SharedString::from(format!("{id_pfx}-magic-enter-key")),
-                                                    None,
-                                                    if has_key { "Replace key" } else { "I have a key" },
-                                                    ActionTone::Secondary,
-                                                    live,
-                                                )
-                                                .when(live, |b| {
-                                                    b.on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                        this.devices_ui.magic_status = None;
-                                                        this.devices_ui.magic_mode = if mode == MagicImagesUiMode::EnterKey {
-                                                            MagicImagesUiMode::None
-                                                        } else {
-                                                            MagicImagesUiMode::EnterKey
-                                                        };
-                                                        cx.notify();
-                                                    }))
-                                                }),
-                                            )
-                                            .child(
-                                                sheet_button(
-                                                    SharedString::from(format!("{id_pfx}-magic-get-key")),
-                                                    None,
-                                                    "Get a key",
-                                                    ActionTone::Secondary,
-                                                    live,
-                                                )
-                                                .when(live, |b| {
-                                                    b.on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                        this.devices_ui.magic_status = None;
-                                                        this.devices_ui.magic_mode = if mode == MagicImagesUiMode::RegisterKey {
-                                                            MagicImagesUiMode::None
-                                                        } else {
-                                                            MagicImagesUiMode::RegisterKey
-                                                        };
-                                                        cx.notify();
-                                                    }))
-                                                }),
-                                            )
-                                            .when(has_key, |row| {
-                                                row.child(
-                                                    sheet_button(
-                                                        SharedString::from(format!("{id_pfx}-magic-remove-key")),
-                                                        None,
-                                                        "Remove key",
-                                                        ActionTone::Secondary,
-                                                        live,
-                                                    )
-                                                    .when(live, |b| {
-                                                        b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                            this.set_magic_images(json!({ "clearKey": true }), cx);
-                                                        }))
-                                                    }),
-                                                )
-                                            }),
-                                    )
-                                    .when(mode == MagicImagesUiMode::EnterKey, |col| {
-                                        col.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.0))
-                                                .child(self.devices_ui.magic_client_id_input.clone())
-                                                .child(self.devices_ui.magic_client_secret_input.clone())
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            sheet_button(
-                                                                SharedString::from(format!("{id_pfx}-magic-save-key")),
-                                                                None,
-                                                                "Save key",
-                                                                ActionTone::Primary,
-                                                                live,
-                                                            )
-                                                            .when(live, |b| {
-                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                    this.save_magic_images_key(cx);
-                                                                }))
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            sheet_button(
-                                                                SharedString::from(format!("{id_pfx}-magic-cancel-key")),
-                                                                None,
-                                                                "Cancel",
-                                                                ActionTone::Secondary,
-                                                                live,
-                                                            )
-                                                            .when(live, |b| {
-                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                    this.devices_ui.magic_mode = MagicImagesUiMode::None;
-                                                                    cx.notify();
-                                                                }))
-                                                            }),
-                                                        ),
-                                                ),
-                                        )
-                                    })
-                                    .when(mode == MagicImagesUiMode::RegisterKey, |col| {
-                                        col.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.0))
-                                                .child(self.devices_ui.magic_reg_name_input.clone())
-                                                .child(self.devices_ui.magic_reg_email_input.clone())
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            sheet_button(
-                                                                SharedString::from(format!("{id_pfx}-magic-reg-submit")),
-                                                                None,
-                                                                if snap.magic_busy { "Registering…" } else { "Register" },
-                                                                ActionTone::Primary,
-                                                                live && !snap.magic_busy,
-                                                            )
-                                                            .when(live && !snap.magic_busy, |b| {
-                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                    this.register_magic_images_key(cx);
-                                                                }))
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            sheet_button(
-                                                                SharedString::from(format!("{id_pfx}-magic-reg-cancel")),
-                                                                None,
-                                                                "Cancel",
-                                                                ActionTone::Secondary,
-                                                                live,
-                                                            )
-                                                            .when(live, |b| {
-                                                                b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                    this.devices_ui.magic_mode = MagicImagesUiMode::None;
-                                                                    cx.notify();
-                                                                }))
-                                                            }),
-                                                        ),
-                                                ),
-                                        )
-                                    })
-                                    .when_some(snap.magic_status.clone(), |col, msg| {
-                                        col.child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(colors::TEXT_SECONDARY())
-                                                .child(msg),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(colors::TEXT_SECONDARY())
-                                                    .child("Licence"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        pill(
-                                                            format!("{id_pfx}-magic-lic-any"),
-                                                            "Any open",
-                                                            licence == "any",
-                                                        )
-                                                        .when(live, |b| {
-                                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                this.set_magic_images(json!({ "licence": "any" }), cx);
-                                                            }))
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        pill(
-                                                            format!("{id_pfx}-magic-lic-comm"),
-                                                            "Commercial",
-                                                            licence == "commercial",
-                                                        )
-                                                        .when(live, |b| {
-                                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                this.set_magic_images(json!({ "licence": "commercial" }), cx);
-                                                            }))
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        pill(
-                                                            format!("{id_pfx}-magic-lic-cc0"),
-                                                            "No credit",
-                                                            licence == "cc0",
-                                                        )
-                                                        .when(live, |b| {
-                                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                                this.set_magic_images(json!({ "licence": "cc0" }), cx);
-                                                            }))
-                                                        }),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(colors::TEXT_SECONDARY())
-                                                    .child("Hide sensitive images"),
-                                            )
-                                            .child(toggle_switch(
-                                                SharedString::from(format!("{id_pfx}-magic-sensitive-toggle")),
-                                                hide_sensitive,
-                                                live,
-                                                Some("Send mature=false to Openverse"),
-                                                cx.listener(move |this, _ev, _w, cx| {
-                                                    this.set_magic_images(
-                                                        json!({ "hideSensitive": !hide_sensitive }),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )),
-                                    )
-                            })
-                    })
-                    .child({
-                        // Web search: backend (Auto / SearXNG / donsetch / None), SearXNG URL or peer, share toggle.
-                        let ws = snap.settings.web_search.clone().unwrap_or_default();
-                        let backend = ws.backend.clone().unwrap_or_else(|| "auto".to_string());
-                        let peer_id = ws.peer_id.clone();
-                        let searxng_url = ws.searxng_url.clone();
-                        let share_searxng = ws.share_searxng == Some(true);
-                        let linked_peers: Vec<(String, String)> = snap
-                            .peers
-                            .iter()
-                            .filter(|p| p.state == PeerLinkState::Linked)
-                            .map(|p| (p.device_id.clone(), p.name.clone()))
-                            .collect();
-                        let show_searxng = backend != "donsetch" && backend != "none";
-                        let ws_pill = |id: String, label: String, selected: bool| {
-                            div()
-                                .id(SharedString::from(id))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .text_size(px(11.0))
-                                .border_1()
-                                .border_color(if selected {
-                                    colors::ACCENT_LEAF()
-                                } else {
-                                    colors::BORDER_SUBTLE()
-                                })
-                                .bg(if selected {
-                                    tint(colors::ACCENT_LEAF(), 0.16)
-                                } else {
-                                    colors::BG_ELEVATED()
-                                })
-                                .text_color(if selected {
-                                    colors::TEXT_PRIMARY()
-                                } else {
-                                    colors::TEXT_SECONDARY()
-                                })
-                                .cursor_pointer()
-                                .child(label)
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(setting(
-                                "Web search",
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .children(
-                                        [
-                                            ("auto", "Auto"),
-                                            ("searxng", "SearXNG"),
-                                            ("donsetch", "donsetch"),
-                                            ("none", "None"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(val, label)| {
-                                            let ws_clone = ws.clone();
-                                            ws_pill(
-                                                format!("{id_pfx}-ws-backend-{val}"),
-                                                label.to_string(),
-                                                backend == val,
-                                            )
-                                            .when(live, |b| {
-                                                b.on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                    let mut next = ws_clone.clone();
-                                                    next.backend = Some(val.to_string());
-                                                    this.set_web_search(next, cx);
-                                                }))
-                                            })
-                                        }),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            .when(show_searxng, |d| {
-                                let ws_for_local = ws.clone();
-                                let ws_for_share = ws.clone();
-                                d.pb(px(6.0))
-                                    .pl(px(4.0))
-                                    .when(!linked_peers.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .text_color(colors::TEXT_SECONDARY())
-                                                        .child("SearXNG source"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            ws_pill(
-                                                                format!("{id_pfx}-ws-src-local"),
-                                                                "Local URL".to_string(),
-                                                                peer_id.is_none(),
-                                                            )
-                                                            .when(live, |b| {
-                                                                b.on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                                    let mut next = ws_for_local.clone();
-                                                                    next.peer_id = None;
-                                                                    this.set_web_search(next, cx);
-                                                                }))
-                                                            }),
-                                                        )
-                                                        .children(linked_peers.iter().map(|(pid, pname)| {
-                                                            let pid_c = pid.clone();
-                                                            let ws_c = ws.clone();
-                                                            ws_pill(
-                                                                format!("{id_pfx}-ws-src-{pid}"),
-                                                                pname.clone(),
-                                                                peer_id.as_deref() == Some(pid.as_str()),
-                                                            )
-                                                            .when(live, |b| {
-                                                                b.on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                                    let mut next = ws_c.clone();
-                                                                    next.peer_id = Some(pid_c.clone());
-                                                                    this.set_web_search(next, cx);
-                                                                }))
-                                                            })
-                                                        })),
-                                                ),
-                                        )
-                                    })
-                                    .when(peer_id.is_none(), |col| {
-                                        col.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(div().flex_1().min_w_0().child(self.devices_ui.searxng_url_input.clone()))
-                                                .child(
-                                                    sheet_button(
-                                                        SharedString::from(format!("{id_pfx}-ws-save-url")),
-                                                        None,
-                                                        "Save",
-                                                        ActionTone::Secondary,
-                                                        live,
-                                                    )
-                                                    .when(live, |b| {
-                                                        b.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                            this.save_searxng_url(cx);
-                                                        }))
-                                                    }),
-                                                ),
-                                        )
-                                    })
-                                    .when(peer_id.is_none() && searxng_url.is_some(), |col| {
-                                        col.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .text_color(colors::TEXT_SECONDARY())
-                                                        .child("Share SearXNG with linked devices"),
-                                                )
-                                                .child(toggle_switch(
-                                                    SharedString::from(format!("{id_pfx}-ws-share-toggle")),
-                                                    share_searxng,
-                                                    live,
-                                                    Some("Allow linked mesh devices to search through this device's SearXNG"),
-                                                    cx.listener(move |this, _ev, _w, cx| {
-                                                        let mut next = ws_for_share.clone();
-                                                        next.share_searxng = if !share_searxng { Some(true) } else { None };
-                                                        this.set_web_search(next, cx);
-                                                    }),
-                                                )),
-                                        )
-                                    })
-                            })
-                    })
-                    .when(cfg!(target_os = "windows"), |d| {
-                        d.child(setting(
+                    _ => div()
+                        .px(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(colors::TEXT_MUTED())
+                        .child(format!("Asking {name}…"))
+                        .into_any_element(),
+                }
+            }
+        };
+
+        // 4. This app (the desktop shell's own switches): only while this device is shown.
+        let this_app_section: Option<AnyElement> = (cfg!(target_os = "windows") && selected_peer.is_none()).then(|| {
+            let prefs = cx.global::<crate::Shell>().prefs;
+            let (background, startup) = (prefs.run_in_background, prefs.launch_at_startup);
+            let (notifs, sound, flash) = (prefs.notifications, prefs.notification_sound, prefs.flash_on_done);
+            // A shell pref toggle: saved at once, the tray menu follows.
+            let pref_toggle = |id: &str, on: bool, tip: &'static str, set: fn(&mut App, bool), cx: &mut Context<Self>| {
+                toggle_switch(
+                    SharedString::from(format!("{id_pfx}-{id}")),
+                    on,
+                    live,
+                    Some(tip),
+                    cx.listener(move |_this, _ev, _w, cx| {
+                        let me = cx.entity();
+                        cx.defer(move |cx| {
+                            set(cx, !on);
+                            me.update(cx, |_, cx| cx.notify());
+                        });
+                    }),
+                )
+                .into_any_element()
+            };
+            let row = |title: &'static str, sub: &'static str, toggle: AnyElement, nested: bool, last: bool| {
+                div()
+                    .w_full()
+                    .py(px(if nested { 0.0 } else { 10.0 }))
+                    .when(nested, |d| d.pb(px(10.0)).pl(px(14.0)))
+                    .when(!last, |d| d.border_b_1().border_color(colors::BORDER_SUBTLE()))
+                    .child(super::device_settings::setting_row(title, (!sub.is_empty()).then(|| sub.into()), Some(toggle), nested))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("This app").px(px(2.0)))
+                .child(
+                    card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
+                        .py(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(row(
                             "Run in background",
-                            toggle_switch(
-                                SharedString::from(format!("{id_pfx}-bg-toggle")),
-                                background,
-                                live,
-                                Some("Closing the window keeps teacode in the tray"),
-                                cx.listener(move |_this, _ev, _w, cx| {
-                                    // After this update: the tray may need the window.
-                                    let me = cx.entity();
-                                    cx.defer(move |cx| {
-                                        crate::tray::set_run_in_background(cx, !background);
-                                        me.update(cx, |_, cx| cx.notify());
-                                    });
-                                }),
-                            )
-                            .into_any_element(),
+                            "Closing the window keeps teacode in the tray.",
+                            pref_toggle("bg-toggle", background, "Closing the window keeps teacode in the tray", crate::tray::set_run_in_background, cx),
+                            false,
+                            false,
                         ))
-                        .child(setting(
+                        .child(row(
                             "Launch at startup",
-                            toggle_switch(
-                                SharedString::from(format!("{id_pfx}-startup-toggle")),
-                                startup,
-                                live,
-                                Some("Start in the tray when you sign in"),
-                                cx.listener(move |_this, _ev, _w, cx| {
-                                    // After this update: the tray may need the window.
-                                    let me = cx.entity();
-                                    cx.defer(move |cx| {
-                                        crate::tray::set_launch_at_startup(cx, !startup);
-                                        me.update(cx, |_, cx| cx.notify());
-                                    });
+                            "Start in the tray when you sign in.",
+                            pref_toggle("startup-toggle", startup, "Start in the tray when you sign in", crate::tray::set_launch_at_startup, cx),
+                            false,
+                            false,
+                        ))
+                        .child(
+                            div()
+                                .border_b_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .child(row(
+                                    "Notifications",
+                                    "Replies, questions and failures while teacode is in the background.",
+                                    pref_toggle("notify-toggle", notifs, "Agent replies, questions and failures while teacode is in the background", crate::tray::set_notifications, cx),
+                                    false,
+                                    true,
+                                ))
+                                .when(notifs, |d| {
+                                    d.child(row(
+                                        "Sound",
+                                        "",
+                                        pref_toggle("notify-sound-toggle", sound, "A short chime with each notification", crate::tray::set_notification_sound, cx),
+                                        true,
+                                        true,
+                                    ))
                                 }),
-                            )
-                            .into_any_element(),
-                        ))
-                        .child(setting(
-                            "Notifications",
-                            pref_toggle("notify-toggle", notifs, true, "Agent replies, questions and failures while teacode is in the background", crate::tray::set_notifications, cx),
-                        ))
-                        .child(setting(
-                            "Notification sound",
-                            pref_toggle("notify-sound-toggle", sound, notifs, "A short chime with each notification", crate::tray::set_notification_sound, cx),
-                        ))
-                        .child(setting(
+                        )
+                        .child(row(
                             "Flash when an agent finishes",
-                            pref_toggle("notify-flash-toggle", flash, true, "The tray icon and taskbar button light up", crate::tray::set_flash_on_done, cx),
-                        ))
-                    })
-            });
+                            "The tray icon and taskbar button light up.",
+                            pref_toggle("notify-flash-toggle", flash, "The tray icon and taskbar button light up", crate::tray::set_flash_on_done, cx),
+                            false,
+                            true,
+                        )),
+                )
+                .into_any_element()
+        });
 
         // Pairing section (phone / browser / CLI)
         let pairing_section: AnyElement = match &snap.pairing {
@@ -2367,12 +1943,19 @@ impl TeaCodeApp {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(section_label("This device").px(px(2.0)))
-            .child(
-                this_device_card
-                    .child(self.render_app_icon_picker(&snap.settings, snap.app_icon_open, id_pfx, live, cx))
-                    .child(pairing_section),
-            );
+            .child(this_device_card.when(selected_peer.is_none(), |c| c.pb(px(10.0)).child(pairing_section)));
+        let appearance_section = selected_peer.is_none().then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("Appearance").px(px(2.0)))
+                .child(
+                    card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
+                        .child(self.render_app_icon_picker(&snap.settings, snap.app_icon_open, id_pfx, live, cx)),
+                )
+                .into_any_element()
+        });
 
         // 3. "Linked devices" (linked Mesh peers + paired clients)
         let linked_peers: Vec<&PeerInfo> = snap
@@ -3473,9 +3056,13 @@ impl TeaCodeApp {
             .gap(px(14.0))
             .child(constellation)
             .child(this_device_section)
-            .child(linked_section)
-            .child(tailnet_section)
-            .child(endpoints_section);
+            .child(agents_section)
+            .children(appearance_section)
+            .children(this_app_section)
+            .when(selected_peer.is_none(), |d| d.child(linked_section).child(tailnet_section).child(endpoints_section))
+            .when_some(selected_peer.clone().zip(shown_settings.clone()), |d, (peer, s)| {
+                d.child(self.render_remote_endpoints(&peer.name, &s.endpoints))
+            });
 
         self.sheet_frame(
             id_pfx,

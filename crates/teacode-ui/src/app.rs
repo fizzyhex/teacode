@@ -94,6 +94,7 @@ mod commands;
 mod composer_menu;
 mod context_ring;
 mod device_pills;
+mod device_settings;
 mod devices;
 mod discord;
 mod docs;
@@ -760,6 +761,8 @@ enum MenuAction {
     RenameSession(String, RenameSite),
     /// A choice in the approvals sheet's menus.
     Approvals(ApprovalsMenuAction),
+    /// A choice in the Devices sheet's dropdowns.
+    Devices(device_settings::DevicesMenuAction),
 }
 
 #[derive(Clone)]
@@ -3249,6 +3252,7 @@ impl TeaCodeApp {
             DaemonEvent::PeersUpdated { peers } => {
                 self.devices_ui.peers = peers;
                 self.devices_ui.peers_loading = false;
+                self.drop_unreachable_target(cx);
             }
             DaemonEvent::PeerInstallProgress { target, step, status, message } => {
                 self.apply_peer_install_progress(crate::protocol::PeerInstallProgress {
@@ -5039,6 +5043,7 @@ impl TeaCodeApp {
             }
             MenuAction::SendWithoutFollowUp => self.send_draft(true, cx),
             MenuAction::Approvals(a) => self.run_approvals_menu_action(a, cx),
+            MenuAction::Devices(a) => self.run_devices_menu_action(a, cx),
         }
         cx.notify();
     }
@@ -14344,6 +14349,7 @@ impl Render for TeaCodeApp {
                     magic_mode: self.devices_ui.magic_mode,
                     magic_status: self.devices_ui.magic_status.clone(),
                     magic_busy: self.devices_ui.magic_busy,
+                    remote: self.devices_ui.remote.clone(),
                 },
             )
         }));

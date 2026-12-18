@@ -19,15 +19,9 @@ impl TeaCodeApp {
         if let Some(icon) = &settings.app_icon {
             app_icon::apply(cx, icon);
         }
-        let next_searxng = settings
-            .web_search
-            .as_ref()
-            .and_then(|w| w.searxng_url.clone())
-            .unwrap_or_default();
-        if self.devices_ui.searxng_url_input.read(cx).value() != next_searxng {
-            self.devices_ui.searxng_url_input.update(cx, |i, cx| i.set_value(&next_searxng, cx));
-        }
         self.devices_ui.settings = settings;
+        // The URL field shows the configured device's URL: a linked one's while it's chosen.
+        self.sync_searxng_input(cx);
         cx.notify();
     }
 
@@ -103,9 +97,6 @@ impl TeaCodeApp {
             );
 
         let mut block = div()
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(colors::BORDER_SUBTLE())
             .flex()
             .flex_col()
             .gap(px(10.0))
