@@ -1,0 +1,689 @@
+{
+  "knobs": {
+    "vadThreshold": 0.5,
+    "vadMinSilenceMs": 400,
+    "vadMinSpeechMs": 160,
+    "vadMaxSpeechMs": 20000,
+    "packetGapMs": 60,
+    "replyDelayMs": 650,
+    "minTurnGapMs": 1500,
+    "minWordsForTurn": 2,
+    "speakAfterSilenceMs": 350,
+    "staleReplyMs": 20000,
+    "firstChunkMinChars": 12,
+    "chunkTargetChars": 160,
+    "chunkMaxChars": 240,
+    "interChunkGapMs": 0,
+    "bargeInMinSpeechMs": 180,
+    "bargeInCooldownMs": 1000
+  },
+  "reports": [
+    {
+      "scenario": "chat",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 3796,
+          "heard": "[Alice] Hey, did anyone see the release notes for the new build?",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 1099,
+          "doneMs": 1103
+        },
+        {
+          "turnId": "t2",
+          "at": 6513,
+          "heard": "[Bob] yet\n[Bob] What changed in it?",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 505,
+          "doneMs": 515
+        },
+        {
+          "turnId": "t3",
+          "at": 14515,
+          "heard": "[Alice] Mostly the faster startup, I think.",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 567,
+          "doneMs": 597
+        }
+      ],
+      "responseMs": [],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Hey, did anyone see the release notes for the new build?",
+          "transcribeMs": 72
+        },
+        {
+          "user": "bob",
+          "text": "yet",
+          "transcribeMs": 20
+        },
+        {
+          "user": "bob",
+          "text": "What changed in it?",
+          "transcribeMs": 34
+        },
+        {
+          "user": "alice",
+          "text": "Mostly the faster startup, I think.",
+          "transcribeMs": 64
+        }
+      ],
+      "quietTurns": 3
+    },
+    {
+      "scenario": "barge-in",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 4794,
+          "heard": "[Alice] Can you explain how the sandbox keeps files safe in some detail?",
+          "reply": "Sure. The short version: my file access is confined to one workspace directory, so anything I read or write stays inside it rather than wandering around your machine. That means a mistaken path or a bad script hits a wall instead of touching something you care about.\n\nTwo other things that help: edits are exact-match replacements rather than blind overwrites, so if the text I'm targeting isn't there, the edit fails instead of clobbering the file; and commands run in an isolated shell, so installs and scratch files don't leak into your real environment.\n\nIf you want the actual details of how your setup is configured rather than the general idea, say the word and I'll go look.",
+          "spoken": [
+            "Sure. The short version: my file access is confined to one workspace directory,",
+            "so anything I read or write stays inside it rather than wandering around your machine. That means a mistaken path or a bad script hits a wall instead of touching something you care about.",
+            "Two other things that help: edits are exact-match replacements rather than blind overwrites, so if the text I'm targeting isn't there, the edit fails instead of clobbering the file; and commands run in an isolated shell, so installs and",
+            "scratch files don't leak into your real environment. If you want the actual details of how your setup is configured rather than the general idea, say the word and I'll go look."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1361,
+          "doneMs": 1923
+        },
+        {
+          "turnId": "t2",
+          "at": 12413,
+          "heard": "[Bob] Sorry, hold on a second. Someone's at the door.",
+          "reply": "No worries, take your time. I'll be here when you're back.",
+          "spoken": [
+            "No worries, take your time.",
+            "I'll be here when you're back."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 738,
+          "doneMs": 825
+        }
+      ],
+      "responseMs": [
+        3663,
+        2041
+      ],
+      "interruptions": [],
+      "bargeIns": [
+        {
+          "at": 9643,
+          "user": "bob",
+          "stopMs": 190,
+          "measuredStopMs": 334
+        }
+      ],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Can you explain how the sandbox keeps files safe in some detail?",
+          "transcribeMs": 116
+        },
+        {
+          "user": "bob",
+          "text": "Sorry, hold on a second. Someone's at the door.",
+          "transcribeMs": 72
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "links",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 5196,
+          "heard": "[Alice] Could you send me the link to the Bun documentation and the command to run the tests?",
+          "reply": "Bun's docs are at bun.sh, and tests run with just `bun test` — you can pass a filename filter after it if you only want a subset.\n\n```\nhttps://bun.sh/docs/cli/test\nbun test\n```",
+          "spoken": [
+            "Bun's docs are at bun.sh, and tests run with just bun test —",
+            "you can pass a filename filter after it if you only want a subset."
+          ],
+          "chat": [
+            "`bun test`",
+            "```\nhttps://bun.sh/docs/cli/test\nbun test\n```"
+          ],
+          "quiet": false,
+          "firstTokenMs": 736,
+          "doneMs": 902
+        }
+      ],
+      "responseMs": [
+        2697
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`bun test`",
+        "```\nhttps://bun.sh/docs/cli/test\nbun test\n```"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Could you send me the link to the Bun documentation and the command to run the tests?",
+          "transcribeMs": 120
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "friends-chat",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 4174,
+          "heard": "[Alice] Are we still grabbing Thai food tonight or did we switch to ramen?",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 1144,
+          "doneMs": 1144
+        },
+        {
+          "turnId": "t2",
+          "at": 7115,
+          "heard": "[Bob] sounds way better, it's freezing outside",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 603,
+          "doneMs": 635
+        },
+        {
+          "turnId": "t3",
+          "at": 13614,
+          "heard": "[Charlie] for me. Should we meet at seven or seven thirty?",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 596,
+          "doneMs": 600
+        },
+        {
+          "turnId": "t4",
+          "at": 17013,
+          "heard": "[Alice] seven thirty gives me time to walk the dog first.",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 439,
+          "doneMs": 443
+        },
+        {
+          "turnId": "t5",
+          "at": 22973,
+          "heard": "[Bob] Cool. I'll grab us a table if I get there early.",
+          "reply": "(quiet)",
+          "spoken": [],
+          "chat": [],
+          "quiet": true,
+          "firstTokenMs": 729,
+          "doneMs": 761
+        }
+      ],
+      "responseMs": [],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Are we still grabbing Thai food tonight or did we switch to ramen?",
+          "transcribeMs": 94
+        },
+        {
+          "user": "bob",
+          "text": "sounds way better, it's freezing outside",
+          "transcribeMs": 73
+        },
+        {
+          "user": "charlie",
+          "text": "for me. Should we meet at seven or seven thirty?",
+          "transcribeMs": 89
+        },
+        {
+          "user": "alice",
+          "text": "seven thirty gives me time to walk the dog first.",
+          "transcribeMs": 86
+        },
+        {
+          "user": "bob",
+          "text": "Cool. I'll grab us a table if I get there early.",
+          "transcribeMs": 67
+        }
+      ],
+      "quietTurns": 5
+    },
+    {
+      "scenario": "direct-question",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 2836,
+          "heard": "[Alice] I always mix these two up.",
+          "reply": "Which two? You've got me guessing.",
+          "spoken": [
+            "Which two? You've got me guessing."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 806,
+          "doneMs": 836
+        },
+        {
+          "turnId": "t2",
+          "at": 7692,
+          "heard": "[Alice] Hey, T pilot, what's the actual difference between TCP and UDP?",
+          "reply": "TCP sets up a connection first, makes sure every packet arrives, and resends any that don't, so it's ordered and complete but a bit slower. UDP just fires packets at the destination and doesn't check, so it's faster but anything lost is gone.\n\nRough rule: if being right matters more than being quick, TCP. Web pages, email, file transfers. Video calls, live streaming, and online games usually take UDP, because a slightly stale frame beats waiting for a perfect one.",
+          "spoken": [
+            "TCP sets up a connection first, makes sure every packet arrives,",
+            "and resends any that don't, so it's ordered and complete but a bit slower. UDP just fires packets at the destination and doesn't check, so it's faster but anything lost is gone.",
+            "Rough rule: if being right matters more than being quick, TCP. Web pages, email, file transfers. Video calls, live streaming, and online games usually take UDP, because a slightly stale frame beats waiting for a perfect one."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 428,
+          "doneMs": 853
+        }
+      ],
+      "responseMs": [
+        401,
+        2923
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "I always mix these two up.",
+          "transcribeMs": 59
+        },
+        {
+          "user": "alice",
+          "text": "Hey, T pilot, what's the actual difference between TCP and UDP?",
+          "transcribeMs": 129
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "follow-up",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 3692,
+          "heard": "[Alice] How do I see what's using port three thousand on Windows?",
+          "reply": "Short version — netstat with findstr, then look up the process ID.\n\n```\nnetstat -ano | findstr :3000\ntasklist /FI \"PID eq 12345\"\n```\n\nOr if you'd rather skip the second step:\n\n```\nGet-NetTCPConnection -LocalPort 3000 | Select-Object OwningProcess, State\n```",
+          "spoken": [
+            "Short version — netstat with findstr,",
+            "then look up the process ID.",
+            "Or if you'd rather skip the second step:"
+          ],
+          "chat": [
+            "```\nnetstat -ano | findstr :3000\ntasklist /FI \"PID eq 12345\"\n```",
+            "```\nGet-NetTCPConnection -LocalPort 3000 | Select-Object OwningProcess, State\n```"
+          ],
+          "quiet": false,
+          "firstTokenMs": 737,
+          "doneMs": 1068
+        },
+        {
+          "turnId": "t2",
+          "at": 22692,
+          "heard": "[Alice] got it and once I have the process ID, how do I kill it?",
+          "reply": "`taskkill` with the PID, add the force flag if it won't budge.\n\n```\ntaskkill /PID 12345\ntaskkill /PID 12345 /F\n```\n\nPowerShell equivalent:\n\n```\nStop-Process -Id 12345 -Force\n```",
+          "spoken": [
+            "taskkill with the PID, add the force flag if it won't budge.",
+            "PowerShell equivalent:"
+          ],
+          "chat": [
+            "`taskkill`",
+            "```\ntaskkill /PID 12345\ntaskkill /PID 12345 /F\n```",
+            "```\nStop-Process -Id 12345 -Force\n```"
+          ],
+          "quiet": false,
+          "firstTokenMs": 516,
+          "doneMs": 711
+        }
+      ],
+      "responseMs": [
+        3600,
+        2441
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "```\nnetstat -ano | findstr :3000\ntasklist /FI \"PID eq 12345\"\n```",
+        "```\nGet-NetTCPConnection -LocalPort 3000 | Select-Object OwningProcess, State\n```",
+        "`taskkill`",
+        "```\ntaskkill /PID 12345\ntaskkill /PID 12345 /F\n```",
+        "```\nStop-Process -Id 12345 -Force\n```"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "How do I see what's using port three thousand on Windows?",
+          "transcribeMs": 74
+        },
+        {
+          "user": "alice",
+          "text": "got it and once I have the process ID, how do I kill it?",
+          "transcribeMs": 100
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "overlap",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 6631,
+          "heard": "[Alice] I think we should just use Cool Light for the prototype. It's zero setup and fast enough.",
+          "reply": "Fair — zero setup is the right call for a prototype. Only thing I'd want to know before locking it in is whether the prototype code carries over, or if we're throwing it away and picking something else later. If it's throwaway, go with it.",
+          "spoken": [
+            "Fair — zero setup is the right call for a prototype.",
+            "Only thing I'd want to know before locking it in is whether the prototype code carries over, or if we're throwing it away and picking something else later. If it's throwaway, go with it."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1014,
+          "doneMs": 1225
+        },
+        {
+          "turnId": "t2",
+          "at": 13150,
+          "heard": "[Bob] Wait. No, if we need full text search later, we might regret not starting with postgres.",
+          "reply": "Bob's worry is fair, but the usual thing that bites isn't search, it's the data model. If you keep the schema sane and don't build logic that only works in memory, moving later is annoying, not painful.\n\nThe real question is how likely that later is. If full text search is a coin flip, prototyping fast wins. If it's basically certain, just start on Postgres.",
+          "spoken": [
+            "Bob's worry is fair, but the usual thing that bites isn't search,",
+            "it's the data model. If you keep the schema sane and don't build logic that only works in memory, moving later is annoying, not painful. The real question is how likely that later is.",
+            "If full text search is a coin flip, prototyping fast wins. If it's basically certain, just start on Postgres."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1107,
+          "doneMs": 1536
+        },
+        {
+          "turnId": "t3",
+          "at": 14688,
+          "heard": "[Charlie] Hold on, you two talked at the same time. Teblet, does SQLite even have decent full text search?",
+          "reply": "Yes, actually — SQLite has FTS5 built in, and it's decent. Real tokenizer, phrase search, prefix matching, and ranking with bm25. What it doesn't give you is typo tolerance or stemming without extra work, and it's one file on one machine, no concurrency across nodes.\n\nSo if full text search is the only thing Bob's worried about, FTS5 probably covers it. If it's Postgres-specific things like fuzzy matching or pg_trgm, that's a different story.",
+          "spoken": [
+            "Yes, actually — SQLite has FTS5 built in,",
+            "and it's decent. Real tokenizer, phrase search, prefix matching, and ranking with bm25. What it doesn't give you is typo tolerance or stemming without extra work, and it's one file on one machine, no concurrency across nodes.",
+            "So if full text search is the only thing Bob's worried about, FTS5 probably covers it. If it's Postgres-specific things like fuzzy matching or pg trgm, that's a different story."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 589,
+          "doneMs": 962
+        }
+      ],
+      "responseMs": [
+        401
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "I think we should just use Cool Light for the prototype. It's zero setup and fast enough.",
+          "transcribeMs": 132
+        },
+        {
+          "user": "bob",
+          "text": "Wait. No, if we need full text search later, we might regret not starting with postgres.",
+          "transcribeMs": 140
+        },
+        {
+          "user": "charlie",
+          "text": "Hold on, you two talked at the same time. Teblet, does SQLite even have decent full text search?",
+          "transcribeMs": 181
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "monologue",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 21139,
+          "heard": "[Alice] So I've been chasing this weird bug all afternoon where the dashboard shows yesterday's numbers right after you login, even though the database definitely has today's rows. If you hit refresh once it fixes itself, and it never happens incognito mode. I cleared local storage and it still did it, which makes me think it's not my front end state. Does that sound more like a browser cache header issue or a service worker?",
+          "reply": "Sounds way more like a service worker to me. Incognito kills both suspects, sure, but clearing local storage wouldn't touch an SW registration or the HTTP cache, and a service worker survives logout and login — which is exactly the \"first load after logging in is stale, refresh fixes it\" pattern.\n\nQuick way to confirm: in the console on a normal window, check whether `navigator.serviceWorker.controller` is non-null, and whether the stale response has an `age` or `x-cache` header. If it's an SW, unregister it and see if the bug vanishes. If it's plain HTTP caching, you'd also get it with devtools open and cache disabled off.\n\nIf it turns out to be headers, the usual fix is caching authenticated HTML or that dashboard route as no-store and letting the SW just pass those through.",
+          "spoken": [
+            "Sounds way more like a service worker to me.",
+            "Incognito kills both suspects, sure, but clearing local storage wouldn't touch an SW registration or the HTTP cache, and a service worker survives logout and login — which is exactly the \"first load after logging in is stale, refresh fixes",
+            "it\" pattern. Quick way to confirm: in the console on a normal window, check whether is non-null, and whether the stale response has an age or x-cache header.",
+            "If it's an SW, unregister it and see if the bug vanishes. If it's plain HTTP caching, you'd also get it with devtools open and cache disabled off. If it turns out to be headers, the usual fix is caching authenticated HTML or that dashboard",
+            "route as no-store and letting the SW just pass those through."
+          ],
+          "chat": [
+            "`navigator.serviceWorker.controller`\n`age`\n`x-cache`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 1198,
+          "doneMs": 1905
+        }
+      ],
+      "responseMs": [
+        2960
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`navigator.serviceWorker.controller`\n`age`\n`x-cache`"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "So I've been chasing this weird bug all afternoon where the dashboard shows yesterday's numbers right after you login, even though the database definitely has today's rows. If you hit refresh once it fixes itself, and it never happens incognito mode. I cleared local storage and it still did it, which makes me think it's not my front end state. Does that sound more like a browser cache header issue or a service worker?",
+          "transcribeMs": 570
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "banter",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 5672,
+          "heard": "[Alice] I just spent two hours debugging a bug that turned out to be a missing comma in a config file.",
+          "reply": "Ugh, the classic. Two hours is honestly lucky — I've seen a missing comma eat a whole afternoon. At least now you'll double check the config every time.",
+          "spoken": [
+            "Ugh, the classic.",
+            "Two hours is honestly lucky — I've seen a missing comma eat a whole afternoon. At least now you'll double check the config every time."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 711,
+          "doneMs": 965
+        },
+        {
+          "turnId": "t2",
+          "at": 10392,
+          "heard": "[Bob] classic, still better than last week when you were editing the wrong repo for an hour.",
+          "reply": "(q quiet — they've got their own running gag going)",
+          "spoken": [
+            "(q quiet — they've got their own running gag going)"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 759,
+          "doneMs": 821
+        },
+        {
+          "turnId": "t3",
+          "at": 14154,
+          "heard": "[Alice] Hey tea pilot back me up here. That happens to everyone, right?",
+          "reply": "Yeah, it happens to everyone. Editing the wrong repo or wrong branch is basically a rite of passage — the config comma just gets you there faster.",
+          "spoken": [
+            "Yeah, it happens to everyone.",
+            "Editing the wrong repo or wrong branch is basically a rite of passage — the config comma just gets you there faster."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 467,
+          "doneMs": 587
+        }
+      ],
+      "responseMs": [
+        401,
+        401,
+        2599
+      ],
+      "interruptions": [],
+      "bargeIns": [
+        {
+          "at": 10602,
+          "user": "alice",
+          "stopMs": 182,
+          "measuredStopMs": 227
+        }
+      ],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "I just spent two hours debugging a bug that turned out to be a missing comma in a config file.",
+          "transcribeMs": 123
+        },
+        {
+          "user": "bob",
+          "text": "classic, still better than last week when you were editing the wrong repo for an hour.",
+          "transcribeMs": 127
+        },
+        {
+          "user": "alice",
+          "text": "Hey tea pilot back me up here. That happens to everyone, right?",
+          "transcribeMs": 91
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "correction",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 2955,
+          "heard": "[Alice] How do I reverse a list in Python?",
+          "reply": "Easiest is slicing, `lst[::-1]`, which gives you a new reversed list. If you want to flip it in place, use `lst.reverse()`, and `reversed(lst)` works when you just want to loop over it backwards.\n\n```python\nlst = [1, 2, 3]\nnew = lst[::-1]   # [3, 2, 1]\nlst.reverse()     # in place\nlist(reversed(lst))\n```\n\nOne thing to watch: `reverse()` returns `None`, so `lst = lst.reverse()` leaves you with `None`.",
+          "spoken": [
+            "Easiest is slicing,, which gives you a new reversed list.",
+            "If you want to flip it in place, use reverse, and works when you just want to loop over it backwards.",
+            "One thing to watch: reverse returns None, so leaves you with None."
+          ],
+          "chat": [
+            "`lst[::-1]`",
+            "`lst.reverse()`\n`reversed(lst)`",
+            "```python\nlst = [1, 2, 3]\nnew = lst[::-1]   # [3, 2, 1]\nlst.reverse()     # in place\nlist(reversed(lst))\n```\n`reverse()`\n`None`\n`lst = lst.reverse()`\n`None`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 756,
+          "doneMs": 1159
+        },
+        {
+          "turnId": "t2",
+          "at": 20255,
+          "heard": "[Alice] No, I meant in place without making a copy.",
+          "reply": "That's exactly `lst.reverse()` — it flips the list itself, no copy, returns None. `lst[::-1]` is the one that makes a copy, so leave that out.",
+          "spoken": [
+            "That's exactly reverse — it flips the list itself,",
+            "no copy, returns None. is the one that makes a copy, so leave that out."
+          ],
+          "chat": [
+            "`lst.reverse()`",
+            "`lst[::-1]`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 441,
+          "doneMs": 570
+        }
+      ],
+      "responseMs": [
+        2440,
+        2079
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`lst[::-1]`",
+        "`lst.reverse()`\n`reversed(lst)`",
+        "```python\nlst = [1, 2, 3]\nnew = lst[::-1]   # [3, 2, 1]\nlst.reverse()     # in place\nlist(reversed(lst))\n```\n`reverse()`\n`None`\n`lst = lst.reverse()`\n`None`",
+        "`lst.reverse()`",
+        "`lst[::-1]`"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "How do I reverse a list in Python?",
+          "transcribeMs": 59
+        },
+        {
+          "user": "alice",
+          "text": "No, I meant in place without making a copy.",
+          "transcribeMs": 67
+        }
+      ],
+      "quietTurns": 0
+    }
+  ]
+}

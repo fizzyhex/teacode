@@ -1,0 +1,719 @@
+{
+  "knobs": {
+    "vadThreshold": 0.5,
+    "vadMinSilenceMs": 450,
+    "vadMinSpeechMs": 200,
+    "vadMaxSpeechMs": 20000,
+    "packetGapMs": 60,
+    "replyDelayMs": 250,
+    "minTurnGapMs": 1500,
+    "minWordsForTurn": 2,
+    "speakAfterSilenceMs": 500,
+    "staleReplyMs": 20000,
+    "firstChunkMinChars": 12,
+    "chunkTargetChars": 160,
+    "chunkMaxChars": 240,
+    "interChunkGapMs": 0,
+    "bargeInMinSpeechMs": 300,
+    "bargeInCooldownMs": 1000
+  },
+  "reports": [
+    {
+      "scenario": "chat",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 6461,
+          "heard": "[Alice] Hey, did anyone see the release notes for the new build?",
+          "reply": "Nope, nothing's landed in front of me yet.",
+          "spoken": [
+            "Nope, nothing's landed in front of me yet."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 10836,
+          "doneMs": 10988
+        },
+        {
+          "turnId": "t2",
+          "at": 17451,
+          "heard": "[Bob] What changed in it?\n[Alice] mostly the faster startup, I think.",
+          "reply": "Yeah, that's all I've caught — nothing about it's shown up on my end. Faster startup, you mean cold start time, or the whole thing from launch to usable?",
+          "spoken": [
+            "Yeah, that's all I've caught — nothing about it's shown up on my end.",
+            "Faster startup, you mean cold start time, or the whole thing from launch to usable?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 4124,
+          "doneMs": 4202
+        }
+      ],
+      "responseMs": [
+        6068
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Hey, did anyone see the release notes for the new build?",
+          "transcribeMs": 94
+        },
+        {
+          "user": "bob",
+          "text": "What changed in it?",
+          "transcribeMs": 50
+        },
+        {
+          "user": "alice",
+          "text": "mostly the faster startup, I think.",
+          "transcribeMs": 62
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "barge-in",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 7223,
+          "heard": "[Alice] Can you explain how the sandbox keeps files safe in some detail?",
+          "reply": "Let me actually look at the environment rather than guess.\n\n`bash`\n\n```bash\necho \"=== whoami / id ===\"; id\necho \"=== container hints ===\"; ls -la /.dockerenv 2>/dev/null; cat /proc/1/cgroup 2>/dev/null | head -5\necho \"=== mounts ===\"; cat /proc/self/mountinfo 2>/dev/null | awk '{print $5, $6, $7}' | sort -u | head -40\necho \"=== capabilities ===\"; grep -E 'CapEff|CapBnd|Seccomp' /proc/self/status 2>/dev/null\necho \"=== writable? ===\"; for d in / /etc /usr /tmp /home /root; do printf '%s: ' \"$d\"; if [ -w \"$d\" ]; then echo writable; else echo read-only; fi; done\n```\n\n*(waiting for result)*",
+          "spoken": [
+            "Let me actually look at the environment rather than guess.",
+            "bash",
+            "(waiting for result)"
+          ],
+          "chat": [
+            "`bash`",
+            "```bash\necho \"=== whoami / id ===\"; id\necho \"=== container hints ===\"; ls -la /.dockerenv 2>/dev/null; cat /proc/1/cgroup 2>/dev/null | head -5\necho \"=== mounts ===\"; cat /proc/self/mountinfo 2>/dev/null | awk '{print $5, $6, $7}' | sort -u | head -40\necho \"=== capabilities ===\"; grep -E 'CapEff|CapBnd|Seccomp' /proc/self/status 2>/dev/null\necho \"=== writable? ===\"; for d in / /etc /usr /tmp /home /root; do printf '%s: ' \"$d\"; if [ -w \"$d\" ]; then echo writable; else echo read-only; fi; done\n```"
+          ],
+          "quiet": false,
+          "firstTokenMs": 5296,
+          "doneMs": 6193
+        },
+        {
+          "turnId": "t2",
+          "at": 17946,
+          "heard": "[Bob] Sorry, hold on a second. Someone's at the door.",
+          "reply": "No rush, Bob. Alice asked about sandboxing, so I'll dig into how this environment actually works while you're away — just say the word when you're back.\n\n`bash`\n\n```bash\necho \"=== identity ===\"; id; echo \"--- hostname ---\"; hostname\necho \"=== container? ===\"; ls -la /.dockerenv 2>/dev/null || echo \"no /.dockerenv\"\necho \"=== cgroup ===\"; head -5 /proc/1/cgroup 2>/dev/null\necho \"=== caps/seccomp ===\"; grep -E 'CapEff|CapBnd|Seccomp|NoNewPrivs' /proc/self/status 2>/dev/null\necho \"=== writability ===\"; for d in / /etc /usr /tmp /home /root /workspace; do printf '%-12s ' \"$d\"; if [ -w \"$d\" ] 2>/dev/null; then echo writable; else echo \"read-only\"; fi; done\necho \"=== mounts ===\"; awk '{print $5}' /proc/self/mountinfo 2>/dev/null | sort -u | head -30\n```\n\n*(gathering, will explain when they're back)*",
+          "spoken": [
+            "No rush, Bob.",
+            "Alice asked about sandboxing, so I'll dig into how this environment actually works while you're away — just say the word when you're back. bash",
+            "(gathering, will explain when they're back)"
+          ],
+          "chat": [
+            "`bash`",
+            "```bash\necho \"=== identity ===\"; id; echo \"--- hostname ---\"; hostname\necho \"=== container? ===\"; ls -la /.dockerenv 2>/dev/null || echo \"no /.dockerenv\"\necho \"=== cgroup ===\"; head -5 /proc/1/cgroup 2>/dev/null\necho \"=== caps/seccomp ===\"; grep -E 'CapEff|CapBnd|Seccomp|NoNewPrivs' /proc/self/status 2>/dev/null\necho \"=== writability ===\"; for d in / /etc /usr /tmp /home /root /workspace; do printf '%-12s ' \"$d\"; if [ -w \"$d\" ] 2>/dev/null; then echo writable; else echo \"read-only\"; fi; done\necho \"=== mounts ===\"; awk '{print $5}' /proc/self/mountinfo 2>/dev/null | sort -u | head -30\n```"
+          ],
+          "quiet": false,
+          "firstTokenMs": 3729,
+          "doneMs": 4724
+        }
+      ],
+      "responseMs": [
+        6793,
+        4709
+      ],
+      "interruptions": [],
+      "bargeIns": [
+        {
+          "at": 15445,
+          "user": "bob",
+          "stopMs": 317,
+          "measuredStopMs": 495
+        }
+      ],
+      "chat": [
+        "`bash`",
+        "```bash\necho \"=== whoami / id ===\"; id\necho \"=== container hints ===\"; ls -la /.dockerenv 2>/dev/null; cat /proc/1/cgroup 2>/dev/null | head -5\necho \"=== mounts ===\"; cat /proc/self/mountinfo 2>/dev/null | awk '{print $5, $6, $7}' | sort -u | head -40\necho \"=== capabilities ===\"; grep -E 'CapEff|CapBnd|Seccomp' /proc/self/status 2>/dev/null\necho \"=== writable? ===\"; for d in / /etc /usr /tmp /home /root; do printf '%s: ' \"$d\"; if [ -w \"$d\" ]; then echo writable; else echo read-only; fi; done\n```",
+        "`bash`",
+        "```bash\necho \"=== identity ===\"; id; echo \"--- hostname ---\"; hostname\necho \"=== container? ===\"; ls -la /.dockerenv 2>/dev/null || echo \"no /.dockerenv\"\necho \"=== cgroup ===\"; head -5 /proc/1/cgroup 2>/dev/null\necho \"=== caps/seccomp ===\"; grep -E 'CapEff|CapBnd|Seccomp|NoNewPrivs' /proc/self/status 2>/dev/null\necho \"=== writability ===\"; for d in / /etc /usr /tmp /home /root /workspace; do printf '%-12s ' \"$d\"; if [ -w \"$d\" ] 2>/dev/null; then echo writable; else echo \"read-only\"; fi; done\necho \"=== mounts ===\"; awk '{print $5}' /proc/self/mountinfo 2>/dev/null | sort -u | head -30\n```"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Can you explain how the sandbox keeps files safe in some detail?",
+          "transcribeMs": 120
+        },
+        {
+          "user": "bob",
+          "text": "Sorry, hold on a second. Someone's at the door.",
+          "transcribeMs": 78
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "links",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 6796,
+          "heard": "[Alice] Could you send me the link to the button documentation and the command to run the tests?",
+          "reply": "I don't know which project you mean yet — let me look around.\n\n⠋ Looking...\n\n*(checking the workspace)*",
+          "spoken": [
+            "I don't know which project you mean yet — let me look around.",
+            "⠋ Looking... (checking the workspace)"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 734,
+          "doneMs": 952
+        }
+      ],
+      "responseMs": [
+        2471
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Could you send me the link to the button documentation and the command to run the tests?",
+          "transcribeMs": 132
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "friends-chat",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 9670,
+          "heard": "[Alice] Are we still grabbing Thai food tonight or did we switch to ramen?",
+          "reply": "Honestly I've got nothing on record for tonight, so you're the tiebreaker. Say the word and I'll find us something.",
+          "spoken": [
+            "Honestly I've got nothing on record for tonight, so you're the tiebreaker.",
+            "Say the word and I'll find us something."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1605,
+          "doneMs": 1721
+        },
+        {
+          "turnId": "t2",
+          "at": 12609,
+          "heard": "[Bob] sounds way better, it's freezing outside.",
+          "reply": "Right, then — Thai it is, nobody has to go far in this weather. Want me to dig up a couple of options nearby?",
+          "spoken": [
+            "Right, then — Thai it is, nobody has to go far in this weather.",
+            "Want me to dig up a couple of options nearby?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 578,
+          "doneMs": 702
+        },
+        {
+          "turnId": "t3",
+          "at": 19112,
+          "heard": "[Charlie] for me. Should we meet at seven or seven thirty?",
+          "reply": "Seven thirty, probably — better buffer if anyone's still stuck at work, and nobody's starving by then. I'll go find us a place either way.",
+          "spoken": [
+            "Seven thirty, probably — better buffer if anyone's still stuck at work, and nobody's starving by then.",
+            "I'll go find us a place either way."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 965,
+          "doneMs": 1114
+        },
+        {
+          "turnId": "t4",
+          "at": 22523,
+          "heard": "[Alice] seven thirty gives me time to walk the dog first.",
+          "reply": "Then seven thirty it is. Tell me the area and I'll pull up a couple of Thai spots worth the trip.",
+          "spoken": [
+            "Then seven thirty it is.",
+            "Tell me the area and I'll pull up a couple of Thai spots worth the trip."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 716,
+          "doneMs": 888
+        },
+        {
+          "turnId": "t5",
+          "at": 28477,
+          "heard": "[Bob] I'll grab us a table if I get there early.",
+          "reply": "Appreciated — do me a favor and text me the place once you've picked, I'll look up whether they take bookings.",
+          "spoken": [
+            "Appreciated — do me a favor and text me the place once you've picked, I'll look up whether they take bookings."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 470,
+          "doneMs": 618
+        }
+      ],
+      "responseMs": [
+        513,
+        509,
+        510,
+        510,
+        5369
+      ],
+      "interruptions": [
+        {
+          "at": 19083,
+          "user": "alice"
+        },
+        {
+          "at": 25824,
+          "user": "bob"
+        }
+      ],
+      "bargeIns": [
+        {
+          "at": 16165,
+          "user": "charlie",
+          "stopMs": 303,
+          "measuredStopMs": 560
+        },
+        {
+          "at": 19383,
+          "user": "alice",
+          "stopMs": 314,
+          "measuredStopMs": 353
+        },
+        {
+          "at": 25963,
+          "user": "bob",
+          "stopMs": 307,
+          "measuredStopMs": 486
+        }
+      ],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "Are we still grabbing Thai food tonight or did we switch to ramen?",
+          "transcribeMs": 105
+        },
+        {
+          "user": "bob",
+          "text": "sounds way better, it's freezing outside.",
+          "transcribeMs": 83
+        },
+        {
+          "user": "charlie",
+          "text": "for me. Should we meet at seven or seven thirty?",
+          "transcribeMs": 86
+        },
+        {
+          "user": "alice",
+          "text": "seven thirty gives me time to walk the dog first.",
+          "transcribeMs": 99
+        },
+        {
+          "user": "bob",
+          "text": "I'll grab us a table if I get there early.",
+          "transcribeMs": 70
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "direct-question",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 5229,
+          "heard": "[Alice] I always mix these two up.",
+          "reply": "Which two? Tell me and I'll help sort them out.",
+          "spoken": [
+            "Which two? Tell me and I'll help sort them out."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 824,
+          "doneMs": 857
+        },
+        {
+          "turnId": "t2",
+          "at": 10184,
+          "heard": "[Alice] Hey T pilot, what's the actual difference between TCP and UDP?",
+          "reply": "TCP sets up a connection first and guarantees everything arrives, in order, with retransmits if something drops. UDP just fires packets out and hopes for the best, so it's faster but lossy. Video calls and games use UDP because a slightly stale frame beats waiting for a perfect one; files and web pages use TCP because they need every byte.",
+          "spoken": [
+            "TCP sets up a connection first and guarantees everything arrives, in order, with retransmits if something drops.",
+            "UDP just fires packets out and hopes for the best, so it's faster but lossy. Video calls and games use UDP because a slightly stale frame beats waiting for a perfect one; files and web pages use TCP because they need every byte."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 644,
+          "doneMs": 972
+        }
+      ],
+      "responseMs": [
+        506,
+        3429
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "I always mix these two up.",
+          "transcribeMs": 61
+        },
+        {
+          "user": "alice",
+          "text": "Hey T pilot, what's the actual difference between TCP and UDP?",
+          "transcribeMs": 137
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "follow-up",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 5992,
+          "heard": "[Alice] How do I see what's using port three thousand on Windows?",
+          "reply": "Run `netstat -ano | findstr :3000` to find the process ID, then `tasklist | findstr <PID>` to see which program it is. If you'd rather not deal with PIDs, `Get-Process -Id (Get-NetTCPConnection -LocalPort 3000).OwningProcess` does it in one go.",
+          "spoken": [
+            "Run to find the process ID, then to see which program it is.",
+            "If you'd rather not deal with PIDs, does it in one go."
+          ],
+          "chat": [
+            "`netstat -ano | findstr :3000`\n`tasklist | findstr <PID>`",
+            "`Get-Process -Id (Get-NetTCPConnection -LocalPort 3000).OwningProcess`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 2009,
+          "doneMs": 2676
+        },
+        {
+          "turnId": "t2",
+          "at": 20900,
+          "heard": "[Alice] got it and once I have the process ID, how do I kill it?",
+          "reply": "`taskkill /PID <the number> /F` — the F forces it. If it complains about access being denied, run your terminal as administrator and try again.",
+          "spoken": [
+            "— the F forces it.",
+            "If it complains about access being denied, run your terminal as administrator and try again."
+          ],
+          "chat": [
+            "`taskkill /PID <the number> /F`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 1301,
+          "doneMs": 1440
+        }
+      ],
+      "responseMs": [
+        3912,
+        2411
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`netstat -ano | findstr :3000`\n`tasklist | findstr <PID>`",
+        "`Get-Process -Id (Get-NetTCPConnection -LocalPort 3000).OwningProcess`",
+        "`taskkill /PID <the number> /F`"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "How do I see what's using port three thousand on Windows?",
+          "transcribeMs": 88
+        },
+        {
+          "user": "alice",
+          "text": "got it and once I have the process ID, how do I kill it?",
+          "transcribeMs": 96
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "overlap",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 12947,
+          "heard": "[Alice] I think we should just use CSQLite for the prototype. It's zero setup and fast enough.",
+          "reply": "Yeah, SQLite's fine for a prototype — you're not giving up much until you need real concurrent writes. Just don't build anything on top of it that assumes it's trivial to swap later, like raw SQL scattered through the app instead of a thin data layer.",
+          "spoken": [
+            "Yeah, SQLite's fine for a prototype — you're not giving up much until you need real concurrent writes.",
+            "Just don't build anything on top of it that assumes it's trivial to swap later, like raw SQL scattered through the app instead of a thin data layer."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 6110,
+          "doneMs": 6352
+        },
+        {
+          "turnId": "t2",
+          "at": 19450,
+          "heard": "[Bob] No, if we need full text search later, we might regret not starting with postgers.",
+          "reply": "Honestly FTS5 covers full text search pretty well — it's built into SQLite, has tokenization and ranking. I wouldn't pick Postgres for that alone. The thing that actually makes you regret it is concurrent writes or needing PostGIS, and that's not a prototype concern.",
+          "spoken": [
+            "Honestly FTS5 covers full text search pretty well — it's built into SQLite, has tokenization and ranking.",
+            "I wouldn't pick Postgres for that alone. The thing that actually makes you regret it is concurrent writes or needing PostGIS, and that's not a prototype concern."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 788,
+          "doneMs": 1003
+        },
+        {
+          "turnId": "t3",
+          "at": 20951,
+          "heard": "[Charlie] Hold on, you two talked at the same time. Tableau, does SQL Lite even have decent full text search?",
+          "reply": "Yeah, it's genuinely good — FTS5 is built into SQLite, does BM25 ranking and prefix matching, and it's plenty for a prototype. The one gap is stemming and fuzzy matching, since you have to bring your own tokenizer for that. But that's a \"we shipped and users complained\" problem, not a prototype problem.",
+          "spoken": [
+            "Yeah, it's genuinely good — FTS5 is built into SQLite, does BM25 ranking and prefix matching, and it's plenty for a prototype.",
+            "The one gap is stemming and fuzzy matching, since you have to bring your own tokenizer for that. But that's a \"we shipped and users complained\" problem, not a prototype problem."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 542,
+          "doneMs": 758
+        }
+      ],
+      "responseMs": [
+        5290
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "I think we should just use CSQLite for the prototype. It's zero setup and fast enough.",
+          "transcribeMs": 152
+        },
+        {
+          "user": "bob",
+          "text": "No, if we need full text search later, we might regret not starting with postgers.",
+          "transcribeMs": 112
+        },
+        {
+          "user": "charlie",
+          "text": "Hold on, you two talked at the same time. Tableau, does SQL Lite even have decent full text search?",
+          "transcribeMs": 200
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "monologue",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 28824,
+          "heard": "[Alice] So I've been chasing this weird bug all afternoon where the dashboard shows yesterday's numbers right after you log in, even though the database definitely has today's rows. If you hit refresh, once it fixes itself, and it never happens in incognito mode. I cleared local storage and it still did it, which makes me think it's not my front end state. Does that sound more like a browser cache header issue or a service worker?",
+          "reply": "Honestly that pattern — incognito clean, refresh fixes it — points at cached HTTP responses more than app state, and clearing local storage wouldn't touch either one. Two quick checks: open devtools and look at the Size column on that dashboard request, if it says \"disk cache\" it's your Cache-Control headers, and run `navigator.serviceWorker.getRegistrations()` in the console, anything non-empty means a service worker is in the mix. The fact that a normal refresh fixes it leans toward headers, since a service worker usually keeps handing you the stale copy.",
+          "spoken": [
+            "Honestly that pattern — incognito clean, refresh fixes it — points at cached HTTP responses more than app state, and clearing local storage wouldn't touch either one.",
+            "Two quick checks: open devtools and look at the Size column on that dashboard request, if it says \"disk cache\" it's your Cache-Control headers, and run in the console, anything non-empty means a",
+            "service worker is in the mix. The fact that a normal refresh fixes it leans toward headers, since a service worker usually keeps handing you the stale copy."
+          ],
+          "chat": [
+            "`navigator.serviceWorker.getRegistrations()`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 2279,
+          "doneMs": 2777
+        }
+      ],
+      "responseMs": [
+        6351
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`navigator.serviceWorker.getRegistrations()`"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "So I've been chasing this weird bug all afternoon where the dashboard shows yesterday's numbers right after you log in, even though the database definitely has today's rows. If you hit refresh, once it fixes itself, and it never happens in incognito mode. I cleared local storage and it still did it, which makes me think it's not my front end state. Does that sound more like a browser cache header issue or a service worker?",
+          "transcribeMs": 601
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "banter",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 12109,
+          "heard": "[Alice] I just spent two hours debugging a bug that turned out to be a missing comma in a config file.",
+          "reply": "Ugh, the classic. Two hours for one character is brutal — glad you found it. Did anything come out of it, like a lint rule or a schema check that would've caught it?",
+          "spoken": [
+            "Ugh, the classic.",
+            "Two hours for one character is brutal — glad you found it. Did anything come out of it, like a lint rule or a schema check that would've caught it?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 669,
+          "doneMs": 871
+        },
+        {
+          "turnId": "t2",
+          "at": 16791,
+          "heard": "[Bob] Classic, still better than last week when you were editing the wrong repo for an hour.",
+          "reply": "Ouch. Two hours of debugging beats an hour of debugging code that isn't even running, though. Small win.",
+          "spoken": [
+            "Ouch. Two hours of debugging beats an hour of debugging code that isn't even running, though.",
+            "Small win."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 507,
+          "doneMs": 635
+        },
+        {
+          "turnId": "t3",
+          "at": 20525,
+          "heard": "[Alice] Hey Tilot. Back me up here. That happens to everyone, right?",
+          "reply": "Honestly? Everyone. Config files are the one place a single character decides everything, and there's no error line pointing at it. I'd say the debugging took two hours because the bug took two hours to find, not because you did anything wrong.",
+          "spoken": [
+            "Honestly? Everyone.",
+            "Config files are the one place a single character decides everything, and there's no error line pointing at it. I'd say the debugging took two hours because the bug took two hours to find, not because you did anything wrong."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 539,
+          "doneMs": 743
+        }
+      ],
+      "responseMs": [
+        512,
+        511,
+        6332
+      ],
+      "interruptions": [],
+      "bargeIns": [
+        {
+          "at": 17185,
+          "user": "alice",
+          "stopMs": 306,
+          "measuredStopMs": 345
+        }
+      ],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "I just spent two hours debugging a bug that turned out to be a missing comma in a config file.",
+          "transcribeMs": 144
+        },
+        {
+          "user": "bob",
+          "text": "Classic, still better than last week when you were editing the wrong repo for an hour.",
+          "transcribeMs": 128
+        },
+        {
+          "user": "alice",
+          "text": "Hey Tilot. Back me up here. That happens to everyone, right?",
+          "transcribeMs": 100
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "correction",
+      "split": "dev",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 4671,
+          "heard": "[Alice] How do I reverse a list in Python?",
+          "reply": "Use the slice for a new list, or call reverse if you want it in place.\n\n```python\nnums = [1, 2, 3]\nnew = nums[::-1]\nnums.reverse()\n```\n\nI put that in the chat.",
+          "spoken": [
+            "Use the slice for a new list, or call reverse if you want it in place.",
+            "I put that in the chat."
+          ],
+          "chat": [
+            "```python\nnums = [1, 2, 3]\nnew = nums[::-1]\nnums.reverse()\n```"
+          ],
+          "quiet": false,
+          "firstTokenMs": 863,
+          "doneMs": 1094
+        },
+        {
+          "turnId": "t2",
+          "at": 15869,
+          "heard": "[Alice] No, I meant in place without making a copy.",
+          "reply": "That's what `reverse()` does — `nums.reverse()` flips it in place, no copy. The `[::-1]` slice was the one that made a new list.",
+          "spoken": [
+            "That's what does — flips it in place, no copy.",
+            "The slice was the one that made a new list."
+          ],
+          "chat": [
+            "`reverse()`\n`nums.reverse()`",
+            "`[::-1]`"
+          ],
+          "quiet": false,
+          "firstTokenMs": 435,
+          "doneMs": 535
+        }
+      ],
+      "responseMs": [
+        2751,
+        1931
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "```python\nnums = [1, 2, 3]\nnew = nums[::-1]\nnums.reverse()\n```",
+        "`reverse()`\n`nums.reverse()`",
+        "`[::-1]`"
+      ],
+      "utterances": [
+        {
+          "user": "alice",
+          "text": "How do I reverse a list in Python?",
+          "transcribeMs": 65
+        },
+        {
+          "user": "alice",
+          "text": "No, I meant in place without making a copy.",
+          "transcribeMs": 83
+        }
+      ],
+      "quietTurns": 0
+    }
+  ]
+}

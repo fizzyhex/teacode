@@ -1,0 +1,233 @@
+{
+  "knobs": {
+    "vadThreshold": 0.5,
+    "vadMinSilenceMs": 400,
+    "vadMinSpeechMs": 160,
+    "vadMaxSpeechMs": 20000,
+    "packetGapMs": 60,
+    "replyDelayMs": 600,
+    "minTurnGapMs": 1500,
+    "minWordsForTurn": 2,
+    "speakAfterSilenceMs": 300,
+    "staleReplyMs": 20000,
+    "firstChunkMinChars": 12,
+    "chunkTargetChars": 160,
+    "chunkMaxChars": 240,
+    "interChunkGapMs": 0,
+    "bargeInMinSpeechMs": 180,
+    "bargeInCooldownMs": 1000
+  },
+  "reports": [
+    {
+      "scenario": "heldout-chat",
+      "split": "heldout",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 3647,
+          "heard": "[Maya] Did you end up watching that sci fi movie over the weekend?",
+          "reply": "Nah, I don't really watch things — but I've read enough about it to have opinions. Which one is it?",
+          "spoken": [
+            "Nah, I don't really watch things — but I've read enough about it to have opinions.",
+            "Which one is it?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1034,
+          "doneMs": 1124
+        },
+        {
+          "turnId": "t2",
+          "at": 5321,
+          "heard": "[Sam] Yeah, Saturday night.",
+          "reply": "Saturday night's not a title, Sam. You still haven't told me what it is.",
+          "spoken": [
+            "Saturday night's not a title, Sam.",
+            "You still haven't told me what it is."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 777,
+          "doneMs": 863
+        },
+        {
+          "turnId": "t3",
+          "at": 8105,
+          "heard": "[Sam] The first half was great. The ending dragged a bit though.",
+          "reply": "That's usually how it goes — the third act always runs long because someone's scared to cut. Did the ending at least land the thing it was building toward?",
+          "spoken": [
+            "That's usually how it goes — the third act always runs long because someone's scared to cut.",
+            "Did the ending at least land the thing it was building toward?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 625,
+          "doneMs": 771
+        },
+        {
+          "turnId": "t4",
+          "at": 19682,
+          "heard": "[Maya] That's what everyone keeps saying. Also, did your sister finish moving into her new place?\n[Sam] Mostly, she just has a pile of boxes left in the living room.",
+          "reply": "Boxes in the living room is basically a tradition — that pile usually turns into furniture in about three weeks. And Maya, you still owe me a movie title.",
+          "spoken": [
+            "Boxes in the living room is basically a tradition —",
+            "that pile usually turns into furniture in about three weeks. And Maya, you still owe me a movie title."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1144,
+          "doneMs": 1282
+        }
+      ],
+      "responseMs": [
+        402,
+        401,
+        2864
+      ],
+      "interruptions": [],
+      "bargeIns": [
+        {
+          "at": 11365,
+          "user": "maya",
+          "stopMs": 180,
+          "measuredStopMs": 223
+        },
+        {
+          "at": 15986,
+          "user": "sam",
+          "stopMs": 197,
+          "measuredStopMs": 214
+        }
+      ],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "maya",
+          "text": "Did you end up watching that sci fi movie over the weekend?",
+          "transcribeMs": 73
+        },
+        {
+          "user": "sam",
+          "text": "Yeah, Saturday night.",
+          "transcribeMs": 49
+        },
+        {
+          "user": "sam",
+          "text": "The first half was great. The ending dragged a bit though.",
+          "transcribeMs": 73
+        },
+        {
+          "user": "maya",
+          "text": "That's what everyone keeps saying. Also, did your sister finish moving into her new place?",
+          "transcribeMs": 133
+        },
+        {
+          "user": "sam",
+          "text": "Mostly, she just has a pile of boxes left in the living room.",
+          "transcribeMs": 100
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "heldout-command",
+      "split": "heldout",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 7044,
+          "heard": "[Sam] Hey, what's the git command to undo my last commit without losing my edits? And can you drop a link to the Git reset docs?",
+          "reply": "Use `git reset --soft HEAD~1`. That undoes the commit but leaves your changes staged, and nothing is lost. If you want them unstaged instead, drop the soft flag and it becomes a mixed reset.\n\nDocs link is in the chat.\n\n```bash\ngit reset --soft HEAD~1\n```\n\nhttps://git-scm.com/docs/git-reset",
+          "spoken": [
+            "Use.",
+            "That undoes the commit but leaves your changes staged, and nothing is lost. If you want them unstaged instead, drop the soft flag and it becomes a mixed reset.",
+            "Docs link is in the chat."
+          ],
+          "chat": [
+            "`git reset --soft HEAD~1`",
+            "```bash\ngit reset --soft HEAD~1\n```\n<https://git-scm.com/docs/git-reset>"
+          ],
+          "quiet": false,
+          "firstTokenMs": 689,
+          "doneMs": 985
+        }
+      ],
+      "responseMs": [
+        1600
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`git reset --soft HEAD~1`",
+        "```bash\ngit reset --soft HEAD~1\n```\n<https://git-scm.com/docs/git-reset>"
+      ],
+      "utterances": [
+        {
+          "user": "sam",
+          "text": "Hey, what's the git command to undo my last commit without losing my edits? And can you drop a link to the Git reset docs?",
+          "transcribeMs": 168
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "heldout-correction",
+      "split": "heldout",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 3800,
+          "heard": "[Maya] Quick one. What's the default port for postgres?",
+          "reply": "Five four three two, that's the default.",
+          "spoken": [
+            "Five four three two, that's the default."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 575,
+          "doneMs": 608
+        },
+        {
+          "turnId": "t2",
+          "at": 11264,
+          "heard": "[Maya] Oh, sorry, no, I meant redis, not postgris.",
+          "reply": "Six three seven nine. That's the Redis default.",
+          "spoken": [
+            "Six three seven nine.",
+            "That's the Redis default."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 521,
+          "doneMs": 566
+        }
+      ],
+      "responseMs": [
+        1960,
+        1740
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "maya",
+          "text": "Quick one. What's the default port for postgres?",
+          "transcribeMs": 82
+        },
+        {
+          "user": "maya",
+          "text": "Oh, sorry, no, I meant redis, not postgris.",
+          "transcribeMs": 87
+        }
+      ],
+      "quietTurns": 0
+    }
+  ]
+}

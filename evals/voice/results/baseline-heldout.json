@@ -1,0 +1,249 @@
+{
+  "knobs": {
+    "vadThreshold": 0.5,
+    "vadMinSilenceMs": 450,
+    "vadMinSpeechMs": 200,
+    "vadMaxSpeechMs": 20000,
+    "packetGapMs": 60,
+    "replyDelayMs": 250,
+    "minTurnGapMs": 1500,
+    "minWordsForTurn": 2,
+    "speakAfterSilenceMs": 500,
+    "staleReplyMs": 20000,
+    "firstChunkMinChars": 12,
+    "chunkTargetChars": 160,
+    "chunkMaxChars": 240,
+    "interChunkGapMs": 0,
+    "bargeInMinSpeechMs": 300,
+    "bargeInCooldownMs": 1000
+  },
+  "reports": [
+    {
+      "scenario": "heldout-chat",
+      "split": "heldout",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 9027,
+          "heard": "[Maya] Did you end up watching that sci fi movie over the weekend?",
+          "reply": "I don't actually watch anything, so no — you'd be the one to tell me. Did you end up seeing it?",
+          "spoken": [
+            "I don't actually watch anything, so no — you'd be the one to tell me.",
+            "Did you end up seeing it?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 874,
+          "doneMs": 990
+        },
+        {
+          "turnId": "t2",
+          "at": 10674,
+          "heard": "[Sam] Yeah, Saturday night.",
+          "reply": "How'd you find it? I'm guessing it was one of the ones everyone's been talking about.",
+          "spoken": [
+            "How'd you find it?",
+            "I'm guessing it was one of the ones everyone's been talking about."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 240,
+          "doneMs": 330
+        },
+        {
+          "turnId": "t3",
+          "at": 13478,
+          "heard": "[Sam] The first half was great. The ending dragged a bit though.",
+          "reply": "Sounds like a pretty common complaint with those — big setup, then a rushed third act. Was the ending worth the wait, or just slow?",
+          "spoken": [
+            "Sounds like a pretty common complaint with those — big setup, then a rushed third act.",
+            "Was the ending worth the wait, or just slow?"
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 432,
+          "doneMs": 575
+        },
+        {
+          "turnId": "t4",
+          "at": 21375,
+          "heard": "[Maya] That's what everyone keeps saying. Also, did your sister finish moving into her new place?",
+          "reply": "I don't have a sister, so that's news to me. But the dragging ending is exactly what people keep describing — strong setup, then the last act runs out of steam.",
+          "spoken": [
+            "I don't have a sister, so that's news to me.",
+            "But the dragging ending is exactly what people keep describing — strong setup, then the last act runs out of steam."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 1718,
+          "doneMs": 1879
+        },
+        {
+          "turnId": "t5",
+          "at": 25089,
+          "heard": "[Sam] Mostly, she just has a pile of boxes left in the living room.",
+          "reply": "Classic. Piles of boxes are basically a stage of moving, not a failure to finish it.",
+          "spoken": [
+            "Classic. Piles of boxes are basically a stage of moving, not a failure to finish it."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 431,
+          "doneMs": 521
+        }
+      ],
+      "responseMs": [
+        514,
+        511,
+        507
+      ],
+      "interruptions": [
+        {
+          "at": 21305,
+          "user": "sam"
+        }
+      ],
+      "bargeIns": [
+        {
+          "at": 16967,
+          "user": "maya",
+          "stopMs": 311,
+          "measuredStopMs": 389
+        },
+        {
+          "at": 21566,
+          "user": "sam",
+          "stopMs": 304,
+          "measuredStopMs": 363
+        }
+      ],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "maya",
+          "text": "Did you end up watching that sci fi movie over the weekend?",
+          "transcribeMs": 79
+        },
+        {
+          "user": "sam",
+          "text": "Yeah, Saturday night.",
+          "transcribeMs": 61
+        },
+        {
+          "user": "sam",
+          "text": "The first half was great. The ending dragged a bit though.",
+          "transcribeMs": 74
+        },
+        {
+          "user": "maya",
+          "text": "That's what everyone keeps saying. Also, did your sister finish moving into her new place?",
+          "transcribeMs": 129
+        },
+        {
+          "user": "sam",
+          "text": "Mostly, she just has a pile of boxes left in the living room.",
+          "transcribeMs": 119
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "heldout-command",
+      "split": "heldout",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 9578,
+          "heard": "[Sam] Hey, what's the git command to undo my last commit without losing my edits? And can you drop a link to the Git reset docs?",
+          "reply": "Use `git reset --soft HEAD~1` — that undoes the commit but keeps your changes staged. Add `--mixed` if you want them unstaged instead.\n\nDocs are here: [git-reset documentation](https://git-scm.com/docs/git-reset)",
+          "spoken": [
+            "Use — that undoes the commit but keeps your changes staged.",
+            "Add if you want them unstaged instead. Docs are here: git-reset documentation"
+          ],
+          "chat": [
+            "`git reset --soft HEAD~1`",
+            "`--mixed`\n[git-reset documentation](<https://git-scm.com/docs/git-reset>)"
+          ],
+          "quiet": false,
+          "firstTokenMs": 791,
+          "doneMs": 1043
+        }
+      ],
+      "responseMs": [
+        2487
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [
+        "`git reset --soft HEAD~1`",
+        "`--mixed`\n[git-reset documentation](<https://git-scm.com/docs/git-reset>)"
+      ],
+      "utterances": [
+        {
+          "user": "sam",
+          "text": "Hey, what's the git command to undo my last commit without losing my edits? And can you drop a link to the Git reset docs?",
+          "transcribeMs": 189
+        }
+      ],
+      "quietTurns": 0
+    },
+    {
+      "scenario": "heldout-correction",
+      "split": "heldout",
+      "engines": "real",
+      "model": "qwen4-35b-a3b-gsq-rco-iq3xxs-uncensored (medium)",
+      "turns": [
+        {
+          "turnId": "t1",
+          "at": 5973,
+          "heard": "[Maya] Quick one, what's the default port for postgres?",
+          "reply": "Five four three two — fifty four thirty-two.",
+          "spoken": [
+            "Five four three two — fifty four thirty-two."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 705,
+          "doneMs": 805
+        },
+        {
+          "turnId": "t2",
+          "at": 14155,
+          "heard": "[Maya] Oh, sorry, no, I meant readis, not postcurris.",
+          "reply": "No worries — Redis is six three seven nine.",
+          "spoken": [
+            "No worries — Redis is six three seven nine."
+          ],
+          "chat": [],
+          "quiet": false,
+          "firstTokenMs": 709,
+          "doneMs": 769
+        }
+      ],
+      "responseMs": [
+        2252,
+        2508
+      ],
+      "interruptions": [],
+      "bargeIns": [],
+      "chat": [],
+      "utterances": [
+        {
+          "user": "maya",
+          "text": "Quick one, what's the default port for postgres?",
+          "transcribeMs": 89
+        },
+        {
+          "user": "maya",
+          "text": "Oh, sorry, no, I meant readis, not postcurris.",
+          "transcribeMs": 91
+        }
+      ],
+      "quietTurns": 0
+    }
+  ]
+}
