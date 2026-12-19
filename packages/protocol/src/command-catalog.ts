@@ -392,7 +392,18 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     level: "view",
     surfaces: ["discord"],
     anywhere: true,
-    options: [{ name: "comment", description: "A line to go with it", type: "string", maxLength: 1000 }],
+    options: [
+      { name: "comment", description: "A line to go with it", type: "string", maxLength: 1000 },
+      {
+        name: "style",
+        description: "How it's shown: tucked in a collapsible, or behind a View Response button",
+        type: "string",
+        choices: [
+          { name: "collapsible", value: "collapsible" },
+          { name: "button", value: "button" },
+        ],
+      },
+    ],
   },
   { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message", anywhere: true },
   { name: "Share", description: "Copy this answer, to /paste it elsewhere", level: "view", surfaces: ["discord"], kind: "message" },

@@ -35,7 +35,7 @@ import {
 import type { EmojiSet } from "../emoji/sync.ts";
 import { prepareRendered, renderAnswer, withoutAttachment, type PreparedMessage } from "../answer.ts";
 import { catalogKey } from "../glyphs.ts";
-import { actionRow, componentChars, componentCost, LIMITS, textDisplay } from "../render/components.ts";
+import { actionRow, collapsible, componentChars, componentCost, LIMITS, textDisplay } from "../render/components.ts";
 import { IS_COMPONENTS_V2 } from "../render/markdown-v2.ts";
 import { escapeText } from "../render/inline.ts";
 import { asPlain, messageBody } from "../render/plain.ts";
@@ -73,6 +73,9 @@ export interface ShareDeps {
 
 const cost = (cs: APIMessageTopLevelComponent[]) => cs.reduce((n, c) => n + componentCost(c), 0);
 const chars = (cs: APIMessageTopLevelComponent[]) => cs.reduce((n, c) => n + componentChars(c), 0);
+/** How `/paste` shows the response, when asked: in a collapsed section, or behind View Response alone. */
+export type PasteStyle = "collapsible" | "button";
+
 const fits = (cs: APIMessageTopLevelComponent[]) => cost(cs) <= LIMITS.components && chars(cs) <= LIMITS.text;
 
 export class ShareCommands {
@@ -170,8 +173,11 @@ export class ShareCommands {
     return out;
   }
 
-  /** `/paste [comment]`: the clipboard's response, here. */
-  async paste(where: Where, comment: string | undefined, r: Responder): Promise<void> {
+  /**
+   * `/paste [comment] [style]`: the clipboard's response, here. With no style it's whole when it fits, else a
+   * preview and View Response; `collapsible` tucks it in a collapsed section, `button` shows only View Response.
+   */
+  async paste(where: Where, comment: string | undefined, r: Responder, style?: PasteStyle): Promise<void> {
     const store = this.deps.host.store;
     const clip = store.clipboard(where.user.id);
     if (!clip || this.now - clip.createdAt > CLIPBOARD_TTL_MS) {
@@ -186,7 +192,7 @@ export class ShareCommands {
       ...(comment ? [textDisplay(comment.length > 1000 ? `${comment.slice(0, 999)}…` : comment)] : []),
     ];
     const rendered = await this.render(clip.sessionId, md, 1);
-    let own = rendered.pages.length === 1 && !rendered.overflow ? keepWithin(rendered.pages[0]!) : null;
+    let own = !style && rendered.pages.length === 1 && !rendered.overflow ? keepWithin(rendered.pages[0]!) : null;
     // The files the turn posted beside its answer, where the answer is.
     // (Shared from a message of the turn's files: that message's channel.)
     const answerChannel = clip.turnId ? (store.message(clip.messageId)?.channelId ?? store.turnFileMessage(clip.messageId)?.channelId) : undefined;
@@ -214,6 +220,28 @@ export class ShareCommands {
     if (whole && own) {
       components = whole;
       files = [...own.files, ...extra.files];
+    } else if (style === "collapsible") {
+      // The first page inside a collapsed section; whatever doesn't fit goes along as response.md, inside it too.
+      const page = rendered.pages[0] ? keepWithin(rendered.pages[0]) : { components: [], files: [] };
+      let inside = [...page.components];
+      files = [...page.files];
+      const whole = rendered.pages.length === 1 && !rendered.overflow;
+      const asFile: APIMessageTopLevelComponent = { type: ComponentType.File, file: { url: "attachment://response.md" } };
+      const build = (cs: APIMessageTopLevelComponent[], withFile: boolean) => [
+        ...head,
+        collapsible("Response", withFile ? [...cs, asFile] : cs),
+      ];
+      let withFile = !whole;
+      while (inside.length > 0 && !fits(build(inside, withFile))) {
+        inside = inside.slice(0, -1);
+        withFile = true;
+      }
+      if (inside.length === 0 && !withFile) withFile = true;
+      if (withFile) files.push({ name: "response.md", data: new TextEncoder().encode(md), contentType: "text/markdown" });
+      // Drop pictures the trimmed section no longer shows.
+      const shown = JSON.stringify(inside);
+      files = files.filter((f) => f.name === "response.md" || shown.includes(`attachment://${f.name}`));
+      components = build(inside, withFile);
     } else {
       // A preview carries none of the answer's own pictures (View Response does): the turn's files may have all the room.
       if (posted.length && (extra.links.length > 0 || extra.files.length === 0)) extra = await carriedFor([]);
@@ -223,14 +251,14 @@ export class ShareCommands {
       ]);
       const preview: APIMessageTopLevelComponent[] = [];
       const tail = (cs: APIMessageTopLevelComponent[]) => [...withFiles(cs, extra), button];
-      for (const c of rendered.pages[0]?.components ?? []) {
+      for (const c of style === "button" ? [] : (rendered.pages[0]?.components ?? [])) {
         // Leading prose only, and only so much of it.
         if (c.type !== ComponentType.TextDisplay && preview.length > 0) break;
         const next = tail([...head, ...preview, c]);
         if (!fits(next) || (preview.length > 0 && chars([...preview, c]) > PREVIEW_CHARS)) break;
         preview.push(c);
       }
-      if (preview.length === 0) {
+      if (preview.length === 0 && style !== "button") {
         const first = rendered.pages[0]?.components.find((c) => c.type === ComponentType.TextDisplay);
         const text = first && first.type === ComponentType.TextDisplay ? first.content : "";
         if (text) preview.push(textDisplay(text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text));

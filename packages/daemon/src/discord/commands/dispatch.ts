@@ -238,7 +238,8 @@ export class DiscordCommands {
           return await this.share.share((i.data as APIMessageApplicationCommandInteractionData).target_id, where, r);
         }
         const p = parseOptions((i.data as APIChatInputApplicationCommandInteractionData).options);
-        return await this.share.paste(where, str(p, "comment"), r);
+        const style = str(p, "style");
+        return await this.share.paste(where, str(p, "comment"), r, style === "collapsible" || style === "button" ? style : undefined);
       }
       const speaker = this.host.access.speaker(where.user, where.guildId, where.member);
       if (i.type === InteractionType.ModalSubmit && this.fineTune.handles(i.data.custom_id)) {

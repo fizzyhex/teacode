@@ -37,8 +37,20 @@ async function answered(markdown: string): Promise<string> {
 
 const share = (messageId: string, user: { id: string } = OWNER, over: Record<string, any> = {}) =>
   h.interaction(2, { id: "cmd", name: "Share", type: 3, target_id: messageId, resolved: { messages: {} } }, { user, ...over });
-const paste = (comment?: string, over: Record<string, any> = {}) =>
-  h.interaction(2, { id: "cmd", name: "paste", type: 1, options: comment ? [{ name: "comment", type: 3, value: comment }] : [] }, over);
+const paste = (comment?: string, over: Record<string, any> = {}, style?: "collapsible" | "button") =>
+  h.interaction(
+    2,
+    {
+      id: "cmd",
+      name: "paste",
+      type: 1,
+      options: [
+        ...(comment ? [{ name: "comment", type: 3, value: comment }] : []),
+        ...(style ? [{ name: "style", type: 3, value: style }] : []),
+      ],
+    },
+    over,
+  );
 
 const longAnswer = (paragraphs: number) =>
   Array.from({ length: paragraphs }, (_, i) => `Paragraph ${i + 1}. ${"All work and no play makes a long answer. ".repeat(30)}`).join("\n\n");
@@ -109,6 +121,46 @@ describe("/paste", () => {
     expect(page2.type).toBe(7);
     expect(json(page2.data.components)).toContain("Paragraph 4.");
     expect(json(page2.data.components)).not.toContain("Paragraph 1.");
+  });
+
+  test("style collapsible: who shared it, then the answer in a collapsed section; too long, response.md goes inside", async () => {
+    await h.configured({ now: () => clock });
+    const answerId = await answered("Short and **sweet**.");
+    await h.callback(share(answerId));
+    const cb = await h.callback(paste("look", {}, "collapsible"));
+    expect(cb.data.flags).toBe(IS_COMPONENTS_V2);
+    const [shared, comment, section] = cb.data.components;
+    expect(shared).toMatchObject({ type: 10, content: `-# shared by <@${OWNER.id}>` });
+    expect(comment).toMatchObject({ type: 10, content: "look" });
+    expect(section.type).toBe(24);
+    expect(section.items[0].label).toBe("Response");
+    expect(section.items[0].expanded).toBeUndefined();
+    expect(json(section.items[0].components)).toContain("Short and **sweet**.");
+    expect(json(section)).not.toContain("response.md");
+
+    const longId = await answered(longAnswer(12));
+    await h.callback(share(longId));
+    const long = await h.callback(paste(undefined, {}, "collapsible"));
+    const box = long.data.components.find((c: any) => c.type === 24);
+    expect(json(box)).toContain("Paragraph 1.");
+    expect(json(box)).toContain("attachment://response.md");
+    expect(json(long.data.components)).not.toContain("View Response");
+  });
+
+  test("style button: only who shared it and View Response, even for a short answer", async () => {
+    await h.configured({ now: () => clock });
+    const answerId = await answered("Short and sweet.");
+    await h.callback(share(answerId));
+    const cb = await h.callback(paste("psst", {}, "button"));
+    const shown = json(cb.data.components) + (cb.data.content ?? "");
+    expect(shown).toContain(`-# shared by <@${OWNER.id}>`);
+    expect(shown).toContain("psst");
+    expect(shown).not.toContain("Short and sweet.");
+    expect(shown).toContain('"label":"View Response"');
+    const [view] = customIds(cb.data.components);
+    const opened = await h.callback(h.press(view!, GUEST));
+    expect(opened.data.flags).toBe(IS_COMPONENTS_V2 | EPHEMERAL);
+    expect(json(opened.data.components)).toContain("Short and sweet.");
   });
 
   test("past 3 pages View Response sends response.md", async () => {
