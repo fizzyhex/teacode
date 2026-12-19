@@ -3,6 +3,8 @@
 // (voice/rooms.ts does the rest).
 
 import type { APIChatInputApplicationCommandInteractionData } from "discord-api-types/v10";
+import narrateScript from "../voice/narrate.md" with { type: "text" };
+import { collapsible, IS_COMPONENTS_V2, textDisplay } from "../render/components.ts";
 import { displayName, type Speaker } from "../access.ts";
 import type { CommandHost } from "./host.ts";
 import type { ParsedOptions, Responder, Where } from "./interaction.ts";
@@ -66,5 +68,18 @@ export async function cloneCommand(
   const member = data.resolved?.members?.[userId];
   const name = displayName(user, member ?? null);
   const why = await voice.clone(where.guildId, userId, name, seconds);
-  await r.note(why ? `-# ${why}` : `-# Listening for ${seconds} seconds of ${name}'s speech; the call's chat shows how far it's got.`);
+  if (why) return void (await r.note(`-# ${why}`));
+  // Public, so the person being cloned sees it: a script to read aloud while it listens.
+  await r.reply({ flags: IS_COMPONENTS_V2, components: cloneMessage(name, seconds), allowed_mentions: { parse: [] } });
+}
+
+/** The script someone reads aloud while their voice is cloned (written for the purpose). */
+export const NARRATE_SCRIPT: string = narrateScript.trim();
+
+/** `/clone`'s reply: what it's listening for, and the script in a collapsible. */
+export function cloneMessage(name: string, seconds: number) {
+  return [
+    textDisplay(`Listening for ${seconds} seconds to ${name}'s voice. The call's chat shows how far it's got.`),
+    collapsible("Narrate this script", [textDisplay(NARRATE_SCRIPT)]),
+  ];
 }

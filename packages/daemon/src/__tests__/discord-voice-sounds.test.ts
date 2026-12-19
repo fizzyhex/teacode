@@ -4,6 +4,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cloneMessage, NARRATE_SCRIPT } from "../discord/commands/voice.ts";
+import { componentChars, LIMITS } from "../discord/render/components.ts";
 import { currentClone, findClone, forgetClone, listClones, pickVoice, saveClone } from "../discord/voice/clones.ts";
 import { voiceKnobs } from "../discord/voice/knobs.ts";
 import { FRAME_SAMPLES } from "../discord/voice/worker/engines.ts";
@@ -99,6 +101,15 @@ describe("the mouth with working sounds", () => {
     for (let i = 0; i < 8; i++) m.tick();
     expect(out.speaking).toEqual([true, false]);
     expect(out.silences).toBeGreaterThan(0);
+  });
+});
+
+describe("/clone's reply", () => {
+  test("the narrate script fits in one message even for the longest name and duration", () => {
+    expect(NARRATE_SCRIPT.startsWith("Alright, so yeah")).toBe(true);
+    const msg = cloneMessage("x".repeat(32), 120);
+    expect(msg.reduce((n, c) => n + componentChars(c), 0)).toBeLessThanOrEqual(LIMITS.text);
+    expect(JSON.stringify(msg)).toContain("Narrate this script");
   });
 });
 

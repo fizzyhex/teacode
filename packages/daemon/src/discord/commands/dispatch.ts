@@ -255,7 +255,8 @@ export class DiscordCommands {
       if (i.type === InteractionType.ModalSubmit) return await this.onForm(i, where, speaker, r);
       if (i.type !== InteractionType.ApplicationCommand) return;
       // /prompt and /thread answer at once with their public echo (or a form), Fine Tune with its form; the rest may take a while.
-      if (i.data.name !== "prompt" && i.data.name !== "thread" && i.data.name !== "Fine Tune") r.armDefer(true);
+      // /clone's reply is public (the script to read aloud), so a late one is deferred publicly.
+      if (i.data.name !== "prompt" && i.data.name !== "thread" && i.data.name !== "Fine Tune") r.armDefer(i.data.name !== "clone");
       await this.onCommand(i, where, speaker, r);
     } catch (err) {
       this.host.log(`discord: command failed: ${err instanceof Error ? err.message : String(err)}`);
