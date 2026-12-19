@@ -35,6 +35,8 @@ interface Speaker {
 }
 
 const RECENT_FRAMES = 15;
+/** The least time a transcription gets before it's given up on (it gets three times its audio's length otherwise). */
+const TRANSCRIBE_MIN_LIMIT_MS = 20_000;
 
 export class Hearing {
   private readonly speakers = new Map<string, Speaker>();
@@ -109,7 +111,10 @@ export class Hearing {
   private readonly progress = new Map<string, (got: number) => void>();
 
   forget(userId: string): void {
+    const s = this.speakers.get(userId);
     this.speakers.delete(userId);
+    // Gone mid-sentence: they've stopped talking, or the call would wait on them for good.
+    if (s?.speaking) this.events.speech(userId, "end", this.now());
   }
 
   close(): void {
@@ -167,11 +172,23 @@ export class Hearing {
     this.queue = this.queue.then(async () => {
       if (this.closed) return;
       const t0 = this.now();
+      // One that never finishes would hold up everything heard after it.
+      const limitMs = Math.max(TRANSCRIBE_MIN_LIMIT_MS, (samples.length / SPEECH_RATE) * 1000 * 3);
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const text = (await this.engines.asr.transcribe(samples)).trim();
+        const text = (
+          await Promise.race([
+            this.engines.asr.transcribe(samples),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`gave up after ${Math.round(limitMs / 1000)} s`)), limitMs);
+            }),
+          ])
+        ).trim();
         if (text && !this.closed) this.events.utterance({ userId, text, startedAt, endedAt, transcribeMs: this.now() - t0 });
       } catch (err) {
         this.events.log(`transcription failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        clearTimeout(timer);
       }
     });
   }

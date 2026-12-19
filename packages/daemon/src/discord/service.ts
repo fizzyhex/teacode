@@ -59,6 +59,7 @@ import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedTe
 import { processVoiceTransport } from "./voice/host.ts";
 import { voiceKnobs, type VoiceKnobs } from "./voice/knobs.ts";
 import { VoiceRooms, type CallMember } from "./voice/rooms.ts";
+import { voiceLogger } from "./voice/voice-log.ts";
 import { voiceAbility, voiceInit } from "./voice/setup.ts";
 import { OWN_VOICE, currentClone, findClone, forgetClone, listClones, pickVoice, saveClone } from "./voice/clones.ts";
 import { deleteVoice } from "./voice/elevenlabs.ts";
@@ -1333,6 +1334,7 @@ export class DiscordService {
   // --- voice calls ----------------------------------------------------------------
 
   private voiceRooms(running: () => Running): VoiceRooms {
+    const voiceLog = voiceLogger(this.opts.home, this.log);
     let knobs: VoiceKnobs = voiceKnobs(readSettings(this.opts.home).voice?.knobs);
     return new VoiceRooms({
       transport: () => processVoiceTransport(),
@@ -1378,7 +1380,7 @@ export class DiscordService {
           );
         }
       },
-      log: this.log,
+      log: voiceLog,
     });
   }
 

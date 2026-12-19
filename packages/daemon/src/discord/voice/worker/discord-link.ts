@@ -47,6 +47,8 @@ export class DiscordLink implements VoiceLink {
       // It hears the call (that's the point) and isn't muted.
       selfDeaf: false,
       selfMute: false,
+      // For the DAVE lines only (see onDebug): the rest is raw gateway traffic.
+      debug: true,
       adapterCreator: (methods) => {
         this.adapter = methods;
         return {
@@ -68,6 +70,7 @@ export class DiscordLink implements VoiceLink {
       else if (next.status === VoiceConnectionStatus.Destroyed) opts.status("destroyed");
     });
     c.on("error", (err) => opts.log(`voice connection: ${err.message}`));
+    c.on("debug", (m) => this.onDebug(m));
     c.receiver.speaking.on("start", (userId) => this.subscribe(userId));
   }
 
@@ -122,9 +125,29 @@ export class DiscordLink implements VoiceLink {
     this.encoder.delete();
   }
 
+  /**
+   * End-to-end encryption (DAVE) news for the voice log: transitions, epochs,
+   * failures. A run of packets that won't decrypt is the bot hearing nothing,
+   * so those are counted, and logged at 1, 10, 100... Raw gateway and state
+   * dumps never go in (they can carry the session's token).
+   */
+  private onDebug(message: string): void {
+    const at = message.indexOf("[DAVE] ");
+    if (at < 0) return;
+    const m = message.slice(at + 7);
+    if (m.startsWith("Failed to decrypt")) {
+      this.decryptFails++;
+      if (Number.isInteger(Math.log10(this.decryptFails))) this.opts.log(`DAVE: ${m} (${this.decryptFails} so far)`);
+      return;
+    }
+    this.opts.log(`DAVE: ${m}`);
+  }
+  private decryptFails = 0;
+
   private subscribe(userId: string): void {
     if (this.subscribed.has(userId)) return;
     this.subscribed.add(userId);
+    this.opts.log(`listening to ${userId}`);
     const stream = this.connection.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.Manual } });
     stream.on("data", (packet: Buffer) => {
       let dec = this.decoders.get(userId);
@@ -138,7 +161,13 @@ export class DiscordLink implements VoiceLink {
         // A packet that won't decode (lost, or a stray silence frame): skipped.
       }
     });
-    stream.on("end", () => this.subscribed.delete(userId));
-    stream.on("error", () => this.subscribed.delete(userId));
+    stream.on("end", () => {
+      this.opts.log(`${userId}'s audio ended`);
+      this.subscribed.delete(userId);
+    });
+    stream.on("error", (err) => {
+      this.opts.log(`${userId}'s audio failed: ${err.message}`);
+      this.subscribed.delete(userId);
+    });
   }
 }

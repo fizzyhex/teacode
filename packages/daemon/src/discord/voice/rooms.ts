@@ -148,7 +148,18 @@ export class VoiceRooms {
       state: "connecting",
       voice: null,
     };
-    room.floor = new VoiceFloor(() => this.host.knobs(), { turn: (lines) => void this.turn(room, lines) }, this.host.timers ?? realTimers);
+    room.floor = new VoiceFloor(
+      () => this.host.knobs(),
+      {
+        turn: (lines) => {
+          this.host.log(`voice: turn handed over (${lines.length} line(s))`);
+          void this.turn(room, lines);
+        },
+        stalled: (why) => this.host.log(`voice: floor freed itself: ${why}`),
+      },
+      this.host.timers ?? realTimers,
+    );
+    this.host.log(`voice: joining ${room.channelId} in ${room.guildId} (${room.mode})`);
     this.rooms.set(opts.guildId, room);
     await this.host.setSurface(room.sessionId, opts.mode === "talk" ? "voice" : "voice-text");
     this.send({ t: "join", guildId: room.guildId, channelId: room.channelId, userId: this.host.botUserId(), mode: room.mode });
@@ -168,6 +179,7 @@ export class VoiceRooms {
 
   async leave(guildId: string, why: "left" | "moved" | "gone" = "left", note?: string): Promise<boolean> {
     const room = this.rooms.get(guildId);
+    if (room) this.host.log(`voice: leaving ${room.channelId} (${why}${note ? `: ${note}` : ""})`);
     if (!room) return false;
     this.rooms.delete(guildId);
     room.ended = note ?? why;
@@ -456,13 +468,16 @@ export class VoiceRooms {
     if (!room) return;
     switch (msg.t) {
       case "status":
+        if (room.state !== msg.state) this.host.log(`voice: connection ${msg.state}${msg.error ? `: ${msg.error}` : ""}`);
         room.state = msg.state;
         if (msg.state === "destroyed" && this.rooms.get(room.guildId) === room) void this.leave(room.guildId, "gone", msg.error);
         return;
       case "speech":
         room.floor.speech(msg.userId, msg.state, msg.at);
+        if (msg.state === "end") this.host.log(`voice: ${msg.userId} stopped talking; ${room.floor.describe()}`);
         return;
       case "utterance":
+        this.host.log(`voice: heard ${msg.userId} (${msg.text.trim().length} chars)`);
         if (msg.text.trim()) room.floor.heard({ userId: msg.userId, text: msg.text.trim(), startedAt: msg.startedAt, endedAt: msg.endedAt });
         return;
       case "playing":

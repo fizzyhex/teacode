@@ -13,6 +13,8 @@ export const ELEVENLABS_API = "https://api.elevenlabs.io";
 /** Fast (about 200 ms to the first audio once warm) and takes audio tags ("[whisper]"). */
 export const ELEVENLABS_DEFAULT_MODEL = "eleven_v4_turbo";
 const PCM_RATE = 24_000;
+/** A stream that sends nothing for this long is given up on (a cold start can take five seconds). */
+const STALL_MS = 15_000;
 
 function api(): string {
   return process.env.TEACODE_ELEVENLABS_API ?? ELEVENLABS_API;
@@ -35,31 +37,57 @@ export function elevenLabsTts(opts: { apiKey: string; voiceId: string; modelId?:
   const doFetch = opts.fetch ?? fetch;
   return {
     sampleRate: PCM_RATE,
-    async synth(text, onAudio, signal) {
-      const res = await doFetch(`${api()}/v1/text-to-speech/${encodeURIComponent(opts.voiceId)}/stream?output_format=pcm_${PCM_RATE}`, {
-        method: "POST",
-        headers: { "xi-api-key": opts.apiKey, "content-type": "application/json", accept: "audio/pcm" },
-        body: JSON.stringify({ text, model_id: opts.modelId ?? ELEVENLABS_DEFAULT_MODEL }),
-        signal,
-      });
-      if (!res.ok || !res.body) throw await failure(res);
-      let carry: Uint8Array | null = null;
-      for await (const piece of res.body as unknown as AsyncIterable<Uint8Array>) {
-        if (signal.aborted) break;
-        let bytes = piece;
-        if (carry) {
-          bytes = new Uint8Array(carry.length + piece.length);
-          bytes.set(carry);
-          bytes.set(piece, carry.length);
-          carry = null;
+    async synth(text, onAudio, outer) {
+      // Its own signal, so a stalled stream can be cut without stopping the reply.
+      const ctl = new AbortController();
+      const stop = () => ctl.abort();
+      if (outer.aborted) ctl.abort();
+      outer.addEventListener("abort", stop, { once: true });
+      let stalled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wait = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          stalled = true;
+          ctl.abort();
+        }, STALL_MS);
+      };
+      const signal = ctl.signal;
+      wait();
+      try {
+        const res = await doFetch(`${api()}/v1/text-to-speech/${encodeURIComponent(opts.voiceId)}/stream?output_format=pcm_${PCM_RATE}`, {
+          method: "POST",
+          headers: { "xi-api-key": opts.apiKey, "content-type": "application/json", accept: "audio/pcm" },
+          body: JSON.stringify({ text, model_id: opts.modelId ?? ELEVENLABS_DEFAULT_MODEL }),
+          signal,
+        });
+        if (!res.ok || !res.body) throw await failure(res);
+        let carry: Uint8Array | null = null;
+        for await (const piece of res.body as unknown as AsyncIterable<Uint8Array>) {
+          if (signal.aborted) break;
+          let bytes = piece;
+          if (carry) {
+            bytes = new Uint8Array(carry.length + piece.length);
+            bytes.set(carry);
+            bytes.set(piece, carry.length);
+            carry = null;
+          }
+          const whole = bytes.length - (bytes.length % 2);
+          if (whole < bytes.length) carry = bytes.slice(whole);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, whole);
+          const out = new Float32Array(whole / 2);
+          for (let i = 0; i < out.length; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+          if (out.length) onAudio(out);
+          wait();
         }
-        const whole = bytes.length - (bytes.length % 2);
-        if (whole < bytes.length) carry = bytes.slice(whole);
-        const view = new DataView(bytes.buffer, bytes.byteOffset, whole);
-        const out = new Float32Array(whole / 2);
-        for (let i = 0; i < out.length; i++) out[i] = view.getInt16(i * 2, true) / 32768;
-        if (out.length) onAudio(out);
+      } catch (err) {
+        if (stalled) throw new Error(`ElevenLabs sent nothing for ${STALL_MS / 1000} s`);
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        outer.removeEventListener("abort", stop);
       }
+      if (stalled) throw new Error(`ElevenLabs sent nothing for ${STALL_MS / 1000} s`);
     },
   };
 }

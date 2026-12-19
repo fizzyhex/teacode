@@ -30,7 +30,12 @@ export const realTimers: FloorTimers = {
 export interface FloorActions {
   /** Give the agent a turn with these lines (said since its last one, in order). */
   turn(lines: HeardLine[]): void;
+  /** The floor freed itself: a turn it handed over never started. */
+  stalled?(why: string): void;
 }
+
+/** How long a handed-over turn may take to start before the floor stops waiting for it. */
+export const TURN_START_TIMEOUT_MS = 30_000;
 
 export class VoiceFloor {
   private pending: HeardLine[] = [];
@@ -39,6 +44,7 @@ export class VoiceFloor {
   private lastTurnAt = -Infinity;
   private lastSpeechEndAt = -Infinity;
   private timer: unknown = null;
+  private startWatch: unknown = null;
 
   constructor(
     private knobs: () => VoiceKnobs,
@@ -75,19 +81,32 @@ export class VoiceFloor {
 
   /** A turn runs in the session (ours, or one a typed message started). */
   turnStarted(): void {
+    this.unwatch();
     this.busy = true;
     this.lastTurnAt = this.timers.now();
     this.cancel();
   }
 
   turnEnded(): void {
+    this.unwatch();
     this.busy = false;
     this.schedule();
   }
 
   close(): void {
     this.cancel();
+    this.unwatch();
     this.pending = [];
+  }
+
+  /** Who the floor is waiting on, for the voice log. */
+  describe(): string {
+    return `${this.pending.length} line(s) waiting, ${this.busy ? "busy" : "free"}, ${this.talking.size} talking`;
+  }
+
+  private unwatch(): void {
+    if (this.startWatch !== null) this.timers.clear(this.startWatch);
+    this.startWatch = null;
   }
 
   private cancel(): void {
@@ -116,6 +135,15 @@ export class VoiceFloor {
     // Marked busy at once: the engine's turn.started comes a moment later.
     this.busy = true;
     this.lastTurnAt = this.timers.now();
+    // A turn that never starts (the message went nowhere) mustn't hold the floor for the rest of the call.
+    this.unwatch();
+    this.startWatch = this.timers.set(() => {
+      this.startWatch = null;
+      if (!this.busy) return;
+      this.busy = false;
+      this.actions.stalled?.(`a turn handed over ${TURN_START_TIMEOUT_MS / 1000} s ago never started`);
+      this.schedule();
+    }, TURN_START_TIMEOUT_MS);
     this.actions.turn(lines);
   }
 }
