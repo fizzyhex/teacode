@@ -10,7 +10,10 @@
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "types": ["bun"]
+    "types": ["bun"],
+    "paths": {
+      "@snazzah/davey": ["./packages/daemon/src/discord/voice/worker/davey-binding.cjs"]
+    }
   },
   "include": ["packages/**/*.ts", "scripts/**/*.ts", "evals/**/*.ts"]
 }

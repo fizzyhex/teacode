@@ -61,6 +61,9 @@ export interface BuildResult {
   pwaDir: string | null;
 }
 
+/** Packages @discordjs/voice (and prism-media) try at runtime and do without. */
+const VOICE_OPTIONAL_DEPS = ["@discordjs/opus", "node-opus", "ffmpeg-static", "sodium-native", "sodium", "libsodium-wrappers", "@stablelib/xchacha20poly1305", "@noble/ciphers"];
+
 /**
  * Compile the daemon for `target` (cross-compiling as needed). Needs the
  * source tree and bun, so a compiled daemon can't build: it can only reuse a
@@ -82,6 +85,8 @@ export async function buildDaemonBinary(opts: BuildOptions): Promise<BuildResult
     "--minify-syntax",
     "--minify-whitespace",
     `--outfile=${binary}`,
+    // @discordjs/voice's optional codecs and crypto: voice uses opusscript and node:crypto's AES-GCM.
+    ...VOICE_OPTIONAL_DEPS.map((d) => `--external=${d}`),
   ];
   if (opts.commit) args.push("--define", `TEACODE_BUILD_COMMIT=${JSON.stringify(opts.commit)}`);
   if (opts.target.startsWith("bun-windows")) {

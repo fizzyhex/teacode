@@ -21,6 +21,7 @@ import { writeSettings } from "./storage/settings.ts";
  *   sandbox install|status|uninstall [--json]
  *                                  the optional sandbox (sandbox-runtime) for Discord friends
  *   sandbox-worker                 a sandboxed session's host process (sandbox/worker-main.ts)
+ *   voice-worker                   Discord voice calls' audio process (discord/voice/worker/main.ts)
  *   mint-device --name <n>         add an owner device (kind "daemon"); prints JSON
  *                                  { token, deviceId, identity }
  *   available-to-devices on|off    keep the daemon served on the tailnet from startup
@@ -35,6 +36,7 @@ export const SUBCOMMANDS = [
   "tc",
   "run-script",
   "sandbox-worker",
+  "voice-worker",
   "sandbox",
   "mint-device",
   "available-to-devices",
@@ -54,6 +56,7 @@ With no subcommand, runs the daemon (TEACODE_PORT, TEACODE_HOME, TEACODE_PWA_DIR
   sandbox install|status|uninstall [--json]
                                  set up, check or remove the sandbox for Discord friends
   sandbox-worker                 host a sandboxed session (started by the daemon)
+  voice-worker                   run Discord voice calls' audio (started by the daemon)
   mint-device --name <name>      add an owner device for linking; prints {token, deviceId, identity}
   available-to-devices on|off    serve on the tailnet from startup
   serve-url                      print the tailnet URL this daemon is served at
@@ -100,6 +103,11 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
     case "sandbox": {
       const { runSandboxCommand } = await import("./sandbox/install.ts");
       process.exitCode = await runSandboxCommand(rest);
+      return true;
+    }
+    case "voice-worker": {
+      const { runVoiceWorker } = await import("./discord/voice/worker/main.ts");
+      await runVoiceWorker();
       return true;
     }
     case "sandbox-worker": {
