@@ -37,7 +37,7 @@ export const VOICE_MODELS: VoiceModelSpec[] = [
   {
     id: "parakeet-tdt-0.6b-v2-int8",
     kind: "asr",
-    label: "Parakeet TDT 0.6B (English, most accurate)",
+    label: "Parakeet TDT 0.6B (English, most accurate, slower)",
     mb: 482,
     url: `${RELEASES}/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2`,
     archive: true,
@@ -72,8 +72,14 @@ export const VOICE_MODELS: VoiceModelSpec[] = [
   },
 ];
 
-/** What "Install voice" fetches when the owner picks nothing else. */
-export const DEFAULT_VOICE_MODELS = { vad: "silero-vad", asr: "parakeet-tdt-0.6b-v2-int8", tts: "pocket-tts-int8" } as const;
+/**
+ * What "Install voice" fetches when the owner picks nothing else. On the test
+ * box's CPU (2 threads), Parakeet 110M transcribes an utterance in about a
+ * quarter of a second at 4.9% WER; the 0.6B is more accurate (3.4%) but takes
+ * about a second, which the agent's reply would wait on. Pocket is the only
+ * voice that starts in about a second and keeps ahead of playback there.
+ */
+export const DEFAULT_VOICE_MODELS = { vad: "silero-vad", asr: "parakeet-tdt-110m-int8", tts: "pocket-tts-int8" } as const;
 
 export function voiceModel(id: string): VoiceModelSpec | undefined {
   return VOICE_MODELS.find((m) => m.id === id);
