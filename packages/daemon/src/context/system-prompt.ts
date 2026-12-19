@@ -106,9 +106,9 @@ export function onDiscord(surface: SessionSurface | undefined): boolean {
 export const EMBEDDED_VOICE_GUIDE: string = voiceGuide;
 
 /** How a voice call reaches the agent, for both voice surfaces. */
-const VOICE_CALL_LINES = `You hear people through a speech recogniser. What they say reaches you as lines like \`[Name] what they said\`, a few at a time, when the conversation pauses. The recogniser can mishear words, names especially. Messages typed in the call's text chat reach you as ordinary messages.
+const VOICE_CALL_LINES = `You hear everyone in the call through a speech recogniser. What they say reaches you as lines like \`[Name] what they said\`, a few at a time, when the conversation pauses. The recogniser can mishear words, names especially (including yours). Messages typed in the call's text chat reach you as ordinary messages.
 
-Join in when you have something worth saying, whether or not anyone talks to you by name. When you have nothing to add, reply with just \`(quiet)\`: nothing is said or posted, and the conversation carries on.`;
+You're an AI participant in a group call, not the only person in the room. Most lines are people talking to each other about their own plans, stories, or reactions: when a remark isn't meant for you or doesn't need you, reply with just \`(quiet)\` so nothing is said or posted and their conversation flows. Speak up freely when you're addressed, when someone asks something you can help with, or when you have a genuinely useful or fun thought to add.`;
 
 /** The voice call section (talking): the guide, and what teacode does with the reply. */
 export const VOICE_SURFACE_PROMPT = `## Voice call
@@ -121,7 +121,7 @@ ${EMBEDDED_VOICE_GUIDE.trim()}
 
 Links, code blocks, tables and addresses are posted to the call's text chat for you instead of being read out. A link's words are still said, and so is \`inline code\` that reads as words.
 
-When someone talks over you, you stop, and you're told where you were cut off.`;
+When someone talks over you, you stop, and you're told where you were cut off. Remember: replying with just \`(quiet)\` is always an option and is usually right when people are chatting among themselves.`;
 
 /** The voice call section (listening only): replies go to the call's text chat. */
 export const VOICE_TEXT_SURFACE_PROMPT = `## Voice call
@@ -150,10 +150,14 @@ In short replies, each line you write is sent as its own Discord message, so bre
 /** The Discord surface prompt with the embedded writing guide. */
 export const DISCORD_SURFACE_PROMPT = discordSurfacePrompt(EMBEDDED_DISCORD_PROSE);
 
+/** The static base prompt without the visual-card / SMIL cheatsheet (not used in voice calls). */
+const VOICE_BASE_PROMPT = STATIC_SYSTEM_PROMPT_BASE.replace(/\n\n## Response Cheatsheet & Examples$/, "");
+
 /** The built-in loop's main-chat system prompt in a Discord voice call. */
 export function voiceSystemPrompt(surface: "voice" | "voice-text", memory = false): string {
+  const base = surface === "voice" ? VOICE_BASE_PROMPT : STATIC_SYSTEM_PROMPT;
   const section = surface === "voice" ? VOICE_SURFACE_PROMPT : `${DISCORD_SURFACE_PROMPT}\n\n${VOICE_TEXT_SURFACE_PROMPT}`;
-  return `${withMemoryText(asTeapilot(STATIC_SYSTEM_PROMPT), memory)}
+  return `${withMemoryText(asTeapilot(base), memory)}
 ${section}
 `;
 }

@@ -384,7 +384,7 @@ export class VoiceRooms {
         if (msg.state === "destroyed" && this.rooms.get(room.guildId) === room) void this.leave(room.guildId, "gone", msg.error);
         return;
       case "speech":
-        room.floor.speech(msg.userId, msg.state);
+        room.floor.speech(msg.userId, msg.state, msg.at);
         return;
       case "utterance":
         if (msg.text.trim()) room.floor.heard({ userId: msg.userId, text: msg.text.trim(), startedAt: msg.startedAt, endedAt: msg.endedAt });
@@ -444,8 +444,10 @@ function cloneText(c: NonNullable<Room["clone"]>, seconds: number, state: string
 
 /** Text that may still turn out to be just the quiet marker ("(quiet)" arrives a piece at a time). */
 function isQuietPrefix(text: string): boolean {
-  const t = text.trim();
-  return t.length < 24 && (isQuietReply(t) || /^[([]\s*[a-z ]*$/i.test(t));
+  const t = text.trim().replace(/^[`"'\s*]+|[`"'\s*]+$/g, "");
+  if (isQuietReply(t)) return true;
+  if (t.length < 24 && /^[([]\s*[a-z ]*$/i.test(t)) return true;
+  return t.length < 80 && /^[([]\s*(?:q\s+)?(quiet|silence|silent|stay|no reply|pass)\b[^)\]]*$/i.test(t);
 }
 
 /** What the agent is told when someone talks over it. */

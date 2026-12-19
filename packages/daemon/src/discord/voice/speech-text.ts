@@ -51,8 +51,9 @@ export class SpeechChunker {
         return out;
       }
       const k = this.knobs();
-      const min = this.emitted === 0 && out.length === 0 ? k.firstChunkMinChars : k.chunkTargetChars;
-      const at = cutPoint(rest, min, k.chunkMaxChars, final);
+      const first = this.emitted === 0 && out.length === 0;
+      const min = first ? k.firstChunkMinChars : k.chunkTargetChars;
+      const at = cutPoint(rest, min, k.chunkMaxChars, final, first);
       if (at <= 0) return out;
       out.push(rest.slice(0, at));
       this.emitted += at;
@@ -60,11 +61,12 @@ export class SpeechChunker {
   }
 }
 
-/** Where to cut `text` (0: not yet). Sentence ends past `min`; a comma or space past `max`; never inside a code fence. */
-export function cutPoint(text: string, min: number, max: number, final: boolean): number {
+/** Where to cut `text` (0: not yet). Sentence ends past `min`; on the first chunk, a natural clause break past ~36 chars starts speech sooner; a comma or space past `max`; never inside a code fence. */
+export function cutPoint(text: string, min: number, max: number, final: boolean, first = false): number {
   let inFence = false;
   let best = 0;
   let lastSoft = 0;
+  const firstClauseMin = Math.max(min, 36);
   for (let i = 0; i < text.length; i++) {
     if (text.startsWith("```", i) && (i === 0 || text[i - 1] === "\n")) {
       inFence = !inFence;
@@ -100,6 +102,9 @@ export function cutPoint(text: string, min: number, max: number, final: boolean)
       best = end;
       if (end >= min) return end;
       continue;
+    }
+    if (first && ",;:—".includes(ch) && !atEnd && /\s/.test(next!) && i + 2 >= firstClauseMin) {
+      return i + 2;
     }
     if ((ch === "," || ch === ";" || ch === ":" || ch === " ") && i >= max * 0.6) lastSoft = i + 1;
     if (i >= max && !inFence) return lastSoft || best || i + 1;
@@ -146,8 +151,13 @@ export function routeForVoice(markdown: string): RoutedChunk {
   text = text.replace(/<(https?:\/\/[^>]+)>/g, (_m, url: string) => ` ${out(`<${url}>`)} `);
   text = text.replace(URL_RE, (url) => ` ${out(`<${url}>`)} `);
   text = text.replace(EMAIL_RE, (email) => ` ${out(`\`${email}\``)} `);
-  // Inline code goes to the chat; when it reads as words ("bun test") it's said too.
-  text = text.replace(/`([^`\n]+)`/g, (m, code: string) => (/^[A-Za-z][A-Za-z0-9 '-]{0,29}$/.test(code) ? `${code}${out(m)}` : ` ${out(m)} `));
+  // Inline code goes to the chat; when it reads as words ("bun test") without CLI flags, or a simple function/method name ("reverse()", "my_list.reverse()"), say it cleanly too.
+  text = text.replace(/`([^`\n]+)`/g, (m, code: string) => {
+    if (/^[A-Za-z][A-Za-z0-9 '-]{0,29}$/.test(code) && !/\s-[A-Za-z-]/.test(code)) return `${code}${out(m)}`;
+    const fn = /^(?:[A-Za-z_][A-Za-z0-9_]*\.)?\.?([A-Za-z][A-Za-z0-9_]{0,24})\(\)$/.exec(code);
+    if (fn) return `${fn[1]}${out(m)}`;
+    return ` ${out(m)} `;
+  });
   text = text.replace(TOKEN_RE, (token) => ` ${out(`\`${token}\``)} `);
   const chat = [...text.matchAll(/[\u0000\u0002](\d+)\u0001/g)].map((m) => items[Number(m[1])]!);
   // "Run this:" before a block that went to the chat ends the sentence.
@@ -175,11 +185,16 @@ export function speakable(text: string): string {
       .replace(/\s&\s/g, " and ")
       .replace(/(\d)\s?%/g, "$1 percent")
       .replace(/\p{Extended_Pictographic}(‍\p{Extended_Pictographic}|️)*/gu, "")
+      .replace(/[\u2800-\u28FF]/g, "")
       .replace(/[*_`#|~]+/g, " ")
-      // Left behind where something went to the chat: "Here it is: ." and stray brackets.
+      // Left behind where something went to the chat: "Here it is: ." and stray brackets or leading dashes.
       .replace(/\(\s*\)|\[\s*\]/g, "")
       .replace(/\s+([,.;:!?])/g, "$1")
-      .replace(/([,;:])(?=\s*[.!?]|$)/g, "")
+      .replace(/:\s*,/g, ",")
+      .replace(/([,;:])(?:\s*\1)+/g, "$1")
+      .replace(/([,;:])(?=\s*[.!?])/g, "")
+      .replace(/:\s*$/g, "")
+      .replace(/^[\s—–:;-]+/, "")
       .replace(/\s+/g, " ")
       .trim()
   );
@@ -187,7 +202,8 @@ export function speakable(text: string): string {
 
 /** A reply that means the agent stays quiet: nothing, or the quiet marker the voice guide names. */
 export function isQuietReply(text: string): boolean {
-  const t = text.trim();
+  const t = text.trim().replace(/^[`"'\s*]+|[`"'\s*]+$/g, "");
   if (!t) return true;
-  return /^[\s.…-]*[([]?\s*(quiet|silence|silent|stay(s|ing)? quiet|no reply|pass)\s*[)\]]?[\s.…-]*$/i.test(t);
+  if (/^[\s.…-]*[([]?\s*(?:q\s+)?(quiet|silence|silent|stay(s|ing)? quiet|no reply|pass)\s*[)\]]?[\s.…-]*$/i.test(t)) return true;
+  return /^[([]\s*(?:q\s+)?(quiet|silence|silent|stay(s|ing)? quiet|no reply|pass)\b[^)\]]*[)\]][\s.…-]*$/i.test(t);
 }

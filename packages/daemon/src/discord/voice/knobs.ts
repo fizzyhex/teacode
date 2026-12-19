@@ -54,23 +54,23 @@ export interface VoiceKnobs {
 
 export const DEFAULT_VOICE_KNOBS: VoiceKnobs = {
   vadThreshold: 0.5,
-  vadMinSilenceMs: 450,
-  vadMinSpeechMs: 200,
+  vadMinSilenceMs: 400,
+  vadMinSpeechMs: 160,
   vadMaxSpeechMs: 20_000,
   packetGapMs: 60,
 
-  replyDelayMs: 250,
+  replyDelayMs: 600,
   minTurnGapMs: 1_500,
   minWordsForTurn: 2,
 
-  speakAfterSilenceMs: 500,
+  speakAfterSilenceMs: 300,
   staleReplyMs: 20_000,
   firstChunkMinChars: 12,
   chunkTargetChars: 160,
   chunkMaxChars: 240,
   interChunkGapMs: 0,
 
-  bargeInMinSpeechMs: 300,
+  bargeInMinSpeechMs: 180,
   bargeInCooldownMs: 1_000,
 };
 

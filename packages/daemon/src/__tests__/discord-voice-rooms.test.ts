@@ -79,6 +79,25 @@ describe("the floor", () => {
     timers.advance(DEFAULT_VOICE_KNOBS.minTurnGapMs);
     expect(turns.map((t) => t.map((l) => l.text))).toEqual([["yeah", "tell me more"]]);
   });
+
+  test("waits for a second speaker's transcription instead of firing immediately on an older pending line", () => {
+    const timers = manualTimers();
+    const turns: HeardLine[][] = [];
+    const floor = new VoiceFloor(() => DEFAULT_VOICE_KNOBS, { turn: (l) => turns.push(l) }, timers);
+    floor.speech("a", "start", 0);
+    floor.speech("a", "end", 0);
+    floor.heard(line("a", "first speaker line", 0));
+    floor.speech("b", "start", 300);
+    timers.advance(2000);
+    // B stops speaking at t=1600 (reported at t=2000 after VAD silence); B's ASR arrives 100ms later.
+    floor.speech("b", "end", 1600);
+    timers.advance(100);
+    expect(turns).toHaveLength(0);
+    floor.heard(line("b", "second speaker line", 1600));
+    timers.advance(DEFAULT_VOICE_KNOBS.replyDelayMs);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.map((l) => l.text)).toEqual(["first speaker line", "second speaker line"]);
+  });
 });
 
 describe("speech text", () => {
@@ -100,11 +119,27 @@ describe("speech text", () => {
 
   test("markdown comes out and symbols are said as words", () => {
     expect(speakable("**Two** things: 50% faster, e.g. on CPU & GPU.")).toBe("Two things: 50 percent faster, for example on CPU and GPU.");
+    expect(speakable("PowerShell equivalent:\n\n")).toBe("PowerShell equivalent");
+    expect(speakable("Easiest is slicing,, which copies.")).toBe("Easiest is slicing, which copies.");
+    expect(speakable("— the F forces it.")).toBe("the F forces it.");
   });
 
   test("the quiet marker", () => {
-    for (const q of ["(quiet)", "[quiet]", "", "  (Quiet).  "]) expect(isQuietReply(q)).toBe(true);
+    for (const q of ["(quiet)", "[quiet]", "`(quiet)`", "", "  (Quiet).  ", "(quiet — they are chatting)", "(q quiet — running gag)"]) {
+      expect(isQuietReply(q)).toBe(true);
+    }
     expect(isQuietReply("Quiet down, everyone, I have news.")).toBe(false);
+  });
+
+  test("first chunk cuts early on a clause break; simple method names stay speakable", () => {
+    const c = new SpeechChunker(knobs);
+    expect(c.push("TCP sets up a reliable connection first, ")).toEqual(["TCP sets up a reliable connection first, "]);
+    const r = routeForVoice("Use `my_list.reverse()` to flip it in place.");
+    expect(r.spoken).toBe("Use reverse to flip it in place.");
+    expect(r.chat).toEqual(["`my_list.reverse()`"]);
+    const flags = routeForVoice("Run `Stop-Process -Id 12345 -Force` in PowerShell.");
+    expect(flags.spoken).toBe("Run in PowerShell.");
+    expect(flags.chat).toEqual(["`Stop-Process -Id 12345 -Force`"]);
   });
 });
 

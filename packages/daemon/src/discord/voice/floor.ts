@@ -37,6 +37,7 @@ export class VoiceFloor {
   private readonly talking = new Set<string>();
   private busy = false;
   private lastTurnAt = -Infinity;
+  private lastSpeechEndAt = -Infinity;
   private timer: unknown = null;
 
   constructor(
@@ -50,12 +51,13 @@ export class VoiceFloor {
     return this.pending;
   }
 
-  speech(userId: string, state: "start" | "end"): void {
+  speech(userId: string, state: "start" | "end", at?: number): void {
     if (state === "start") {
       this.talking.add(userId);
       this.cancel();
     } else {
       this.talking.delete(userId);
+      this.lastSpeechEndAt = Math.max(this.lastSpeechEndAt, at ?? this.timers.now());
       this.schedule();
     }
   }
@@ -98,7 +100,7 @@ export class VoiceFloor {
     if (this.pending.length === 0 || this.busy || this.talking.size > 0) return;
     const k = this.knobs();
     const now = this.timers.now();
-    const lastEnd = Math.max(...this.pending.map((l) => l.endedAt));
+    const lastEnd = Math.max(this.lastSpeechEndAt, ...this.pending.map((l) => l.endedAt));
     const due = Math.max(lastEnd + k.replyDelayMs, this.lastTurnAt + k.minTurnGapMs);
     this.timer = this.timers.set(() => this.fire(), Math.max(0, due - now));
   }
