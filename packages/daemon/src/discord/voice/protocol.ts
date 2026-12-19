@@ -33,7 +33,7 @@ export interface VoiceModelFiles {
 export interface ElevenLabsVoice {
   apiKey: string;
   voiceId: string;
-  /** ElevenLabs model id; default eleven_flash_v2_5 (its lowest-latency model). */
+  /** ElevenLabs model id; default eleven_v4_turbo (fast, and takes audio tags). */
   modelId?: string;
 }
 

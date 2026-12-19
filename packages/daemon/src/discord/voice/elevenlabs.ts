@@ -10,8 +10,8 @@ import type { TtsEngine } from "./worker/engines.ts";
 import { wavFile } from "./worker/engines.ts";
 
 export const ELEVENLABS_API = "https://api.elevenlabs.io";
-/** Its lowest-latency model. */
-export const ELEVENLABS_DEFAULT_MODEL = "eleven_flash_v2_5";
+/** Fast (about 200 ms to the first audio once warm) and takes audio tags ("[whisper]"). */
+export const ELEVENLABS_DEFAULT_MODEL = "eleven_v4_turbo";
 const PCM_RATE = 24_000;
 
 function api(): string {

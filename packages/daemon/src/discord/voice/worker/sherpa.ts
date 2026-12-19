@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import type { VoiceKnobs } from "../knobs.ts";
 import { asrConfig, ttsConfig } from "../models.ts";
-import { readWav, SPEECH_RATE, type AsrEngine, type TtsEngine, type VadEngine, type VadStream } from "./engines.ts";
+import { readWav, SPEECH_RATE, withoutAudioTags, type AsrEngine, type TtsEngine, type VadEngine, type VadStream } from "./engines.ts";
 
 // sherpa-onnx-node has no types; these are the parts used.
 interface SherpaVad {
@@ -130,10 +130,11 @@ export async function sherpaTts(sherpa: Sherpa, modelDir: string, threads: numbe
   return {
     sampleRate: tts.sampleRate,
     synth(text, onAudio, signal) {
+      const said = withoutAudioTags(text);
       const run = queue.then(async () => {
-        if (signal.aborted) return;
+        if (signal.aborted || !said) return;
         await tts.generateAsync({
-          text,
+          text: said,
           sid: opts.speaker ?? 0,
           speed: opts.speed ?? 1,
           ...(generationConfig ? { generationConfig } : {}),

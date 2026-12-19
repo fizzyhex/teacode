@@ -11,6 +11,7 @@ import { DEFAULT_VOICE_KNOBS, voiceKnobs } from "../discord/voice/knobs.ts";
 import type { DaemonToVoice, VoiceToDaemon } from "../discord/voice/protocol.ts";
 import { cutOffNote, VoiceRooms, type CallMember } from "../discord/voice/rooms.ts";
 import { isQuietReply, routeForVoice, SpeechChunker, speakable } from "../discord/voice/speech-text.ts";
+import { withoutAudioTags } from "../discord/voice/worker/engines.ts";
 
 /** A clock and timers the test moves by hand. */
 function manualTimers(): FloorTimers & { advance(ms: number): void; t: number } {
@@ -287,5 +288,17 @@ describe("a call", () => {
     c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "Hello there, everyone in the call." } as DaemonEvent);
     c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
     expect(said(c.toWorker)).toEqual([]);
+  });
+});
+
+describe("audio tags", () => {
+  test("reach ElevenLabs as written", () => {
+    expect(routeForVoice("[whisper] it's half past four.").spoken).toBe("[whisper] it's half past four.");
+    expect(routeForVoice("[laughs] see [the docs](https://example.com)").spoken).toBe("[laughs] see the docs");
+  });
+  test("come out for a local voice", () => {
+    expect(withoutAudioTags("[whisper] it's half past four.")).toBe("it's half past four.");
+    expect(withoutAudioTags("well [sighs] fine")).toBe("well fine");
+    expect(withoutAudioTags("[whisper]")).toBe("");
   });
 });

@@ -30,6 +30,14 @@ export interface AsrEngine {
   transcribe(samples: Float32Array): Promise<string>;
 }
 
+/**
+ * Audio tags ("[whisper]", "[laughs]") are for ElevenLabs; a local voice
+ * would read them out, so they come out of what it's given.
+ */
+export function withoutAudioTags(text: string): string {
+  return text.replace(/\[[a-z][a-z' -]{0,30}\]/gi, " ").replace(/\s+/g, " ").trim();
+}
+
 export interface TtsEngine {
   /** The rate of the audio it makes. */
   readonly sampleRate: number;
