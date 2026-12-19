@@ -105,6 +105,11 @@ pub(super) struct DevicesUiState {
     pub pan: Option<(Instant, HashMap<String, (f32, f32)>)>,
     pub dependencies: Option<DeviceDependenciesInfo>,
     pub installing_dep: Option<String>,
+    /// This device's ElevenLabs key form (Discord voice calls) is open.
+    pub voice_key_open: bool,
+    pub voice_key_input: Entity<TextInput>,
+    /// A look at the voice downloads' progress is scheduled.
+    pub voice_poll_pending: bool,
 }
 
 impl DevicesUiState {
@@ -120,6 +125,7 @@ impl DevicesUiState {
         magic_client_secret_input: Entity<TextInput>,
         magic_reg_name_input: Entity<TextInput>,
         magic_reg_email_input: Entity<TextInput>,
+        voice_key_input: Entity<TextInput>,
     ) -> Self {
         Self {
             open: false,
@@ -150,6 +156,7 @@ impl DevicesUiState {
                 magic_images: None,
                 open_search_results: None,
                 sandbox_tools: None,
+                voice: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -178,6 +185,9 @@ impl DevicesUiState {
             pan: None,
             dependencies: None,
             installing_dep: None,
+            voice_key_open: false,
+            voice_key_input,
+            voice_poll_pending: false,
         }
     }
 }
@@ -1277,6 +1287,10 @@ impl TeaCodeApp {
             self.handle_remote_settings_response(tag, result, cx);
             return;
         }
+        if tag.starts_with("peer.dependencies.") {
+            self.handle_remote_dependencies_response(tag, result, cx);
+            return;
+        }
         match result {
             Ok(val) => match tag {
                 "devices.list" => {
@@ -1334,7 +1348,11 @@ impl TeaCodeApp {
                 }
                 "dependencies.status" => {
                     if let Ok(deps) = serde_json::from_value::<DeviceDependenciesInfo>(val) {
+                        let installing = deps.voice.as_ref().is_some_and(|v| v.state == "installing");
                         self.devices_ui.dependencies = Some(deps);
+                        if installing {
+                            self.poll_voice_install(cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -1342,7 +1360,11 @@ impl TeaCodeApp {
                     self.devices_ui.installing_dep = None;
                     if let Some(deps_val) = val.get("dependencies").cloned() {
                         if let Ok(deps) = serde_json::from_value::<DeviceDependenciesInfo>(deps_val) {
+                            let installing = deps.voice.as_ref().is_some_and(|v| v.state == "installing");
                             self.devices_ui.dependencies = Some(deps);
+                            if installing {
+                                self.poll_voice_install(cx);
+                            }
                         }
                     }
                     if let Some(msg) = val.get("output").and_then(|v| v.as_str()) {
@@ -1641,6 +1663,130 @@ impl TeaCodeApp {
             }
         };
 
+        // 3a. Discord voice calls: an opt-in download, here or on the linked device being
+        // configured (over the mesh). The ElevenLabs key is added on the device itself.
+        let voice_row: Option<AnyElement> = {
+            let (voice, pending, installing_here) = match (&selected_peer, &remote) {
+                (Some(_), Some(r)) => (r.dependencies.as_ref().and_then(|d| d.voice.clone()), r.installing, r.installing),
+                (Some(_), None) => (None, false, false),
+                (None, _) => (
+                    snap.dependencies.as_ref().and_then(|d| d.voice.clone()),
+                    snap.installing_dep.is_some(),
+                    snap.installing_dep.as_deref() == Some("voice"),
+                ),
+            };
+            voice.map(|voice| {
+                let has_key = shown_settings.as_ref().and_then(|s| s.voice.as_ref()).is_some_and(|v| v.has_eleven_labs_key);
+                let installing = installing_here || voice.state == "installing";
+                let on = voice.state == "ready";
+                let sub: SharedString = match voice.fraction {
+                    Some(f) if installing => format!("{} {}%", voice.detail, (f * 100.0).round() as i64).into(),
+                    _ => voice.detail.clone().into(),
+                };
+                let control: AnyElement = if installing {
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(tint(colors::TEXT_MUTED(), 0.14))
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .child("Installing…")
+                        .into_any_element()
+                } else {
+                    let (target, label, tone) = if on {
+                        ("voice-remove", "Remove", ActionTone::Secondary)
+                    } else if voice.state == "failed" {
+                        ("voice", "Retry", ActionTone::Primary)
+                    } else {
+                        ("voice", "Install", ActionTone::Primary)
+                    };
+                    sheet_button(SharedString::from(format!("{id_pfx}-dep-voice")), None, label, tone, live && !pending)
+                        .when(live && !pending, |b| b.on_click(cx.listener(move |this, _ev, _w, cx| this.install_voice(target, cx))))
+                        .into_any_element()
+                };
+                let key_open = remote_name.is_none() && self.devices_ui.voice_key_open;
+                let key_line: SharedString = match (&remote_name, has_key) {
+                    (_, true) => "ElevenLabs key set: /clone can give the agent a cloned voice.".into(),
+                    (Some(name), false) => format!("Optional: an ElevenLabs key lets /clone give the agent a cloned voice. Keys are added on {name} itself.").into(),
+                    (None, false) => "Optional: your own ElevenLabs key lets /clone give the agent a cloned voice.".into(),
+                };
+                div()
+                    .py(px(9.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(heading("Discord voice calls".into(), sub))
+                            .child(control),
+                    )
+                    .when(on, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(div().flex_1().min_w_0().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(key_line))
+                                .when(remote_name.is_none(), |row| {
+                                    row.child(
+                                        sheet_button(
+                                            SharedString::from(format!("{id_pfx}-voice-key")),
+                                            None,
+                                            if key_open { "Close" } else if has_key { "Replace key" } else { "Add key" },
+                                            ActionTone::Secondary,
+                                            live,
+                                        )
+                                        .when(live, |b| {
+                                            b.on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.devices_ui.voice_key_open = !this.devices_ui.voice_key_open;
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(on && key_open, |d| {
+                        d.child(self.devices_ui.voice_key_input.clone()).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(if has_key {
+                                    sheet_button(SharedString::from(format!("{id_pfx}-voice-key-remove")), None, "Remove key", ActionTone::Secondary, live)
+                                        .when(live, |b| b.on_click(cx.listener(|this, _ev, _w, cx| this.save_voice_key(true, cx))))
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                })
+                                .child(
+                                    sheet_button(SharedString::from(format!("{id_pfx}-voice-key-save")), None, "Save key", ActionTone::Primary, live)
+                                        .when(live, |b| b.on_click(cx.listener(|this, _ev, _w, cx| this.save_voice_key(false, cx)))),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            })
+        };
+        let mut voice_row = voice_row;
+        // A linked device shows only what can be installed over the mesh: voice.
+        let remote_tools_section: Option<AnyElement> = selected_peer.as_ref().and_then(|_| voice_row.take()).map(|row| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("Optional tools").px(px(2.0)))
+                .child(card(colors::BORDER_SUBTLE(), colors::BG_SURFACE()).py(px(0.0)).flex().flex_col().child(row))
+                .into_any_element()
+        });
+
         // 3b. Optional tools (this device only): advertised with what each adds and an opt-in.
         let optional_tools_section: Option<AnyElement> = (selected_peer.is_none())
             .then(|| snap.dependencies.as_ref())
@@ -1812,6 +1958,9 @@ impl TeaCodeApp {
                         })
                         .into_any_element(),
                 );
+                if let Some(row) = voice_row.take() {
+                    rows.push(div().border_t_1().border_color(colors::BORDER_SUBTLE()).child(row).into_any_element());
+                }
                 div()
                     .flex()
                     .flex_col()
@@ -3315,6 +3464,7 @@ impl TeaCodeApp {
             .child(this_device_section)
             .child(agents_section)
             .children(optional_tools_section)
+            .children(remote_tools_section)
             .children(appearance_section)
             .children(this_app_section)
             .when(selected_peer.is_none(), |d| d.child(linked_section).child(tailnet_section).child(endpoints_section))

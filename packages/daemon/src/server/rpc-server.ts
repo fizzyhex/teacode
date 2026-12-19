@@ -7,8 +7,11 @@ import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   PROTOCOL_VERSION,
   RemoteSettingsPatchSchema,
+  RemoteDependencyInstallTargetSchema,
   RpcErrorCodes,
   type RemoteSettingsPatch,
+  type RemoteDependencyInstallTarget,
+  type DeviceDependenciesInfo,
   RpcMethods,
   RpcRequestSchema,
   SESSION_REF_PARAMS,
@@ -2294,6 +2297,13 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "dependencies.status":
         return getDeviceDependenciesInfo({ home: this.home, sandbox: this.engine.sandbox });
       case "dependencies.install": {
+        // A linked daemon installs here on the owner's behalf (`peer.dependencies.install` there):
+        // the voice downloads only, never a system installer.
+        if (principal?.deviceId && this.access.getDevice(principal.deviceId)?.kind === "daemon") {
+          if (!RemoteDependencyInstallTargetSchema.safeParse(params.target).success) {
+            throw new RpcFailure(RpcErrorCodes.forbidden, `That can only be installed on ${this.device.name} itself.`);
+          }
+        }
         const res = await installDeviceDependency(
           params.target as Parameters<typeof installDeviceDependency>[0],
           {
@@ -2331,6 +2341,10 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.mesh.getPeerSettings(params.deviceId as string);
       case "peer.settings.set":
         return this.mesh.setPeerSettings(params.deviceId as string, params.patch as RemoteSettingsPatch);
+      case "peer.dependencies.status":
+        return this.mesh.getPeerDependencies(params.deviceId as string);
+      case "peer.dependencies.install":
+        return this.mesh.installPeerDependency(params.deviceId as string, params.target as RemoteDependencyInstallTarget);
       case "auth.peerLink":
         return this.mesh.acceptLink(params as Parameters<MeshService["acceptLink"]>[0], {
           gateway: ws.data.gateway,

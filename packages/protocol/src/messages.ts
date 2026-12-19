@@ -1638,6 +1638,14 @@ export const DependencyInstallTargetSchema = z.enum([
 ]);
 export type DependencyInstallTarget = z.infer<typeof DependencyInstallTargetSchema>;
 
+/**
+ * What another device of the mesh may install here (`peer.dependencies.install`):
+ * the voice downloads only. System installers (Git, uv, the sandbox tools) stay
+ * with the device itself.
+ */
+export const RemoteDependencyInstallTargetSchema = z.enum(["voice", "voice-remove"]);
+export type RemoteDependencyInstallTarget = z.infer<typeof RemoteDependencyInstallTargetSchema>;
+
 export const DeviceDependenciesInfoSchema = z.object({
   git: z.object({
     installed: z.boolean(),
@@ -2684,6 +2692,14 @@ export const RpcMethods = {
    * Result: that device's DaemonSettingsInfo.
    */
   "peer.settings.set": z.object({ deviceId: z.string().min(1).max(128), patch: RemoteSettingsPatchSchema }),
+  /** A linked device's optional tools (its `dependencies.status`). */
+  "peer.dependencies.status": z.object({ deviceId: z.string().min(1).max(128) }),
+  /**
+   * Install or remove a linked device's voice downloads over the mesh. Result: as
+   * `dependencies.install` there. A background install reports through
+   * `peer.dependencies.status`.
+   */
+  "peer.dependencies.install": z.object({ deviceId: z.string().min(1).max(128), target: RemoteDependencyInstallTargetSchema }),
   /**
    * Install (or with `upgrade`, update) teacode on a device over SSH, start it at logon,
    * serve it on the tailnet and link it. `target` is an SSH host or alias, or a peer's

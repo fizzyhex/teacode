@@ -16,6 +16,7 @@ import {
   RpcErrorCodes,
   type AskInfo,
   type DaemonSettingsInfo,
+  type DeviceDependenciesInfo,
   type DaemonEvent,
   type DaemonIdentity,
   type McpServerInfo,
@@ -1181,6 +1182,24 @@ describe("settings on a linked device", () => {
     expect((await b.owner.call<DaemonSettingsInfo>("settings.get")).magicImages?.hasKey).toBe(true);
   });
 
+  test("peer.dependencies reads a device's optional tools and installs only its voice downloads", async () => {
+    const [a, b] = await linkedPair();
+    const deps = await a.owner.call<DeviceDependenciesInfo>("peer.dependencies.status", { deviceId: b.id });
+    expect(deps.voice?.state).toBe("off");
+    const removed = await a.owner.call<{ ok: boolean }>("peer.dependencies.install", { deviceId: b.id, target: "voice-remove" });
+    expect(removed.ok).toBe(true);
+    // System installers stay with the device: refused by the schema here…
+    for (const target of ["git", "uv", "agent-browser", "sandbox-toolchain"]) {
+      expect(await rpcErrorCode(a.owner.call("peer.dependencies.install", { deviceId: b.id, target }))).toBe(-32602);
+    }
+    // …and by the device itself, for a linked daemon calling it directly.
+    const { token } = b.server.access.addDevice("gamma", "daemon");
+    const peer = await TestClient.connect(b.url, token, { name: "gamma", kind: "daemon" });
+    extraClients.push(peer);
+    expect(await rpcErrorCode(peer.call("dependencies.install", { target: "git" }))).toBe(RpcErrorCodes.forbidden);
+    expect((await peer.call<{ ok: boolean }>("dependencies.install", { target: "voice-remove" })).ok).toBe(true);
+  });
+
   test("owner only; an unlinked or offline device says so", async () => {
     const [a, b] = await linkedPair();
     const mine = await a.owner.call<SessionSummary>("session.create", {});
@@ -1190,6 +1209,10 @@ describe("settings on a linked device", () => {
     expect(await rpcErrorCode(g.call("peer.settings.get", { deviceId: b.id }))).toBe(RpcErrorCodes.forbidden);
     expect(
       await rpcErrorCode(g.call("peer.settings.set", { deviceId: b.id, patch: { memory: true } })),
+    ).toBe(RpcErrorCodes.forbidden);
+    expect(await rpcErrorCode(g.call("peer.dependencies.status", { deviceId: b.id }))).toBe(RpcErrorCodes.forbidden);
+    expect(
+      await rpcErrorCode(g.call("peer.dependencies.install", { deviceId: b.id, target: "voice" })),
     ).toBe(RpcErrorCodes.forbidden);
     expect(await rpcErrorCode(a.owner.call("peer.settings.get", { deviceId: "dev-nowhere" }))).toBe(-32000);
     await stopDaemon(b);

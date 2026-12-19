@@ -20,6 +20,8 @@ import {
   type PeerInfo,
   type PeerLinkResult,
   type RemoteSettingsPatch,
+  type RemoteDependencyInstallTarget,
+  type DeviceDependenciesInfo,
   type RpcMethodName,
   type SessionSummary,
   type WireStreamRequest,
@@ -786,6 +788,31 @@ export class MeshService {
   async setPeerSettings(deviceId: string, patch: RemoteSettingsPatch): Promise<DaemonSettingsInfo> {
     const link = this.openLink(deviceId);
     return this.peerSettingsCall(link, "settings.set", patch as Record<string, unknown>);
+  }
+
+  /** A linked peer's optional tools (`peer.dependencies.status`): its own `dependencies.status`. */
+  async getPeerDependencies(deviceId: string): Promise<DeviceDependenciesInfo> {
+    const link = this.openLink(deviceId);
+    return this.peerCall<DeviceDependenciesInfo>(link, "dependencies.status", {});
+  }
+
+  /**
+   * Install or remove a linked peer's voice downloads (`peer.dependencies.install`).
+   * The peer checks the target again: a linked daemon may install only that there.
+   */
+  async installPeerDependency(
+    deviceId: string,
+    target: RemoteDependencyInstallTarget,
+  ): Promise<{ ok: boolean; output: string; dependencies?: DeviceDependenciesInfo }> {
+    const link = this.openLink(deviceId);
+    return this.peerCall(link, "dependencies.install", { target }, 60_000);
+  }
+
+  private async peerCall<T>(link: PeerLink, method: RpcMethodName, params: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
+    return link.call<T>(method, params, timeoutMs).catch((err: unknown) => {
+      if (err instanceof PeerRpcError) throw new MeshRpcError(err.code, err.message);
+      throw err;
+    });
   }
 
   private async peerSettingsCall(link: PeerLink, method: "settings.get" | "settings.set", params: Record<string, unknown>): Promise<DaemonSettingsInfo> {

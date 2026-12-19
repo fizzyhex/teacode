@@ -81,6 +81,7 @@ pub fn demo_settings() -> DaemonSettingsInfo {
         magic_images: None,
         open_search_results: Some(true),
         sandbox_tools: None,
+        voice: None,
         app_icon: None,
     }
 }

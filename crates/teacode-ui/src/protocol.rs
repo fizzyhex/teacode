@@ -355,6 +355,9 @@ pub struct DaemonSettingsInfo {
     /// Opt-in sandbox tools (toolchain + uv Python/yt-dlp). Off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_tools: Option<SandboxToolsSettings>,
+    /// Discord voice calls. None: an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceSettingsInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,7 +369,7 @@ pub struct SandboxToolsSettings {
     pub python: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceDependenciesInfo {
     pub git: GitDependencyInfo,
@@ -375,6 +378,41 @@ pub struct DeviceDependenciesInfo {
     pub sandbox: SandboxDependencyInfo,
     pub sandbox_toolchain: SandboxToolchainDependencyInfo,
     pub sandbox_python: SandboxPythonDependencyInfo,
+    /// Discord voice calls. None: an older daemon (no voice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceDependencyInfo>,
+}
+
+/// Discord voice calls' opt-in downloads (`dependencies.status` `voice`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDependencyInfo {
+    /// off | installing | ready | failed.
+    #[serde(default)]
+    pub state: String,
+    /// 0..1 while installing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub download_mb: f64,
+    #[serde(default)]
+    pub speaks: bool,
+}
+
+/// Discord voice settings (`settings.get` `voice`). The ElevenLabs key never leaves the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSettingsInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub asr: String,
+    #[serde(default)]
+    pub tts: String,
+    #[serde(default)]
+    pub has_eleven_labs_key: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

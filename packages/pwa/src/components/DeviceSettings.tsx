@@ -14,8 +14,12 @@ import type { DaemonSettingsInfo, PeerInfo, RemoteSettingsPatch } from "../lib/p
 import {
   deviceDependencies,
   installDependency,
+  installRemoteDependency,
   installingDependency,
   refreshDependencies,
+  refreshRemoteDependencies,
+  remoteDependencies,
+  remoteInstalling,
   registerMagicImagesKey,
   setAvailableToDevices,
   setMagicImages,
@@ -162,7 +166,8 @@ export function DeviceSettingsGroups({
   useEffect(() => {
     setKeyForm("none");
     setKeyStatus(null);
-    if (!remote) void refreshDependencies();
+    if (remote) void refreshRemoteDependencies(remote.id);
+    else void refreshDependencies();
   }, [configuring.id]);
 
   // Every change goes to the device being configured: here, or over the mesh.
@@ -432,6 +437,14 @@ export function DeviceSettingsGroups({
           )}
         </div>
       </section>
+      {remote && remoteDependencies.value?.deviceId === remote.id && remoteDependencies.value.deps.voice && (
+        <section class="mesh-section">
+          <h3 class="mesh-section-label">Optional tools</h3>
+          <div class="mesh-card dev-group">
+            <VoiceRow settings={settings} remote={remote} />
+          </div>
+        </section>
+      )}
       {!remote && deviceDependencies.value && (
         <section class="mesh-section">
           <h3 class="mesh-section-label">Optional tools</h3>
@@ -532,13 +545,21 @@ export function DeviceSettingsGroups({
 }
 
 /** Discord voice calls: an opt-in download, with its own (optional) ElevenLabs key for cloned voices. */
-function VoiceRow({ settings }: { settings: DaemonSettingsInfo }) {
-  const voice = deviceDependencies.value?.voice;
+function VoiceRow({ settings, remote }: { settings: DaemonSettingsInfo; remote?: { id: string; name: string } }) {
+  const voice = remote
+    ? remoteDependencies.value?.deviceId === remote.id
+      ? remoteDependencies.value.deps.voice
+      : undefined
+    : deviceDependencies.value?.voice;
   const [keyOpen, setKeyOpen] = useState(false);
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   if (!voice) return null;
-  const installing = voice.state === "installing" || installingDependency.value === "voice";
+  // Over the mesh, the install runs there; this page only starts it and watches.
+  const pending = remote ? remoteInstalling.value !== null : installingDependency.value !== null;
+  const install = (target: "voice" | "voice-remove") =>
+    remote ? void installRemoteDependency(remote.id, target) : void installDependency(target);
+  const installing = voice.state === "installing" || (remote ? remoteInstalling.value === remote.id : installingDependency.value === "voice");
   const on = voice.state === "ready";
   const hasKey = settings.voice?.hasElevenLabsKey === true;
   return (
@@ -549,17 +570,24 @@ function VoiceRow({ settings }: { settings: DaemonSettingsInfo }) {
         installing ? (
           <span class="mesh-pill">Installing…</span>
         ) : on ? (
-          <button type="button" class="mesh-btn mesh-btn-quiet" disabled={installingDependency.value !== null} onClick={() => void installDependency("voice-remove")}>
+          <button type="button" class="mesh-btn mesh-btn-quiet" disabled={pending} onClick={() => install("voice-remove")}>
             Remove
           </button>
         ) : (
-          <button type="button" class="mesh-btn mesh-btn-primary" disabled={installingDependency.value !== null} onClick={() => void installDependency("voice")}>
+          <button type="button" class="mesh-btn mesh-btn-primary" disabled={pending} onClick={() => install("voice")}>
             {voice.state === "failed" ? "Retry" : "Install"}
           </button>
         )
       }
     >
-      {on && (
+      {on && remote && (
+        <div class="dev-row-sub">
+          {hasKey
+            ? "ElevenLabs key set: /clone can give the agent a cloned voice."
+            : `Optional: an ElevenLabs key lets /clone give the agent a cloned voice. Keys are added on ${remote.name} itself.`}
+        </div>
+      )}
+      {on && !remote && (
         <div class="mesh-inline-actions mesh-actions-split">
           <span class="dev-row-sub">
             {hasKey ? "ElevenLabs key set: /clone can give the agent a cloned voice." : "Optional: your own ElevenLabs key lets /clone give the agent a cloned voice."}
@@ -569,7 +597,7 @@ function VoiceRow({ settings }: { settings: DaemonSettingsInfo }) {
           </button>
         </div>
       )}
-      {on && keyOpen && (
+      {on && !remote && keyOpen && (
         <div class="mesh-form dev-key-form">
           <input
             type="password"

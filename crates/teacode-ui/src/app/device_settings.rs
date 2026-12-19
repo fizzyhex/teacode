@@ -33,6 +33,10 @@ pub(super) struct RemoteSettings {
     pub device_id: String,
     pub status: RemoteStatus,
     pub settings: Option<DaemonSettingsInfo>,
+    /// Its optional tools (`peer.dependencies.status`); None until in, or from an older teacode.
+    pub dependencies: Option<crate::protocol::DeviceDependenciesInfo>,
+    /// Its voice downloads are being installed or removed from here.
+    pub installing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -395,20 +399,25 @@ impl TeaCodeApp {
         self.devices_ui.pan = Some((Instant::now(), from));
         self.devices_ui.magic_mode = MagicImagesUiMode::None;
         self.devices_ui.magic_status = None;
+        self.devices_ui.voice_key_open = false;
         self.devices_ui.remote = device_id.map(|id| {
             if mesh_demo::is_demo_mesh() {
                 match mesh_demo::demo_remote_settings(&id) {
-                    Some(s) => RemoteSettings { device_id: id, status: RemoteStatus::Ready, settings: Some(s) },
+                    Some(s) => RemoteSettings { device_id: id, status: RemoteStatus::Ready, settings: Some(s), dependencies: None, installing: false },
                     None => RemoteSettings {
                         device_id: id,
                         status: RemoteStatus::Error("That device isn't linked.".into()),
                         settings: None,
+                        dependencies: None,
+                        installing: false,
                     },
                 }
             } else {
                 let tag = format!("peer.settings.get:{id}");
                 self.client.call(&tag, "peer.settings.get", json!({ "deviceId": id }));
-                RemoteSettings { device_id: id, status: RemoteStatus::Loading, settings: None }
+                let tag = format!("peer.dependencies.status:{id}");
+                self.client.call(&tag, "peer.dependencies.status", json!({ "deviceId": id }));
+                RemoteSettings { device_id: id, status: RemoteStatus::Loading, settings: None, dependencies: None, installing: false }
             }
         });
         self.sync_searxng_input(cx);
@@ -487,6 +496,108 @@ impl TeaCodeApp {
                     }
                 }
             }
+        }
+        cx.notify();
+    }
+
+    /// `peer.dependencies.status:<id>` / `peer.dependencies.install:<id>` answers.
+    pub(super) fn handle_remote_dependencies_response(&mut self, tag: &str, result: Result<Value, String>, cx: &mut Context<Self>) {
+        let (method, id) = tag.split_once(':').unwrap_or((tag, ""));
+        let current = self.devices_ui.remote.as_ref().is_some_and(|r| r.device_id == id);
+        match result {
+            Ok(val) => {
+                if method == "peer.dependencies.install" {
+                    if let Some(msg) = val.get("output").and_then(|v| v.as_str()) {
+                        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.toast(msg.to_string(), !ok, cx);
+                    }
+                    if let Some(r) = self.devices_ui.remote.as_mut().filter(|r| r.device_id == id) {
+                        r.installing = false;
+                    }
+                    if current {
+                        self.refresh_remote_dependencies(id.to_string());
+                    }
+                } else if current {
+                    if let Ok(deps) = serde_json::from_value::<crate::protocol::DeviceDependenciesInfo>(val) {
+                        let installing = deps.voice.as_ref().is_some_and(|v| v.state == "installing");
+                        if let Some(r) = self.devices_ui.remote.as_mut() {
+                            r.dependencies = Some(deps);
+                        }
+                        if installing {
+                            self.poll_voice_install(cx);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if method == "peer.dependencies.install" {
+                    if let Some(r) = self.devices_ui.remote.as_mut().filter(|r| r.device_id == id) {
+                        r.installing = false;
+                    }
+                    self.toast(err, true, cx);
+                }
+                // An older teacode there: no optional tools shown.
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_remote_dependencies(&mut self, id: String) {
+        if mesh_demo::is_demo_mesh() {
+            return;
+        }
+        let tag = format!("peer.dependencies.status:{id}");
+        self.client.call(&tag, "peer.dependencies.status", json!({ "deviceId": id }));
+    }
+
+    /// Install or remove the voice downloads of the device being configured.
+    pub(super) fn install_voice(&mut self, target: &'static str, cx: &mut Context<Self>) {
+        let Some(r) = self.devices_ui.remote.as_mut() else {
+            self.install_dependency(target, cx);
+            return;
+        };
+        if r.installing || mesh_demo::is_demo_mesh() {
+            return;
+        }
+        r.installing = true;
+        let id = r.device_id.clone();
+        let tag = format!("peer.dependencies.install:{id}");
+        self.client.call(&tag, "peer.dependencies.install", json!({ "deviceId": id, "target": target }));
+        cx.notify();
+    }
+
+    /// The voice downloads report progress only to that device's own clients: look again shortly.
+    pub(super) fn poll_voice_install(&mut self, cx: &mut Context<Self>) {
+        if self.devices_ui.voice_poll_pending {
+            return;
+        }
+        self.devices_ui.voice_poll_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, _cx| {
+                app.devices_ui.voice_poll_pending = false;
+                if !app.devices_ui.open || mesh_demo::is_demo_mesh() {
+                    return;
+                }
+                match app.devices_ui.remote.as_ref().map(|r| r.device_id.clone()) {
+                    Some(id) => app.refresh_remote_dependencies(id),
+                    None => app.client.call("dependencies.status", "dependencies.status", json!({})),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// This device's ElevenLabs key (`""` removes it). Keys never travel the mesh.
+    pub(super) fn save_voice_key(&mut self, clear: bool, cx: &mut Context<Self>) {
+        let key = if clear { String::new() } else { self.devices_ui.voice_key_input.read(cx).value().trim().to_string() };
+        if !clear && key.is_empty() {
+            return;
+        }
+        self.devices_ui.voice_key_input.update(cx, |i, cx| i.clear(cx));
+        self.devices_ui.voice_key_open = false;
+        if !mesh_demo::is_demo_mesh() {
+            self.client.call("settings.set", "settings.set", json!({ "voice": { "elevenLabsKey": key } }));
         }
         cx.notify();
     }

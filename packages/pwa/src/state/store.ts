@@ -1478,6 +1478,46 @@ export async function installDependency(
   }
 }
 
+/** A linked device's optional tools, as shown on its settings page (`peer.dependencies.status`). */
+export const remoteDependencies = signal<{ deviceId: string; deps: import("../lib/protocol.ts").DeviceDependenciesInfo } | null>(null);
+/** The linked device whose voice downloads are being installed or removed from here. */
+export const remoteInstalling = signal<string | null>(null);
+let remoteDepsPoll: ReturnType<typeof setTimeout> | null = null;
+
+export async function refreshRemoteDependencies(deviceId: string): Promise<void> {
+  if (remoteDepsPoll) clearTimeout(remoteDepsPoll);
+  remoteDepsPoll = null;
+  if (remoteDependencies.value?.deviceId !== deviceId) remoteDependencies.value = null;
+  if (isDemoMesh()) return;
+  try {
+    const deps = await rpc.call<import("../lib/protocol.ts").DeviceDependenciesInfo>("peer.dependencies.status", { deviceId });
+    if (!deps || remoteSettings.value?.deviceId !== deviceId) return;
+    remoteDependencies.value = { deviceId, deps };
+    // That device reports progress to its own clients only: look again while it downloads.
+    if (deps.voice?.state === "installing") remoteDepsPoll = setTimeout(() => void refreshRemoteDependencies(deviceId), 2000);
+  } catch {
+    // An older teacode there, or the link dropped: no optional tools shown.
+  }
+}
+
+/** Install or remove a linked device's voice downloads over the mesh. */
+export async function installRemoteDependency(deviceId: string, target: "voice" | "voice-remove"): Promise<void> {
+  if (isDemoMesh()) return;
+  remoteInstalling.value = deviceId;
+  try {
+    const res = await rpc.call<{ ok: boolean; output: string; dependencies?: import("../lib/protocol.ts").DeviceDependenciesInfo }>(
+      "peer.dependencies.install",
+      { deviceId, target },
+    );
+    if (res?.output) showToast(res.output);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not change that device's voice downloads.");
+  } finally {
+    remoteInstalling.value = null;
+    void refreshRemoteDependencies(deviceId);
+  }
+}
+
 /** Voice settings: the ElevenLabs key (`""` clears it) or the models. */
 export async function setVoice(patch: { elevenLabsKey?: string; asr?: string; tts?: string }): Promise<boolean> {
   if (isDemoMesh()) return true;

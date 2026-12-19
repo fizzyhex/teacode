@@ -1217,6 +1217,7 @@ impl TeaCodeApp {
             input
         });
         let magic_reg_email_input = cx.new(|cx| TextInput::new("you@example.com", false, cx).with_field_height());
+        let voice_key_input = cx.new(|cx| TextInput::new("ElevenLabs API key", false, cx).with_field_height().masked());
         let mcp_name_input = cx.new(|cx| TextInput::new("Server name (e.g. blender)", false, cx).with_field_height());
         let mcp_cmd_input = cx.new(|cx| TextInput::new("Command (e.g. uvx)", false, cx).with_field_height());
         let mcp_args_input = cx.new(|cx| TextInput::new("Arguments (space-separated, optional)", false, cx).with_field_height());
@@ -1402,6 +1403,7 @@ impl TeaCodeApp {
             magic_client_secret_input,
             magic_reg_name_input,
             magic_reg_email_input,
+            voice_key_input,
         );
         let mut mcp_ui = McpUiState::new(mcp_name_input, mcp_cmd_input, mcp_args_input, mcp_url_input);
         let protected_input = cx.new(|cx| TextInput::new("A PID or process name (e.g. vllm.exe)", false, cx).with_field_height());
