@@ -805,7 +805,8 @@ export class DiscordService {
     const route = waiting ? ({ kind: "choice" } as const) : routeMessage(msg, {
           botUserId: r.botUserId,
           store: r.store,
-          addressed: (Boolean(speaker.pass) && r.access.passChannel(msg.author.id) === msg.channel_id) || r.voice.isCallChat(msg.channel_id),
+          // A call's text chat is a channel like any other: typed messages are answered when they mention the bot.
+          addressed: Boolean(speaker.pass) && r.access.passChannel(msg.author.id) === msg.channel_id,
         });
     if (!route) return;
 

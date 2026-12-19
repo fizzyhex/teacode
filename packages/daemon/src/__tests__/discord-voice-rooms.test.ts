@@ -237,7 +237,6 @@ describe("a call", () => {
     expect(c.surfaces).toEqual(["voice"]);
     expect(c.posts[0]).toContain("In the call");
     expect(c.rooms.speaks("s1")).toBe(true);
-    expect(c.rooms.isCallChat("vc")).toBe(true);
 
     c.rooms.voiceState({ guild_id: "g", channel_id: "vc", user_id: "u-alice", member: { user: alice.user } });
     c.worker({ t: "speech", guildId: "g", userId: "u-alice", state: "start", at: 0 });

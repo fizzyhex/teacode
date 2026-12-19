@@ -121,12 +121,6 @@ export class VoiceRooms {
     return this.roomOf(sessionId)?.mode === "talk";
   }
 
-  /** A call's text chat: typed messages there go to its session without a mention. */
-  isCallChat(channelId: string): boolean {
-    for (const r of this.rooms.values()) if (r.channelId === channelId) return true;
-    return false;
-  }
-
   inGuild(guildId: string): { channelId: string; sessionId: string; mode: VoiceMode } | null {
     const r = this.rooms.get(guildId);
     return r ? { channelId: r.channelId, sessionId: r.sessionId, mode: r.mode } : null;
