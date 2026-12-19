@@ -23,6 +23,8 @@ export type AutocompleteSource =
   | "guest-model"
   | "effort"
   | "folder"
+  /** Saved voice clones (`/voice switch`, `/voice delete`). */
+  | "voice-clone"
   | "session"
   /** Files and folders in the session's folder (as the user may see them). */
   | "workspace-file"
@@ -395,7 +397,18 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
       { name: "listen", description: "Join (or stay in) your voice channel, only listening; replies go to its chat", level: "drive" },
       { name: "leave", description: "Leave the call", level: "drive" },
       { name: "hush", description: "Stop talking now", level: "chat" },
-      { name: "local-voice", description: "Talk in teacode's own voice again (after /clone)", level: "drive" },
+      {
+        name: "switch",
+        description: "Talk in a saved voice clone, or teacode's own voice (here and in later calls)",
+        level: "drive",
+        options: [{ name: "voice", description: "The voice", type: "string", required: true, autocomplete: "voice-clone" }],
+      },
+      {
+        name: "delete",
+        description: "Delete a saved voice clone (from ElevenLabs too)",
+        level: "owner",
+        options: [{ name: "voice", description: "The clone", type: "string", required: true, autocomplete: "voice-clone" }],
+      },
     ],
   },
   {

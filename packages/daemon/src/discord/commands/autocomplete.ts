@@ -10,6 +10,7 @@ import type { ModelInfo } from "@teacode/protocol";
 import type { AutocompleteSource } from "@teacode/protocol/command-catalog";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordStore } from "../store.ts";
+import { OWN_VOICE } from "../voice/clones.ts";
 import { chatModels, currentModel, effortLevels, findModel, inModels, modelKey, modelName, sessionSandboxed } from "./models.ts";
 
 /** Discord shows at most 25, with names and values of at most 100 characters. */
@@ -32,6 +33,10 @@ export interface AutocompleteContext {
   values: Map<string, string | number | boolean>;
   /** `/workspace`'s paths and branches, by its own rules (commands/workspace.ts). */
   workspace?: (source: WorkspaceSource, query: string) => Promise<string[]>;
+  /** The saved voice clones' names. */
+  voiceClones?: () => string[];
+  /** The subcommand being typed. */
+  sub?: string;
 }
 
 type WorkspaceSource = "workspace-file" | "workspace-folder" | "cwd" | "branch";
@@ -60,6 +65,13 @@ export async function autocomplete(
     case "workspace-folder":
     case "branch":
       return pathChoices(ctx, source, query);
+    case "voice-clone": {
+      const q = query.trim().toLowerCase();
+      // `/voice delete` offers only clones; `/voice switch` offers the agent's own voice first.
+      const own = ctx.sub === "switch" ? [{ name: "My own voice (teacode's)", value: OWN_VOICE }] : [];
+      const clones = (ctx.voiceClones?.() ?? []).filter((n) => !q || n.toLowerCase().includes(q)).map((n) => ({ name: n.slice(0, MAX_CHARS), value: n.slice(0, MAX_CHARS) }));
+      return [...own.filter((o) => !q || o.name.toLowerCase().includes(q)), ...clones].slice(0, MAX_CHOICES);
+    }
     case "automation":
       // `/teacode automations` is answered by discord/automations/panel.ts, before the commands see it.
       return [];

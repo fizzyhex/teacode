@@ -60,6 +60,8 @@ import { processVoiceTransport } from "./voice/host.ts";
 import { voiceKnobs, type VoiceKnobs } from "./voice/knobs.ts";
 import { VoiceRooms, type CallMember } from "./voice/rooms.ts";
 import { voiceAbility, voiceInit } from "./voice/setup.ts";
+import { OWN_VOICE, currentClone, findClone, forgetClone, listClones, pickVoice, saveClone } from "./voice/clones.ts";
+import { deleteVoice } from "./voice/elevenlabs.ts";
 import { isQuietReply } from "./voice/speech-text.ts";
 import type { GatewaySendPayload } from "discord-api-types/v10";
 
@@ -1361,6 +1363,21 @@ export class DiscordService {
         await running().rest.edit(channelId, messageId, { content: markdown.slice(0, 2000), allowed_mentions: { parse: [] } });
       },
       elevenLabsKey: () => readSettings(this.opts.home).voice?.elevenLabsKey ?? null,
+      pickedVoice: () => {
+        const key = readSettings(this.opts.home).voice?.elevenLabsKey;
+        const clone = currentClone(this.opts.home);
+        return key && clone ? { apiKey: key, voiceId: clone.voiceId } : null;
+      },
+      cloned: (made) => {
+        const { replaced } = saveClone(this.opts.home, made);
+        const key = readSettings(this.opts.home).voice?.elevenLabsKey;
+        // The person's older clone goes from the ElevenLabs account too.
+        if (replaced && key && replaced.voiceId !== made.voiceId) {
+          void deleteVoice({ apiKey: key, voiceId: replaced.voiceId }).catch((err: unknown) =>
+            this.log(`voice: deleting ${replaced.name}'s older clone failed: ${describe(err)}`),
+          );
+        }
+      },
       log: this.log,
     });
   }
@@ -1404,7 +1421,40 @@ export class DiscordService {
       setMode: (guildId, mode) => running().voice.setMode(guildId, mode),
       hush: (guildId) => running().voice.hush(guildId),
       clone: (guildId, userId, name, seconds) => running().voice.clone(guildId, userId, name, seconds),
-      localVoice: (guildId) => running().voice.setVoice(guildId, null),
+      clones: () => listClones(this.opts.home).map((c) => c.name),
+      switchVoice: (guildId, name) => {
+        const home = this.opts.home;
+        if (name === OWN_VOICE) {
+          pickVoice(home, null);
+          if (guildId) running().voice.setVoice(guildId, null);
+          return "Talking in my own voice now.";
+        }
+        const clone = findClone(home, name);
+        if (!clone) return `There's no saved voice called "${name}".`;
+        const key = readSettings(home).voice?.elevenLabsKey;
+        if (!key) return "Cloned voices need the ElevenLabs key they were made with: add it in teacode's Settings.";
+        pickVoice(home, clone.voiceId);
+        if (guildId) running().voice.setVoice(guildId, { apiKey: key, voiceId: clone.voiceId });
+        return `Talking in ${clone.name}'s voice now.`;
+      },
+      deleteVoice: async (guildId, name) => {
+        const home = this.opts.home;
+        const clone = findClone(home, name);
+        if (!clone) return `There's no saved voice called "${name}".`;
+        const key = readSettings(home).voice?.elevenLabsKey;
+        if (key) {
+          try {
+            await deleteVoice({ apiKey: key, voiceId: clone.voiceId });
+          } catch (err) {
+            return `ElevenLabs didn't delete ${clone.name}'s voice (${describe(err)}); it's still saved.`;
+          }
+        }
+        const wasCurrent = currentClone(home)?.voiceId === clone.voiceId;
+        forgetClone(home, clone.voiceId);
+        if (wasCurrent && guildId) running().voice.setVoice(guildId, null);
+        const where = key ? "from teacode and ElevenLabs" : "from teacode (no ElevenLabs key is set, so it's still in that account)";
+        return `Deleted ${clone.name}'s voice ${where}.${wasCurrent ? " Back to my own voice." : ""}`;
+      },
     };
   }
 

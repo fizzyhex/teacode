@@ -78,6 +78,15 @@ export async function cloneVoice(opts: { apiKey: string; name: string; wav48k: F
   return body.voice_id;
 }
 
+/** Delete a voice from the account (one already gone counts as deleted). */
+export async function deleteVoice(opts: { apiKey: string; voiceId: string; fetch?: typeof fetch }): Promise<void> {
+  const res = await (opts.fetch ?? fetch)(`${api()}/v1/voices/${encodeURIComponent(opts.voiceId)}`, {
+    method: "DELETE",
+    headers: { "xi-api-key": opts.apiKey },
+  });
+  if (!res.ok && res.status !== 404) throw await failure(res);
+}
+
 /** Whether a key works: its account's character allowance, or why not. */
 export async function checkElevenLabsKey(apiKey: string, doFetch: typeof fetch = fetch): Promise<{ ok: true; tier?: string } | { ok: false; error: string }> {
   try {

@@ -42,7 +42,12 @@ export interface VoiceControl {
   hush(guildId: string): boolean;
   /** Null when cloning started, else why it can't. */
   clone(guildId: string, userId: string, name: string, seconds: number): Promise<string | null>;
-  localVoice(guildId: string): boolean;
+  /** The saved clones' names. */
+  clones(): string[];
+  /** Talk in a saved clone, or OWN_VOICE (voice/clones.ts); from now on, in calls here and later. What happened, to show. */
+  switchVoice(guildId: string | null, name: string): string;
+  /** Delete a saved clone (from ElevenLabs too). What happened, to show. */
+  deleteVoice(guildId: string | null, name: string): Promise<string>;
 }
 
 export interface CommandHost {

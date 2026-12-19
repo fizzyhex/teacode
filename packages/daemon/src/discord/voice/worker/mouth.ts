@@ -5,6 +5,7 @@
 
 import type { VoiceKnobs } from "../knobs.ts";
 import { DISCORD_RATE, FRAME_MS, FRAME_SAMPLES, monoToStereoInt16, resample, type TtsEngine } from "./engines.ts";
+import type { SoundBed } from "./sfx.ts";
 
 export interface MouthEvents {
   playing(replyId: string, chunk: number, text: string, state: "start" | "end", at: number): void;
@@ -57,6 +58,9 @@ export class Mouth {
   private talking = false;
   private silenceLeft = 0;
   private gapUntil = 0;
+  /** The working sounds (typing, cues), mixed under speech; null: none. */
+  private bed: SoundBed | null = null;
+  private bedOn = false;
 
   constructor(
     tts: TtsEngine | undefined,
@@ -76,6 +80,10 @@ export class Mouth {
   /** Speak with another voice from the next chunk on (ElevenLabs, or back to the local one). */
   setTts(tts: TtsEngine | undefined): void {
     this.tts = tts;
+  }
+
+  setBed(bed: SoundBed | null): void {
+    this.bed = bed;
   }
 
   get canSpeak(): boolean {
@@ -124,48 +132,76 @@ export class Mouth {
   close(): void {
     for (const r of [...this.replies]) r.abort.abort();
     this.replies.length = 0;
-    if (this.talking) this.out.speaking(false);
+    this.bed?.clear();
+    if (this.talking || this.bedOn) this.out.speaking(false);
     this.talking = false;
+    this.bedOn = false;
   }
 
-  /** The 20 ms clock (core.ts drives it in real time). */
+  /**
+   * The 20 ms clock (core.ts drives it in real time): speech, with the working
+   * sounds mixed under it (quieter while it talks), or the sounds alone.
+   * Only speech counts as talking: the sounds never hold the floor or get barged in on.
+   */
   tick(): void {
-    const now = this.now();
-    if (this.silenceLeft > 0) {
-      this.silenceLeft--;
+    const speech = this.speechStep(this.now());
+    const bed = this.bed?.frame(this.talking) ?? null;
+    if (speech instanceof Float32Array) {
+      if (bed) for (let i = 0; i < speech.length; i++) speech[i]! += bed[i]!;
+      return this.out.frame(monoToStereoInt16(speech));
+    }
+    if (bed) {
+      if (!this.bedOn && !this.talking) this.out.speaking(true);
+      this.bedOn = true;
+      return this.out.frame(monoToStereoInt16(bed));
+    }
+    if (this.bedOn) {
+      this.bedOn = false;
+      // The sounds ended with nothing said: a short silence, then the speaking ring goes off.
+      if (!this.talking && this.silenceLeft === 0) this.silenceLeft = SILENCE_FRAMES;
+    }
+    if (speech === "silence") {
       this.out.silence();
       if (this.silenceLeft === 0 && !this.talking) this.out.speaking(false);
-      return;
+    }
+  }
+
+  /** This frame's speech: audio, a trailing silence frame, or nothing. */
+  private speechStep(now: number): Float32Array | "silence" | null {
+    if (this.silenceLeft > 0) {
+      this.silenceLeft--;
+      return "silence";
     }
     this.expire(now);
     const r = this.replies[0];
-    if (!r) return;
+    if (!r) return null;
     if (!r.started) {
-      if (r.chunks.length === 0 || !this.floorFree(now)) return;
+      if (r.chunks.length === 0 || !this.floorFree(now)) return null;
       // Wait for the first chunk to have something to say: starting into an underrun stutters.
-      if (r.chunks[0]!.audio.length === 0 && !r.chunks[0]!.synthDone) return;
+      if (r.chunks[0]!.audio.length === 0 && !r.chunks[0]!.synthDone) return null;
       r.started = true;
       this.talking = true;
-      this.out.speaking(true);
+      if (!this.bedOn) this.out.speaking(true);
     }
-    if (now < this.gapUntil) return;
+    if (now < this.gapUntil) return null;
     const chunk = r.chunks[r.playing];
     if (!chunk) {
       if (r.final) this.finish(r, true);
-      return;
+      return null;
     }
     if (!chunk.started) {
       chunk.started = true;
       this.events.playing(r.id, chunk.index, chunk.text, "start", now);
     }
     const frame = this.take(chunk);
-    if (frame) return this.out.frame(monoToStereoInt16(frame));
-    if (!chunk.synthDone) return; // still being made: an underrun
+    if (frame) return frame;
+    if (!chunk.synthDone) return null; // still being made: an underrun
     this.events.playing(r.id, chunk.index, chunk.text, "end", now);
     if (!chunk.failed) r.spoken.push(chunk.text);
     r.playing++;
     if (this.knobs.interChunkGapMs > 0) this.gapUntil = now + this.knobs.interChunkGapMs;
     if (r.playing >= r.chunks.length && r.final) this.finish(r, true);
+    return null;
   }
 
   /** The next 960 samples of a chunk's audio, padded at its very end; null if not made yet. */

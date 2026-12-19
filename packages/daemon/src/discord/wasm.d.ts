@@ -23,3 +23,9 @@ declare module "*.svg" {
   const path: string;
   export default path;
 }
+
+declare module "*.wav" {
+  /** The file's path (embedded in the compiled daemon): read it with Bun.file. */
+  const path: string;
+  export default path;
+}

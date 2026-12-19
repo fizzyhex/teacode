@@ -10,6 +10,8 @@ import { VoiceCore } from "./core.ts";
 import type { DiscordLink } from "./discord-link.ts";
 import type { Engines } from "./engines.ts";
 import { loadSherpa, sherpaAsr, sherpaTts, sherpaVad } from "./sherpa.ts";
+import type { SoundBank } from "./sfx.ts";
+import { loadSounds } from "./sounds.ts";
 
 interface Call {
   core: VoiceCore;
@@ -25,6 +27,7 @@ export async function runVoiceWorker(): Promise<void> {
   let engines: Engines | null = null;
   let linkModule: typeof import("./discord-link.ts") | null = null;
   let opus: typeof import("opusscript") | null = null;
+  let sounds: SoundBank | undefined;
   const calls = new Map<string, Call>();
 
   async function init(msg: Extract<DaemonToVoice, { t: "init" }>): Promise<void> {
@@ -44,6 +47,11 @@ export async function runVoiceWorker(): Promise<void> {
       ]);
       engines = { vad: sherpaVad(sherpa, msg.models.vad.path, () => knobs), asr, ...(tts ? { tts } : {}) };
       linkModule = await import("./discord-link.ts");
+      // The working sounds are a nicety: voice works without them.
+      sounds = await loadSounds().catch((err: unknown) => {
+        log(`working sounds didn't load: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+      });
       write({ t: "ready", versions: { sherpa: sherpa.version ?? "", bun: Bun.version } });
     } catch (err) {
       write({ t: "initFailed", error: err instanceof Error ? err.message : String(err) });
@@ -72,7 +80,7 @@ export async function runVoiceWorker(): Promise<void> {
           status: (state, error) => write({ t: "status", guildId, state, ...(error ? { error } : {}) }),
           log,
         });
-        const core = new VoiceCore({ guildId, link, engines, knobs, mode: msg.mode, send: write, cloneVoice });
+        const core = new VoiceCore({ guildId, link, engines, knobs, mode: msg.mode, send: write, cloneVoice, ...(sounds ? { sounds } : {}) });
         calls.set(guildId, { core, link });
         return;
       }
@@ -105,6 +113,9 @@ export async function runVoiceWorker(): Promise<void> {
         return;
       case "clone":
         call?.core.clone(msg);
+        return;
+      case "sfx":
+        call?.core.sfx(msg);
         return;
       case "cancelClone":
         call?.core.cancelClone(msg.cloneId);

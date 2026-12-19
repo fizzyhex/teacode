@@ -7,6 +7,7 @@ import type { VoiceToDaemon } from "../protocol.ts";
 import { FRAME_MS, type Engines, type TtsEngine } from "./engines.ts";
 import { Hearing } from "./hearing.ts";
 import { Mouth, framesDue } from "./mouth.ts";
+import { SoundBed, type SoundBank } from "./sfx.ts";
 
 /** What a call is carried over: Discord (discord-link.ts) or the rig's fake (evals/voice). */
 export interface VoiceLink {
@@ -28,6 +29,8 @@ export interface CoreOptions {
   knobs: VoiceKnobs;
   mode: "talk" | "listen";
   send: (msg: VoiceToDaemon) => void;
+  /** The working sounds (sounds.ts); absent: none. */
+  sounds?: SoundBank;
   now?: () => number;
   /** Make an ElevenLabs voice from gathered speech (worker/elevenlabs.ts); absent in tests. */
   cloneVoice?: (opts: { apiKey: string; name: string; wav48k: Float32Array }) => Promise<string>;
@@ -45,6 +48,7 @@ export class VoiceCore {
   private timer: ReturnType<typeof setInterval> | null = null;
   private cooldownUntil = 0;
   private readonly localTts: TtsEngine | undefined;
+  private readonly bed: SoundBed | null;
 
   constructor(private readonly opts: CoreOptions) {
     this.mode = opts.mode;
@@ -71,6 +75,8 @@ export class VoiceCore {
       },
       (now) => this.floorFree(now),
     );
+    this.bed = opts.sounds ? new SoundBed(opts.sounds, () => this.knobs) : null;
+    this.mouth.setBed(this.bed);
     opts.link.onAudio((userId, mono) => this.hearing.hear(userId, mono));
     opts.link.onGone?.((userId) => this.hearing.forget(userId));
     if (opts.clock !== false) this.startClock();
@@ -78,7 +84,10 @@ export class VoiceCore {
 
   setMode(mode: "talk" | "listen"): void {
     this.mode = mode;
-    if (mode === "listen") this.mouth.hush(undefined, "stopped");
+    if (mode === "listen") {
+      this.mouth.hush(undefined, "stopped");
+      this.bed?.clear();
+    }
   }
 
   setKnobs(k: VoiceKnobs): void {
@@ -98,6 +107,13 @@ export class VoiceCore {
       return;
     }
     this.mouth.say(replyId, text, final);
+  }
+
+  /** Typing on or off, or a task cue: only while the agent talks in the call. */
+  sfx(msg: { typing?: boolean; cue?: "complete" | "fail" }): void {
+    if (!this.bed || this.mode !== "talk" || this.knobs.sfxVolume <= 0) return void this.bed?.typing(false);
+    if (msg.typing !== undefined) this.bed.typing(msg.typing);
+    if (msg.cue) this.bed.cue(msg.cue);
   }
 
   hush(replyId: string | undefined, reason: string): void {

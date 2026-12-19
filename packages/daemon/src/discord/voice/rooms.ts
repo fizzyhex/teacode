@@ -50,6 +50,10 @@ export interface VoiceRoomsHost {
   edit(channelId: string, messageId: string, markdown: string): Promise<void>;
   /** An ElevenLabs key set on this device (`/clone`, a cloned voice). */
   elevenLabsKey(): string | null;
+  /** The saved clone picked to talk in (null: the local voice), for a call starting. */
+  pickedVoice?(): ElevenLabsVoice | null;
+  /** A clone was made: save it (replacing that person's older one) and pick it. */
+  cloned?(made: { userId: string; name: string; voiceId: string }): void;
   log(msg: string): void;
   timers?: FloorTimers;
 }
@@ -75,6 +79,12 @@ interface Room {
   state: "connecting" | "ready" | "disconnected" | "destroyed";
   /** The "listening" line in the call's chat. */
   indicator?: string;
+  /** The working sounds: the main turn has run a tool (typing until it ends), tools running now, what the worker was last told. */
+  working?: boolean;
+  running?: Set<string>;
+  typing?: boolean;
+  completeCue?: unknown;
+  lastCueAt?: number;
   /** Why it ended ("left", "moved", "gone" or the reason), once it has. */
   ended?: string;
   leftShown?: boolean;
@@ -142,6 +152,8 @@ export class VoiceRooms {
     this.rooms.set(opts.guildId, room);
     await this.host.setSurface(room.sessionId, opts.mode === "talk" ? "voice" : "voice-text");
     this.send({ t: "join", guildId: room.guildId, channelId: room.channelId, userId: this.host.botUserId(), mode: room.mode });
+    const picked = this.host.pickedVoice?.() ?? null;
+    if (picked) this.setVoice(room.guildId, picked);
     room.indicator = (await this.host.post(room.channelId, indicatorText(room)).catch(() => null)) ?? undefined;
     // Gone already (the worker stopped while this was posting): say so on it.
     if (this.rooms.get(opts.guildId) !== room) await this.showLeft(room);
@@ -160,6 +172,7 @@ export class VoiceRooms {
     this.rooms.delete(guildId);
     room.ended = note ?? why;
     room.floor.close();
+    this.cancelCue(room);
     if (room.clone) this.send({ t: "cancelClone", guildId, cloneId: room.clone.cloneId });
     this.send({ t: "leave", guildId });
     // The worker leaves through the gateway too; this makes sure, should it be gone.
@@ -175,6 +188,7 @@ export class VoiceRooms {
     if (!r || r.mode === mode) return;
     r.mode = mode;
     this.send({ t: "mode", guildId: r.guildId, mode });
+    this.updateTyping(r);
     if (mode === "listen" && r.reply) this.send({ t: "hush", guildId: r.guildId, reason: "stopped" });
     await this.host.setSurface(r.sessionId, mode === "talk" ? "voice" : "voice-text");
     if (r.indicator) await this.host.edit(r.channelId, r.indicator, indicatorText(r)).catch(() => {});
@@ -250,6 +264,34 @@ export class VoiceRooms {
         // An older reply still waiting for its moment is out of date now.
         if (room.reply && !room.reply.started) this.send({ t: "hush", guildId: room.guildId, replyId: room.reply.turnId, reason: "replaced" });
         room.reply = { turnId: e.turnId, sections: new Map(), held: new Map(), started: false, said: false };
+        room.working = false;
+        return;
+      case "tool.started":
+        if (e.subagentId?.startsWith("btw-")) return;
+        (room.running ??= new Set()).add(e.tool.id);
+        if (!e.subagentId) room.working = true;
+        // Another call straight after: the cue waits for the end of the burst.
+        this.cancelCue(room);
+        this.updateTyping(room);
+        return;
+      case "tool.backgrounded":
+        room.running?.delete(e.toolId);
+        this.updateTyping(room);
+        return;
+      case "tool.finished":
+        if (e.subagentId?.startsWith("btw-") || !room.running?.delete(e.tool.id)) return;
+        if (e.tool.status === "failed") {
+          this.cancelCue(room);
+          this.cue(room, "fail");
+        } else if (e.tool.status === "completed") {
+          this.cancelCue(room);
+          const timers = this.host.timers ?? realTimers;
+          room.completeCue = timers.set(() => {
+            room.completeCue = undefined;
+            this.cue(room, "complete");
+          }, this.host.knobs().completeCueDelayMs);
+        }
+        this.updateTyping(room);
         return;
       case "section.delta":
         if (e.subagentId || room.mode !== "talk") return;
@@ -270,11 +312,35 @@ export class VoiceRooms {
           }
         }
         room.floor.turnEnded();
+        room.working = false;
+        this.updateTyping(room);
         return;
       }
       default:
         return;
     }
+  }
+
+  /** Typing while the agent works: from its turn's first tool call to the turn's end, and while any tool runs. */
+  private updateTyping(room: Room): void {
+    const on = room.mode === "talk" && (room.working === true || (room.running?.size ?? 0) > 0);
+    if (on === (room.typing === true)) return;
+    room.typing = on;
+    this.send({ t: "sfx", guildId: room.guildId, typing: on });
+  }
+
+  private cue(room: Room, kind: "complete" | "fail"): void {
+    if (room.mode !== "talk" || this.rooms.get(room.guildId) !== room) return;
+    const now = (this.host.timers ?? realTimers).now();
+    if (room.lastCueAt !== undefined && now - room.lastCueAt < this.host.knobs().cueGapMs) return;
+    room.lastCueAt = now;
+    this.send({ t: "sfx", guildId: room.guildId, cue: kind });
+  }
+
+  private cancelCue(room: Room): void {
+    if (room.completeCue === undefined) return;
+    (this.host.timers ?? realTimers).clear(room.completeCue);
+    room.completeCue = undefined;
   }
 
   private speak(room: Room, sectionId: string, step: (c: SpeechChunker) => string[], ending = false): void {
@@ -426,6 +492,7 @@ export class VoiceRooms {
     if (!c || c.cloneId !== msg.cloneId) return;
     if (msg.state === "done" && msg.voiceId) {
       room.clone = undefined;
+      this.host.cloned?.({ userId: c.userId, name: c.name, voiceId: msg.voiceId });
       const key = this.host.elevenLabsKey();
       if (key) this.setVoice(room.guildId, { apiKey: key, voiceId: msg.voiceId });
     } else if (msg.state === "failed") room.clone = undefined;
@@ -451,7 +518,7 @@ function cloneText(c: NonNullable<Room["clone"]>, seconds: number, state: string
     case "making":
       return `-# Cloning ${c.name}'s voice: making it from ${Math.floor(seconds)} seconds of speech…`;
     case "done":
-      return `-# Speaking in ${c.name}'s cloned voice now.`;
+      return `-# Saved ${c.name}'s voice, and speaking in it now. \`/voice switch\` changes voice.`;
     default:
       return `-# Cloning ${c.name}'s voice failed${error ? `: ${error}` : ""}.`;
   }

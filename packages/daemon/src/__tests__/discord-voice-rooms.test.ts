@@ -189,6 +189,35 @@ describe("a call", () => {
     return { rooms, timers, toWorker, worker, engine, submitted, notes, posts, gateway, surfaces, edits };
   }
 
+  test("working sounds: typing while the agent works, one complete cue after a burst of calls, a fail cue at once", async () => {
+    const c = setup();
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
+    const sfx = () => c.toWorker.filter((m): m is Extract<DaemonToVoice, { t: "sfx" }> => m.t === "sfx").map((m) => m.typing ?? m.cue);
+    const tool = (type: "tool.started" | "tool.finished", id: string, status = "running", subagentId?: string) =>
+      c.engine({ type, sessionId: "s1", tool: { id, status }, ...(subagentId ? { subagentId } : {}) } as unknown as DaemonEvent);
+    c.engine({ type: "turn.started", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    tool("tool.started", "a");
+    tool("tool.finished", "a", "completed");
+    c.timers.advance(300);
+    tool("tool.started", "b");
+    tool("tool.finished", "b", "completed");
+    // Typing went on once, and stays on between calls (the turn is still working).
+    expect(sfx()).toEqual([true]);
+    c.timers.advance(DEFAULT_VOICE_KNOBS.completeCueDelayMs);
+    expect(sfx()).toEqual([true, "complete"]);
+    c.timers.advance(DEFAULT_VOICE_KNOBS.cueGapMs);
+    tool("tool.started", "c");
+    tool("tool.finished", "c", "failed");
+    expect(sfx()).toEqual([true, "complete", "fail"]);
+    c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    expect(sfx()).toEqual([true, "complete", "fail", false]);
+    // A side question (/btw) makes no sound; listening, nothing either.
+    tool("tool.started", "d", "running", "btw-1234");
+    await c.rooms.setMode("g", "listen");
+    tool("tool.started", "e");
+    expect(sfx()).toEqual([true, "complete", "fail", false]);
+  });
+
   test("a call that fails while its 'in the call' line is posting says it left, and why", async () => {
     const c = setup({ failJoin: "the codec wouldn't load" });
     await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });

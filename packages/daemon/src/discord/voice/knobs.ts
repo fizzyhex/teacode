@@ -50,6 +50,19 @@ export interface VoiceKnobs {
   bargeInMinSpeechMs: number;
   /** After a barge-in, the agent waits at least this long before it may speak again. */
   bargeInCooldownMs: number;
+
+  // --- Working sounds (typing, task cues) -------------------------------------
+  /** Level of the typing and cue sounds (1: as recorded in voice/sounds/; 0: off). */
+  sfxVolume: number;
+  /** How loud they stay under the agent's speech (0..1 of sfxVolume). */
+  sfxDuck: number;
+  /** Shortest and longest pause between typing phrases. */
+  typingGapMinMs: number;
+  typingGapMaxMs: number;
+  /** A completed tool call's cue waits this long: another call starting meanwhile replaces it (a burst gets one cue, at its end). */
+  completeCueDelayMs: number;
+  /** The least time between two cues. */
+  cueGapMs: number;
 }
 
 export const DEFAULT_VOICE_KNOBS: VoiceKnobs = {
@@ -72,6 +85,13 @@ export const DEFAULT_VOICE_KNOBS: VoiceKnobs = {
 
   bargeInMinSpeechMs: 180,
   bargeInCooldownMs: 1_000,
+
+  sfxVolume: 1,
+  sfxDuck: 0.45,
+  typingGapMinMs: 120,
+  typingGapMaxMs: 900,
+  completeCueDelayMs: 700,
+  cueGapMs: 1_500,
 };
 
 /** DEFAULT_VOICE_KNOBS with `overrides` (unknown keys and non-numbers are ignored). */

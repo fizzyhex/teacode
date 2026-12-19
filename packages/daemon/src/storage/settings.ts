@@ -122,6 +122,36 @@ export interface VoiceSettings {
   knobs?: Record<string, number>;
   /** The owner's own ElevenLabs key (cloned voices). */
   elevenLabsKey?: string;
+  /** Saved voice clones (/clone), in that key's ElevenLabs account. */
+  clones?: VoiceClone[];
+  /** The clone the agent talks in (its voice id); absent: its own voice. */
+  current?: string;
+}
+
+export interface VoiceClone {
+  name: string;
+  /** ElevenLabs voice id. */
+  voiceId: string;
+  /** The Discord user whose speech it was made from (cloning them again replaces it). */
+  userId?: string;
+  createdAt: string;
+}
+
+function parseClones(raw: unknown): VoiceClone[] {
+  if (!Array.isArray(raw)) return [];
+  const out: VoiceClone[] = [];
+  for (const c of raw) {
+    if (!c || typeof c !== "object") continue;
+    const r = c as Record<string, unknown>;
+    if (typeof r.name !== "string" || !r.name.trim() || typeof r.voiceId !== "string" || !r.voiceId.trim()) continue;
+    out.push({
+      name: r.name.trim(),
+      voiceId: r.voiceId.trim(),
+      ...(typeof r.userId === "string" && r.userId ? { userId: r.userId } : {}),
+      createdAt: typeof r.createdAt === "string" ? r.createdAt : new Date(0).toISOString(),
+    });
+  }
+  return out;
 }
 
 export function parseVoice(raw: unknown): VoiceSettings | undefined {
@@ -133,6 +163,8 @@ export function parseVoice(raw: unknown): VoiceSettings | undefined {
     for (const [k, v] of Object.entries(r.knobs as Record<string, unknown>)) if (typeof v === "number" && Number.isFinite(v)) knobs[k] = v;
   }
   const threads = typeof r.threads === "number" && r.threads >= 1 && r.threads <= 16 ? Math.floor(r.threads) : undefined;
+  const clones = parseClones(r.clones);
+  const current = str(r.current) && clones.some((c) => c.voiceId === str(r.current)) ? str(r.current) : undefined;
   const out: VoiceSettings = {
     enabled: r.enabled === true,
     ...(str(r.asr) ? { asr: str(r.asr) } : {}),
@@ -140,6 +172,8 @@ export function parseVoice(raw: unknown): VoiceSettings | undefined {
     ...(threads ? { threads } : {}),
     ...(Object.keys(knobs).length ? { knobs } : {}),
     ...(str(r.elevenLabsKey) ? { elevenLabsKey: str(r.elevenLabsKey) } : {}),
+    ...(clones.length ? { clones } : {}),
+    ...(current ? { current } : {}),
   };
   return out.enabled || Object.keys(out).length > 1 ? out : undefined;
 }

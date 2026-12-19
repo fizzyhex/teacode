@@ -40,10 +40,10 @@ export async function voiceCommand(host: CommandHost, where: Where, speaker: Spe
       if (!current || current.mode !== "talk") return void (await r.note("-# I'm not talking in a call here."));
       voice.hush(guildId);
       return void (await r.note("-# Stopped talking."));
-    case "local-voice":
-      if (!current) return void (await r.note("-# I'm not in a call in this server."));
-      voice.localVoice(guildId);
-      return void (await r.note("-# Back to my own voice."));
+    case "switch":
+      return void (await r.note(`-# ${voice.switchVoice(guildId, String(p.values.get("voice") ?? ""))}`));
+    case "delete":
+      return void (await r.note(`-# ${await voice.deleteVoice(guildId, String(p.values.get("voice") ?? ""))}`));
   }
 }
 

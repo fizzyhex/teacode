@@ -72,6 +72,8 @@ export type DaemonToVoice =
   /** Gather `seconds` of the user's speech, then make an ElevenLabs instant voice clone from it. */
   | { t: "clone"; guildId: string; userId: string; name: string; seconds: number; apiKey: string; cloneId: string }
   | { t: "cancelClone"; guildId: string; cloneId: string }
+  /** The agent's working sounds: typing on or off while it works, or a cue for a tool call that completed or failed. */
+  | { t: "sfx"; guildId: string; typing?: boolean; cue?: "complete" | "fail" }
   | { t: "shutdown" };
 
 export type VoiceToDaemon =

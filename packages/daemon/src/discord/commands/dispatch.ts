@@ -1017,6 +1017,8 @@ export class DiscordCommands {
       sessionId: routed?.sessionId ?? null,
       values: p.values,
       workspace: (src, q) => this.workspace.choices(src, q, { sessionId: routed?.sessionId ?? null, isOwner: speaker.level === "owner" }),
+      ...(this.host.voice ? { voiceClones: () => this.host.voice!.clones() } : {}),
+      ...(p.sub ? { sub: p.sub } : {}),
     }).catch(() => []);
     await r.autocomplete(choices);
   }
