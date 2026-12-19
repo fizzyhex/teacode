@@ -632,8 +632,10 @@ export class DaemonRpcServer implements UiCommandRouter {
   private async fileTranscript(sessionId: string): Promise<SessionFileTranscript | null> {
     const d = await this.engine.store.getSessionDetail(sessionId);
     if (!d) return null;
+    const shellDirs = await this.engine.shellDirs(sessionId);
     return {
       cwd: d.cwd,
+      ...(shellDirs ? { shellDirs } : {}),
       sections: [...d.sections, ...d.subagents.flatMap((s) => s.sections)],
       messages: [...d.messages, ...d.subagents.flatMap((s) => s.messages)],
       tools: [...d.tools, ...d.subagents.flatMap((s) => s.tools)],

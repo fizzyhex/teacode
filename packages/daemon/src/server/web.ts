@@ -11,6 +11,7 @@ import {
   referencedFilePaths,
 } from "@teacode/protocol/file-links";
 import { hardLinkNames } from "./hard-links.ts";
+import { hostPath, type ShellDirs } from "../sandbox/agent-paths.ts";
 import { getSessionChatDir, getSessionTmpDir, isSafeId, resolveCwd, type StoragePaths } from "../storage/paths.ts";
 import { isCompiled, shippedPwaDir } from "../runtime.ts";
 
@@ -454,8 +455,22 @@ export interface SessionFileSource {
   transcript(sessionId: string): Promise<SessionFileTranscript | null>;
 }
 
+/**
+ * Where a path the transcript names really is. Read as the agent's shell reads
+ * it (a sandbox's `~` and `/tmp`, Git Bash `/c/`); relative names resolve where
+ * the session's shell runs: its folder, or home when it has none.
+ */
+export function transcriptFileAbs(named: string, transcript: Pick<SessionFileTranscript, "cwd" | "shellDirs">): string {
+  const p = hostPath(named, transcript.shellDirs);
+  if (p === "~" || p.startsWith("~/")) return resolve(homedir(), p.slice(2));
+  if (isAbsoluteFilePath(p)) return resolve(p);
+  return resolve(resolveCwd(transcript.cwd), p);
+}
+
 export interface SessionFileTranscript {
   cwd?: string;
+  /** A sandboxed session's shell folders: where its `~` and `/tmp` really are. */
+  shellDirs?: ShellDirs;
   sections: Array<{ content: string }>;
   /** `author` absent: written before authors were recorded, which only the owner could. */
   messages: Array<{ files?: Array<{ path: string }>; author?: { kind: "owner" | "guest" } }>;
@@ -717,11 +732,7 @@ export async function serveSessionFile(
   const named = transcriptFilePaths(transcript, { forGuest: guest }).find((path) => fileRefId(path) === match[2]);
   if (!named) return refuse(404, "missing");
 
-  let abs: string;
-  if (named === "~" || named.startsWith("~/")) abs = resolve(homedir(), named.slice(2));
-  else if (isAbsoluteFilePath(named)) abs = resolve(named);
-  // Relative names resolve where the session's shell runs: its folder, or home when it has none.
-  else abs = resolve(resolveCwd(transcript.cwd), named);
+  const abs = transcriptFileAbs(named, transcript);
 
   // The owner and paired devices may open anything their own transcript links
   // (sensitive names, the daemon's own folder, files behind symlinks). The

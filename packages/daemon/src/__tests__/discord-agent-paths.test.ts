@@ -3,10 +3,11 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { renderAnswer } from "../discord/answer.ts";
 import { hostPath } from "../sandbox/agent-paths.ts";
+import { transcriptFileAbs } from "../server/web.ts";
 
 // A 1x1 PNG.
 const PNG = Buffer.from(
@@ -77,5 +78,16 @@ describe("renderAnswer with a sandbox's shell folders", () => {
     const shellDirs = { home: join(sbx, "home"), tmp: join(sbx, "tmp") };
     const r = renderAnswer("![x](~/x.png)", { cwd: join(root, "work"), denyRoots: [], allowRoots: [join(root, "elsewhere")], shellDirs });
     expect(r.files.size).toBe(0);
+  });
+});
+
+describe("the apps' linked files (transcriptFileAbs)", () => {
+  test("a sandboxed session's ~ and /tmp read from its sandbox", () => {
+    const shellDirs = { home: join(root, "home"), tmp: join(root, "tmp") };
+    expect(transcriptFileAbs("~/a.png", { shellDirs })).toBe(join(root, "home", "a.png"));
+    if (process.platform === "win32") expect(transcriptFileAbs("/tmp/b/burger.png", { shellDirs })).toBe(join(root, "tmp", "b", "burger.png"));
+  });
+  test("unsandboxed sessions keep the real home", () => {
+    expect(transcriptFileAbs("~/a.png", {})).toBe(resolve(homedir(), "a.png"));
   });
 });

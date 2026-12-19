@@ -8,9 +8,9 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { FilesStatResult } from "@teacode/protocol";
-import { fileLinkPath, isAbsoluteFilePath } from "@teacode/protocol/file-links";
+import { fileLinkPath } from "@teacode/protocol/file-links";
 import { resolveCwd } from "../storage/paths.ts";
-import { transcriptFilePaths, type SessionFileTranscript } from "./web.ts";
+import { transcriptFileAbs, transcriptFilePaths, type SessionFileTranscript } from "./web.ts";
 
 /** The git repository holding `dir`: the nearest folder up with a `.git`. */
 export function repoRootOf(dir: string): string | null {
@@ -30,11 +30,7 @@ export function statTranscriptFiles(transcript: SessionFileTranscript, paths: st
   const entries = paths.map((path) => {
     const p = fileLinkPath(path);
     if (!p || !named.has(p)) return { path, exists: false, dir: false };
-    let abs: string;
-    if (p === "~" || p.startsWith("~/")) abs = resolve(home, p.slice(2));
-    else if (isAbsoluteFilePath(p)) abs = resolve(p);
-    // Relative names resolve where the session's shell runs: its folder, or home when it has none.
-    else abs = resolve(resolveCwd(transcript.cwd), p);
+    const abs = transcriptFileAbs(p, transcript);
     try {
       const st = statSync(abs);
       return { path, absolutePath: abs, exists: true, dir: st.isDirectory() };

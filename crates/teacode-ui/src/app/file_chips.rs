@@ -359,8 +359,23 @@ pub(super) fn look_up_file(raw: &str, cwd: Option<&str>, section_path: Option<&s
 pub(super) fn look_up_session_file(session_id: Option<&str>, raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> FileLook {
     match session_id.filter(|id| super::session_files::is_remote_session(id)) {
         Some(id) => super::session_files::look_up(id, raw, cwd),
-        None => look_up_file(raw, cwd, section_path),
+        None => {
+            let look = look_up_file(raw, cwd, section_path);
+            match session_id {
+                // A path as the agent's shell spells it (a sandbox's `~`, Git Bash `/tmp`
+                // or `/c/`) may not be where this app looks: the daemon knows where it is.
+                Some(id) if !look.exists && shell_spelled(raw) => super::session_files::look_up(id, raw, cwd),
+                _ => look,
+            }
+        }
     }
+}
+
+/// Whether the agent's shell may read `raw` somewhere other than this app does:
+/// `~` (a sandboxed session's home is its own), and on Windows Git Bash's `/...`.
+fn shell_spelled(raw: &str) -> bool {
+    let t = raw.trim();
+    t == "~" || t.starts_with("~/") || (cfg!(windows) && t.starts_with('/') && !t.starts_with("//"))
 }
 
 /// Drops what's remembered about a file, so the next look reads the disk.
@@ -711,6 +726,14 @@ mod tests {
         assert_eq!(chip_label("C:\\work\\notes.txt", &t, Some("~/notes.txt")), ("~/notes.txt".into(), None));
         // A folder named in code is still a file target, never a web address.
         assert_eq!(file_link_target("file:packages/pwa/").unwrap().path, "packages/pwa/");
+    }
+
+    #[test]
+    fn shell_spelled_paths_ask_the_daemon() {
+        assert!(shell_spelled("~/pics/a.png"));
+        assert!(!shell_spelled("pics/a.png"));
+        assert!(!shell_spelled("//server/share/a.png"));
+        assert_eq!(shell_spelled("/tmp/b/burger.png"), cfg!(windows));
     }
 
     #[test]
