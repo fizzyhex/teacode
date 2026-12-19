@@ -1683,7 +1683,9 @@ export class DiscordService {
       {
         cwd: meta?.cwd,
         denyRoots: this.deps?.denyRoots ?? [this.opts.home],
-        ...(meta?.sandbox?.enabled && this.engine ? { allowRoots: this.engine.sandbox.sessionRoots(meta) } : {}),
+        ...(meta?.sandbox?.enabled && this.engine
+          ? { allowRoots: this.engine.sandbox.sessionRoots(meta), shellDirs: this.engine.sandbox.shellDirs(meta) }
+          : {}),
         emoji,
       },
       { maxMessages: 1 },
@@ -1884,7 +1886,9 @@ export class DiscordService {
       const files = {
         cwd: meta?.cwd,
         denyRoots: this.deps?.denyRoots ?? [this.opts.home],
-        ...(meta?.sandbox?.enabled && this.engine ? { allowRoots: this.engine.sandbox.sessionRoots(meta) } : {}),
+        ...(meta?.sandbox?.enabled && this.engine
+          ? { allowRoots: this.engine.sandbox.sessionRoots(meta), shellDirs: this.engine.sandbox.shellDirs(meta) }
+          : {}),
         emoji,
       };
       const lines = e.error ? null : shortReplyLines(markdown, emoji);

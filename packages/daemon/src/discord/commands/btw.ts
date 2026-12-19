@@ -179,9 +179,10 @@ export class BtwCommands {
     const emoji = host.emoji();
     const meta = sessionId ? await host.engine.store.loadMeta(sessionId).catch(() => null) : null;
     const allowRoots = sessionId ? await host.engine.sandboxRoots(sessionId).catch(() => []) : [];
+    const shellDirs = sessionId ? await host.engine.shellDirs(sessionId).catch(() => undefined) : undefined;
     const rendered = renderAnswer(
       markdown,
-      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
+      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), ...(shellDirs ? { shellDirs } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
       { maxMessages: 1 },
     );
     const [page] = await prepareRendered(rendered, (m) => host.log(m));
@@ -796,9 +797,10 @@ export class BtwCommands {
     const label = clipText(`${row.userName} asked /btw: ${row.question}`, COLLAPSIBLE_LABEL_CHARS);
     const meta = row.sessionId ? await host.engine.store.loadMeta(row.sessionId).catch(() => null) : null;
     const allowRoots = row.sessionId ? await host.engine.sandboxRoots(row.sessionId).catch(() => []) : [];
+    const shellDirs = row.sessionId ? await host.engine.shellDirs(row.sessionId).catch(() => undefined) : undefined;
     const rendered = renderAnswer(
       row.answer,
-      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
+      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), ...(shellDirs ? { shellDirs } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
       { maxMessages: 1 },
     );
     const [page] = await prepareRendered(rendered, (m) => host.log(m));

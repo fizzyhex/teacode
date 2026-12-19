@@ -30,6 +30,7 @@ import { looksLikeMedia } from "../server/web.ts";
 import { getDefaultStoragePaths, resolveCwd } from "../storage/paths.ts";
 import { pathInRoots } from "../sandbox/limits.ts";
 import { snapshotFileInRoots } from "../sandbox/safe-read.ts";
+import { hostPath, type ShellDirs } from "../sandbox/agent-paths.ts";
 
 /** Pictures an answer may upload (Discord's own per-file cap is higher; replies stay light). */
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -182,6 +183,8 @@ export function renderAnswer(
     cwd?: string;
     denyRoots: string[];
     allowRoots?: readonly string[];
+    /** A sandboxed session's shell folders: where its `~` and `/tmp` really are. */
+    shellDirs?: ShellDirs;
     emoji?: (key: string) => string | undefined;
     /** File names already used in the message this render may join (taken here too). */
     taken?: Set<string>;
@@ -210,11 +213,13 @@ export function renderAnswer(
     used.add(name);
     return name;
   };
+  // The paths as the agent's shell sees them (sandbox ~, Git Bash /tmp and /c/): read from where they are.
+  const at = (p: string) => hostPath(p, opts.shellDirs);
   for (const p of named) {
     const ext = extname(p).toLowerCase();
     if (!ext) continue;
     if (IMAGE_TYPES[ext]) {
-      const abs = uploadableImage(p, opts.cwd, opts.denyRoots, opts.allowRoots);
+      const abs = uploadableImage(at(p), opts.cwd, opts.denyRoots, opts.allowRoots);
       if (!abs) continue;
       const name = nameFor(abs, extname(abs).toLowerCase());
       files.set(name, abs);
@@ -222,7 +227,7 @@ export function renderAnswer(
       continue;
     }
     const svg = ext === ".svg";
-    const r = uploadableFile(p, opts.cwd, opts.denyRoots, opts.allowRoots, undefined, svg ? MAX_SVG_BYTES : MAX_FILE_BYTES);
+    const r = uploadableFile(at(p), opts.cwd, opts.denyRoots, opts.allowRoots, undefined, svg ? MAX_SVG_BYTES : MAX_FILE_BYTES);
     if (!r) continue;
     if ("tooBig" in r) {
       embeds.set(p, { name: basename(p), kind: "too-big" });
@@ -251,13 +256,13 @@ export function renderAnswer(
   // same rules as an embedded file.
   const links = new Map<string, Extract<LocalEmbed, { kind: "file" | "too-big" }>>();
   for (const p of linked) {
-    if (!isLinkedMedia(p) && !inCwd(p, opts.cwd)) continue;
+    if (!isLinkedMedia(p) && !inCwd(at(p), opts.cwd)) continue;
     const known = embeds.get(p);
     if (known?.kind === "file" || known?.kind === "too-big") {
       links.set(p, known);
       continue;
     }
-    const r = uploadableFile(p, opts.cwd, opts.denyRoots, opts.allowRoots, undefined, MAX_FILE_BYTES);
+    const r = uploadableFile(at(p), opts.cwd, opts.denyRoots, opts.allowRoots, undefined, MAX_FILE_BYTES);
     if (!r) continue;
     if ("tooBig" in r) {
       links.set(p, { name: basename(p), kind: "too-big" });
@@ -405,7 +410,7 @@ function freshName(taken: Set<string>, stem: string, ext: string): string {
  */
 export async function prepareEarlier(
   markdown: string,
-  opts: { cwd?: string; denyRoots: string[]; allowRoots?: readonly string[]; emoji?: (key: string) => string | undefined; taken: Set<string> },
+  opts: { cwd?: string; denyRoots: string[]; allowRoots?: readonly string[]; shellDirs?: ShellDirs; emoji?: (key: string) => string | undefined; taken: Set<string> },
   log: (msg: string) => void,
 ): Promise<PreparedMessage | null> {
   const rendered = renderAnswer(markdown, opts, { maxMessages: 1 });
@@ -491,6 +496,8 @@ export async function postAnswer(opts: {
   denyRoots: string[];
   /** A sandboxed session's folders: its pictures upload only from there. */
   allowRoots?: readonly string[];
+  /** A sandboxed session's shell folders: where its `~` and `/tmp` really are. */
+  shellDirs?: ShellDirs;
   log: (msg: string) => void;
   /** Synced application emoji by key (`details`, `check`); undefined: unicode. */
   emoji?: (key: string) => string | undefined;
@@ -499,7 +506,7 @@ export async function postAnswer(opts: {
   const out = opts.out ?? channelOutlet(rest, target.channelId);
   // Only so many messages fit where it goes: the rest is the response.md.
   const room = out.room();
-  const files = { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, emoji: opts.emoji };
+  const files = { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, shellDirs: opts.shellDirs, emoji: opts.emoji };
   const taken = new Set<string>();
   let before = opts.earlier?.trim() ? await prepareEarlier(opts.earlier, { ...files, taken }, opts.log) : null;
   const render = async (max: number): Promise<PreparedMessage[]> => {

@@ -120,6 +120,7 @@ import { teacodeKeeps, withProse } from "../context/model-behavior.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { resolveBashExecutable, ShellManager } from "../tools/shell.ts";
+import type { ShellDirs } from "../sandbox/agent-paths.ts";
 import { SandboxService, type SandboxServiceDeps } from "../sandbox/service.ts";
 import { classifySandboxUrl, sandboxPathRefusal, systemResolver, vetHost, type HostResolver } from "../sandbox/limits.ts";
 import { pinForRead } from "../sandbox/safe-read.ts";
@@ -940,6 +941,12 @@ export class SessionEngine {
    * for it (see sandbox/limits.ts). Null: the session runs unsandboxed and
    * `force` (a sandboxed shell's token) isn't set.
    */
+  /** A sandboxed session's shell folders (sandbox/agent-paths.ts); undefined when it isn't sandboxed. */
+  async shellDirs(sessionId: string): Promise<ShellDirs | undefined> {
+    const meta = await this.store.loadMeta(sessionId).catch(() => null);
+    return meta ? this.sandbox.shellDirs(meta) : undefined;
+  }
+
   async sandboxRoots(sessionId: string, force = false): Promise<string[] | null> {
     const meta = await this.store.loadMeta(sessionId).catch(() => null);
     if (!meta) return force ? [] : null;

@@ -128,9 +128,10 @@ export class ShareCommands {
     const emoji = this.deps.emoji();
     const meta = sessionId ? await host.engine.store.loadMeta(sessionId).catch(() => null) : null;
     const allowRoots = sessionId ? await host.engine.sandboxRoots(sessionId).catch(() => []) : [];
+    const shellDirs = sessionId ? await host.engine.shellDirs(sessionId).catch(() => undefined) : undefined;
     const rendered = renderAnswer(
       md,
-      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
+      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), ...(shellDirs ? { shellDirs } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
       { maxMessages },
     );
     return { pages: await prepareRendered(rendered, (m) => host.log(m)), overflow: Boolean(rendered.overflow) };

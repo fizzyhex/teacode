@@ -36,6 +36,7 @@ import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/path
 import { readSettings } from "../storage/settings.ts";
 import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
+import type { ShellDirs } from "./agent-paths.ts";
 import { DEFAULT_NETWORK_ALLOWLIST, DEFAULT_NETWORK_SUMMARY, onDefaultAllowlist } from "./allowlist.ts";
 import { probeAvailability } from "./availability.ts";
 import { systemResolver, vetHost, type HostResolver } from "./limits.ts";
@@ -802,6 +803,13 @@ export class SandboxService implements SandboxControl {
    * folder, its extra write folders, its sandbox folder, and its own chat and
    * temp folders (attachments, browser captures, offloaded tool output).
    */
+  /** A sandboxed session's shell folders (HOME, TEMP), for the paths its agent writes (agent-paths.ts). */
+  shellDirs(meta: SessionMeta): ShellDirs | undefined {
+    if (!meta.sandbox?.enabled) return undefined;
+    const dir = sessionSandboxDir(meta.id, { root: this.root });
+    return { home: join(dir, "home"), tmp: join(dir, "tmp") };
+  }
+
   sessionRoots(meta: SessionMeta): string[] {
     const paths = this.deps.store.paths;
     const roots: string[] = [];
