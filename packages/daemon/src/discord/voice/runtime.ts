@@ -14,7 +14,8 @@ import { isCompiled } from "../../runtime.ts";
 import { DEFAULT_VOICE_MODELS, modelDir, voiceModel, type VoiceModelSpec } from "./models.ts";
 import type { VoiceModelFiles, VoiceRuntimePaths } from "./protocol.ts";
 
-export const VOICE_RUNTIME_PACKAGES = { "@snazzah/davey": "0.1.12", "sherpa-onnx-node": "2.0.4" } as const;
+// opusscript lives here too, not in the daemon: compiled in, it looks for its .wasm on the build machine.
+export const VOICE_RUNTIME_PACKAGES = { "@snazzah/davey": "0.1.12", "sherpa-onnx-node": "2.0.4", opusscript: "0.1.1" } as const;
 
 export function voiceHome(home: string): string {
   return join(home, "voice");
@@ -37,8 +38,9 @@ export function runtimePaths(home: string): VoiceRuntimePaths | null {
   const pkg = join(nm, "@snazzah", daveyPlatform());
   const node = existsSync(pkg) ? readdirSync(pkg).find((f) => f.endsWith(".node")) : undefined;
   const sherpaJs = join(nm, "sherpa-onnx-node", "sherpa-onnx.js");
-  if (!node || !existsSync(sherpaJs)) return null;
-  return { daveyNode: join(pkg, node), sherpaJs };
+  const opusJs = join(nm, "opusscript", "index.js");
+  if (!node || !existsSync(sherpaJs) || !existsSync(opusJs)) return null;
+  return { daveyNode: join(pkg, node), sherpaJs, opusJs };
 }
 
 /** A model is installed when its folder holds something (downloads land in a .part folder first). */

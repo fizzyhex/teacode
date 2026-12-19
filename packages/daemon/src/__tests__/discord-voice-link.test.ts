@@ -40,6 +40,7 @@ describe("Discord voice transport", () => {
     const link = new DiscordLink({
       guildId: "800",
       channelId: "900",
+      opus: OpusScript,
       sendPayload: (p) => sent.push(p),
       status: (s) => statuses.push(s),
       log: () => {},

@@ -14,13 +14,15 @@ import {
   type DiscordGatewayAdapterLibraryMethods,
   type VoiceConnection,
 } from "@discordjs/voice";
-import OpusScript from "opusscript";
+import type OpusScript from "opusscript";
 import type { VoiceLink } from "./core.ts";
 import { FRAME_SAMPLES, stereoInt16ToMono } from "./engines.ts";
 
 export interface DiscordLinkOptions {
   guildId: string;
   channelId: string;
+  /** opusscript, loaded from the voice runtime (see runtime.ts). */
+  opus: typeof OpusScript;
   /** The gateway payload (opcode 4) for the daemon to send. */
   sendPayload: (payload: unknown) => void;
   status: (state: "connecting" | "ready" | "disconnected" | "destroyed", error?: string) => void;
@@ -31,12 +33,13 @@ export class DiscordLink implements VoiceLink {
   private adapter: DiscordGatewayAdapterLibraryMethods | null = null;
   readonly connection: VoiceConnection;
   private readonly decoders = new Map<string, OpusScript>();
-  private readonly encoder = new OpusScript(48_000, 2, OpusScript.Application.VOIP);
+  private readonly encoder: OpusScript;
   private audioCb: ((userId: string, mono: Float32Array) => void) | null = null;
   private goneCb: ((userId: string) => void) | null = null;
   private readonly subscribed = new Set<string>();
 
   constructor(private readonly opts: DiscordLinkOptions) {
+    this.encoder = new opts.opus(48_000, 2, opts.opus.Application.VOIP);
     this.encoder.setBitrate(64_000);
     this.connection = joinVoiceChannel({
       guildId: opts.guildId,
@@ -126,7 +129,7 @@ export class DiscordLink implements VoiceLink {
     stream.on("data", (packet: Buffer) => {
       let dec = this.decoders.get(userId);
       if (!dec) {
-        dec = new OpusScript(48_000, 2, OpusScript.Application.VOIP);
+        dec = new this.opts.opus(48_000, 2, this.opts.opus.Application.VOIP);
         this.decoders.set(userId, dec);
       }
       try {

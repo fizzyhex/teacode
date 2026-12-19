@@ -470,7 +470,7 @@ async function run(s: Scenario, e: Engines, real: boolean): Promise<Report> {
   let activeTurnChat: string[] = [];
   const rooms: VoiceRooms = new VoiceRooms({
     transport: () => transport,
-    init: () => ({ t: "init", runtime: { daveyNode: "", sherpaJs: "" }, models: {}, knobs }),
+    init: () => ({ t: "init", runtime: { daveyNode: "", sherpaJs: "", opusJs: "" }, models: {}, knobs }),
     knobs: () => knobs,
     botUserId: () => "bot",
     sendGateway: () => {},

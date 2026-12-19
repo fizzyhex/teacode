@@ -147,7 +147,7 @@ describe("a call", () => {
   const alice: CallMember = { user: { id: "u-alice", username: "alice", global_name: "Alice" } };
   const bob: CallMember = { user: { id: "u-bob", username: "bob" } };
 
-  function setup() {
+  function setup(opts: { failJoin?: string } = {}) {
     const timers = manualTimers();
     const toWorker: DaemonToVoice[] = [];
     let reply: (m: VoiceToDaemon) => void = () => {};
@@ -155,7 +155,9 @@ describe("a call", () => {
       reply = r;
       toWorker.push(msg);
       if (msg.t === "init") r({ t: "ready", versions: {} });
+      if (msg.t === "join" && opts.failJoin) r({ t: "status", guildId: msg.guildId, state: "destroyed", error: opts.failJoin });
     });
+    const edits: string[] = [];
     const submitted: { text: string; speaker: string }[] = [];
     const notes: string[] = [];
     const posts: string[] = [];
@@ -164,7 +166,7 @@ describe("a call", () => {
     const speaker = (who: CallMember): Speaker => ({ author: { id: "owner", kind: "owner", name: who.user.global_name ?? who.user.username }, level: "owner" });
     const rooms = new VoiceRooms({
       transport: () => transport,
-      init: () => ({ t: "init", runtime: { daveyNode: "x", sherpaJs: "y" }, models: {}, knobs: voiceKnobs() }),
+      init: () => ({ t: "init", runtime: { daveyNode: "x", sherpaJs: "y", opusJs: "z" }, models: {}, knobs: voiceKnobs() }),
       knobs: () => voiceKnobs(),
       botUserId: () => "bot",
       sendGateway: (p) => gateway.push(p),
@@ -177,15 +179,23 @@ describe("a call", () => {
         posts.push(md);
         return `m${posts.length}`;
       },
-      edit: async () => {},
+      edit: async (_c, id, md) => void edits.push(`${id} ${md}`),
       elevenLabsKey: () => null,
       log: () => {},
       timers,
     });
     const worker = (m: VoiceToDaemon) => reply(m);
     const engine = (e: DaemonEvent) => rooms.onEngineEvent(e);
-    return { rooms, timers, toWorker, worker, engine, submitted, notes, posts, gateway, surfaces };
+    return { rooms, timers, toWorker, worker, engine, submitted, notes, posts, gateway, surfaces, edits };
   }
+
+  test("a call that fails while its 'in the call' line is posting says it left, and why", async () => {
+    const c = setup({ failJoin: "the codec wouldn't load" });
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
+    expect(c.posts[0]).toContain("In the call");
+    expect(c.edits).toEqual(["m1 -# \u{1F399}\u{FE0F} Left the call: the codec wouldn't load."]);
+    expect(c.rooms.inGuild("g")).toBeNull();
+  });
 
   const said = (msgs: DaemonToVoice[]) => msgs.filter((m): m is Extract<DaemonToVoice, { t: "say" }> => m.t === "say");
   const flush = () => new Promise((r) => setTimeout(r, 0));

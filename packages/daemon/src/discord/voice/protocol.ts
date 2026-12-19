@@ -18,6 +18,8 @@ export interface VoiceRuntimePaths {
   daveyNode: string;
   /** sherpa-onnx-node's entry file. */
   sherpaJs: string;
+  /** opusscript's entry file (it loads its .wasm from beside it). */
+  opusJs: string;
 }
 
 /** A speech model on disk, as models.ts lays it out. */

@@ -2,6 +2,7 @@
 // the voice worker process. JSON lines in on stdin, out on stdout
 // (protocol.ts); stderr is its log. It ends when the daemon closes its stdin.
 
+import { createRequire } from "node:module";
 import { cloneVoice, elevenLabsTts } from "../elevenlabs.ts";
 import { DEFAULT_VOICE_KNOBS, type VoiceKnobs } from "../knobs.ts";
 import { lineParser, type DaemonToVoice, type VoiceToDaemon } from "../protocol.ts";
@@ -23,6 +24,7 @@ export async function runVoiceWorker(): Promise<void> {
   let knobs: VoiceKnobs = { ...DEFAULT_VOICE_KNOBS };
   let engines: Engines | null = null;
   let linkModule: typeof import("./discord-link.ts") | null = null;
+  let opus: typeof import("opusscript") | null = null;
   const calls = new Map<string, Call>();
 
   async function init(msg: Extract<DaemonToVoice, { t: "init" }>): Promise<void> {
@@ -31,6 +33,9 @@ export async function runVoiceWorker(): Promise<void> {
       // @discordjs/voice loads DAVE through davey-binding.cjs, which reads this.
       process.env.TEACODE_DAVEY_NODE = msg.runtime.daveyNode;
       const sherpa = loadSherpa(msg.runtime.sherpaJs);
+      opus = createRequire(import.meta.url)(msg.runtime.opusJs) as typeof import("opusscript");
+      // Fail here, at start, rather than when the first call is joined.
+      new opus(48_000, 2, opus.Application.VOIP).delete();
       if (!msg.models.vad || !msg.models.asr) throw new Error("the voice detector and speech recogniser aren't installed");
       const threads = msg.threads ?? 2;
       const [asr, tts] = await Promise.all([
@@ -56,12 +61,13 @@ export async function runVoiceWorker(): Promise<void> {
         for (const c of calls.values()) c.core.setKnobs(knobs);
         return;
       case "join": {
-        if (!engines || !linkModule) return void write({ t: "status", guildId: msg.guildId, state: "destroyed", error: "voice isn't ready" });
+        if (!engines || !linkModule || !opus) return void write({ t: "status", guildId: msg.guildId, state: "destroyed", error: "voice isn't ready" });
         call?.core.destroy();
         const guildId = msg.guildId;
         const link = new linkModule.DiscordLink({
           guildId,
           channelId: msg.channelId,
+          opus,
           sendPayload: (payload) => write({ t: "gateway", guildId, payload }),
           status: (state, error) => write({ t: "status", guildId, state, ...(error ? { error } : {}) }),
           log,

@@ -75,6 +75,9 @@ interface Room {
   state: "connecting" | "ready" | "disconnected" | "destroyed";
   /** The "listening" line in the call's chat. */
   indicator?: string;
+  /** Why it ended ("left", "moved", "gone" or the reason), once it has. */
+  ended?: string;
+  leftShown?: boolean;
   reply?: Reply;
   /** The ElevenLabs voice replies are said in (null: the local one). */
   voice: ElevenLabsVoice | null;
@@ -140,22 +143,29 @@ export class VoiceRooms {
     await this.host.setSurface(room.sessionId, opts.mode === "talk" ? "voice" : "voice-text");
     this.send({ t: "join", guildId: room.guildId, channelId: room.channelId, userId: this.host.botUserId(), mode: room.mode });
     room.indicator = (await this.host.post(room.channelId, indicatorText(room)).catch(() => null)) ?? undefined;
+    // Gone already (the worker stopped while this was posting): say so on it.
+    if (this.rooms.get(opts.guildId) !== room) await this.showLeft(room);
+  }
+
+  /** The call's "in the call" line says it left (once, whichever of join and leave gets there first). */
+  private async showLeft(room: Room): Promise<void> {
+    if (!room.indicator || room.leftShown) return;
+    room.leftShown = true;
+    await this.host.edit(room.channelId, room.indicator, leftText(room.ended ?? "left")).catch(() => {});
   }
 
   async leave(guildId: string, why: "left" | "moved" | "gone" = "left", note?: string): Promise<boolean> {
     const room = this.rooms.get(guildId);
     if (!room) return false;
     this.rooms.delete(guildId);
+    room.ended = note ?? why;
     room.floor.close();
     if (room.clone) this.send({ t: "cancelClone", guildId, cloneId: room.clone.cloneId });
     this.send({ t: "leave", guildId });
     // The worker leaves through the gateway too; this makes sure, should it be gone.
     this.host.sendGateway({ op: 4, d: { guild_id: guildId, channel_id: null, self_mute: false, self_deaf: false } });
     await this.host.setSurface(room.sessionId, "discord").catch(() => {});
-    if (room.indicator) {
-      const text = `-# ${MIC} Left the call${note ? `: ${note}` : why === "moved" ? " (moved to another)" : ""}.`;
-      await this.host.edit(room.channelId, room.indicator, text).catch(() => {});
-    }
+    await this.showLeft(room);
     if (this.rooms.size === 0) this.stopWorker();
     return true;
   }
@@ -421,6 +431,11 @@ export class VoiceRooms {
     } else if (msg.state === "failed") room.clone = undefined;
     if (c.message) await this.host.edit(room.channelId, c.message, cloneText(c, msg.seconds ?? 0, msg.state, msg.error)).catch(() => {});
   }
+}
+
+function leftText(why: string): string {
+  const tail = why === "left" || why === "gone" ? "" : why === "moved" ? " (moved to another)" : `: ${why}`;
+  return `-# ${MIC} Left the call${tail}.`;
 }
 
 function indicatorText(r: Room): string {
