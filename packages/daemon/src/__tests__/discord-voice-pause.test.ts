@@ -37,7 +37,7 @@ function call(heardText: () => string) {
       frame: () => void speechFrames++,
       silence() {},
       speaking() {},
-      onAudio: (cb) => void (onAudio = cb),
+      onAudio: (cb: (userId: string, mono: Float32Array) => void) => void (onAudio = cb),
       destroy() {},
     } as never,
     engines: { vad, asr, tts },
