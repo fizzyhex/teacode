@@ -39,6 +39,9 @@ import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models
 import { handleAgentApi } from "../server/agent-api.ts";
 import { readSettings, settingsInfo, writeSettings } from "../storage/settings.ts";
 
+/** Every optional tool present, so the prompt is the full static one whatever this machine has installed. */
+const allTools = async () => ({ webSearch: true, browser: true });
+
 const dirs: string[] = [];
 function scratch(): string {
   const d = mkdtempSync(join(tmpdir(), "teacode-memory-"));
@@ -413,7 +416,7 @@ function engineWith(home: string) {
   const adapter = new MockAdapter();
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
   registry.registerModels([MOCK_MODEL]);
-  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home, hints: new Set() }) });
+  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home, hints: new Set() }), capabilities: allTools });
   return { engine, adapter, store };
 }
 

@@ -24,6 +24,9 @@ import { handleAgentApi } from "../server/agent-api.ts";
 import { SessionStore } from "../storage/session-store.ts";
 import { writeSettings } from "../storage/settings.ts";
 
+/** Every optional tool present, so the prompt is the full static one whatever this machine has installed. */
+const allTools = async () => ({ webSearch: true, browser: true });
+
 /** SHA-256 of the vendor instructions and the static prompt before memory, stock mode or prose existed. */
 const LEGACY_SHA = {
   vendor: createHash("sha256").update(NATIVE_AGENT_INSTRUCTIONS).digest("hex"),
@@ -232,7 +235,7 @@ function engineWith(opts: { memory: boolean; behaviors?: Record<string, { stock?
   const registry = new ModelRegistry({ enableAgyProbe: false, openAICompat: null, customAdapters: new Map([["*", adapter]]) });
   registry.registerModels(Object.values(ROWS));
   registry.setModelBehaviors(opts.behaviors ?? {});
-  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home, hints: new Set() }) });
+  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home, hints: new Set() }), capabilities: allTools });
   return { engine, adapter, repo };
 }
 

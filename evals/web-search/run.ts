@@ -116,7 +116,7 @@ for (const s of scenarios) {
   console.log(`\n[${s.id}] session ${sessionId}`);
   for (const [turn, text] of s.turns.entries()) {
     const startedAt = Date.now();
-    let status: "done" | "timeout" = "done";
+    let status = "done" as "done" | "timeout";
     const finished = new Promise<void>((resolve) => {
       const off = rpc.onEvent((e: DaemonEvent) => {
         if (e.type === "turn.finished" && e.sessionId === sessionId && !e.subagentId) {

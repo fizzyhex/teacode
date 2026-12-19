@@ -32,6 +32,9 @@ import type { SessionLogEntry } from "../storage/session-store.ts";
 import { readSettings, writeSettings } from "../storage/settings.ts";
 import { rpcErrorCode, TestClient } from "./support/rpc-client.ts";
 
+/** Every optional tool present, so the prompt is the full static one whatever this machine has installed. */
+const allTools = async () => ({ webSearch: true, browser: true });
+
 /** What vendor agents were sent before stock mode existed: the bytes their caches hold. */
 const LEGACY_NATIVE_AGENT_INSTRUCTIONS = `You are running inside TeaCode, a desktop chat client that renders your replies as Markdown.
 Keep using your own tools for files, search and shell work. TeaCode adds a \`teacode\` MCP server whose \`bash\` tool has the \`tc\` CLI on PATH for things only TeaCode can do:
@@ -206,7 +209,7 @@ describe("byte stability", () => {
     };
     const registry = new ModelRegistry({ enableAgyProbe: false, openAICompat: null, customAdapters: new Map([["*", adapter]]) });
     registry.registerModels([model("mock", "pi-ai", { id: "alpha" })]);
-    const engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry });
+    const engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry, capabilities: allTools });
     try {
       const session = await engine.createSession({ title: "Turns" });
       const send = async (text: string) => {
@@ -327,7 +330,7 @@ describe("models.setBehavior over RPC", () => {
     root = await mkdtemp(join(tmpdir(), "teacode-behaviorrpc-"));
     const registry = new ModelRegistry({ enableAgyProbe: false, openAICompat: null });
     registry.registerModels([OPUS]);
-    engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry });
+    engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry, capabilities: allTools });
     start();
   });
 

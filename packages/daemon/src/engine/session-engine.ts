@@ -412,6 +412,11 @@ export class SessionEngine {
     }
   >();
   private uiRouter: UiCommandRouter | null = null;
+  /** Whether `tc web_search` has a backend and `tc browser` can run here (unavailable ones are left out of the prompt). */
+  private capabilities = async (): Promise<{ webSearch: boolean; browser: boolean }> => ({
+    webSearch: detectWebSearchAvailability(readSettings(teacodeHome()).webSearch).available,
+    browser: (this.uiRouter?.canDispatch?.("browser") ?? false) || Boolean(await locateAgentBrowser(teacodeHome())),
+  });
   /** Scheduled messages per session/subagent (see schedules.ts). */
   readonly schedules: Schedules;
   /** Compaction and context usage (engine/compactor.ts). */
@@ -509,8 +514,11 @@ export class SessionEngine {
       favicons?: FaviconService;
       /** The headless browsers (tests: a fake launcher). */
       headless?: HeadlessBrowsers;
+      /** Which optional tools this device has, for the prompt (tests: fixed, so prompts don't depend on the machine). */
+      capabilities?: () => Promise<{ webSearch: boolean; browser: boolean }>;
     } = {},
   ) {
+    if (opts.capabilities) this.capabilities = opts.capabilities;
     this.headless = opts.headless ?? defaultHeadlessBrowsers(teacodeHome());
     this.store = opts.store ?? new SessionStore();
     this.memory =
@@ -4253,10 +4261,7 @@ export class SessionEngine {
         // the prompt section here, the vendor line in the adapters.
         const memoryOn = this.memoryOnFor(freshMeta, effectiveRole, resolved.model);
         const magicImagesOn = this.magicImagesEnabled();
-        const webSearchOn = detectWebSearchAvailability(readSettings(teacodeHome()).webSearch).available;
-        const browserOn =
-          (this.uiRouter?.canDispatch?.("browser") ?? false) ||
-          Boolean(await locateAgentBrowser(teacodeHome()));
+        const { webSearch: webSearchOn, browser: browserOn } = await this.capabilities();
         const shellKind = resolveBashExecutable().kind;
         const built = buildMessagesFromLog(logEntries, effectiveRole, {
           memory: memoryOn,

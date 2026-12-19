@@ -31,6 +31,9 @@ import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { SessionStore } from "../storage/session-store.ts";
 import { rpcErrorCode, TestClient } from "./support/rpc-client.ts";
 
+/** Every optional tool present, so the prompt is the full static one whatever this machine has installed. */
+const allTools = async () => ({ webSearch: true, browser: true });
+
 const LAB_PROSE = "Write like a lab note.\nShort lines only.";
 const EMBEDDED = EMBEDDED_DISCORD_PROSE.trim();
 
@@ -166,7 +169,7 @@ beforeEach(() => {
   adapter = new ScriptedAdapter();
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[MODEL.provider, adapter]]) });
   registry.registerModels([MODEL]);
-  engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry });
+  engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry, capabilities: allTools });
   // A stand-in for discord/prose.md (never the real one), in CRLF as the repo has it.
   sourcePath = join(root, "prose.md");
   writeFileSync(sourcePath, "# Guide\r\n\r\nBe brief.\r\n");
