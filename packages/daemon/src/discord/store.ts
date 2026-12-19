@@ -94,10 +94,16 @@ export interface PasteRow {
   markdown?: string | null;
 }
 
-/** A `/btw` side-question exchange, kept in discord.db so Follow Up and Share survive daemon restarts. */
+/** A `/btw` side-question exchange, kept in discord.db so Follow Up, Details and Share survive daemon restarts. */
 export interface BtwRow {
   btwId: string;
   sessionId: string | null;
+  subagentId?: string | null;
+  turnId?: string | null;
+  toolCalls?: number;
+  viewed?: boolean;
+  answerVersion?: number;
+  notedVersion?: number;
   channelId: string;
   guildId: string | null;
   userId: string;
@@ -293,6 +299,16 @@ const MIGRATIONS: string[] = [
    );
    ALTER TABLE clipboard ADD COLUMN markdown TEXT;
    ALTER TABLE pastes ADD COLUMN markdown TEXT;`,
+  // /btw round 2: side-agent state (subagent_id, turn_id, tool counts, answer/noted versions) in an idempotent table.
+  `CREATE TABLE IF NOT EXISTS btw_state (
+     btw_id         TEXT PRIMARY KEY,
+     subagent_id    TEXT,
+     turn_id        TEXT,
+     tool_calls     INTEGER NOT NULL DEFAULT 0,
+     viewed         INTEGER NOT NULL DEFAULT 0,
+     answer_version INTEGER NOT NULL DEFAULT 1,
+     noted_version  INTEGER NOT NULL DEFAULT 0
+   );`,
 ];
 
 const parseIds = (raw: string): string[] => {
@@ -817,36 +833,55 @@ export class DiscordStore {
   // --- /btw side questions ----------------------------------------------------------
 
   addBtw(row: BtwRow): void {
-    this.db
-      .query(
-        `INSERT OR REPLACE INTO btw (
-           btw_id, session_id, channel_id, guild_id, user_id, user_name,
-           question, answer, ephemeral, interaction_token, message_id, shared, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.btwId,
-        row.sessionId,
-        row.channelId,
-        row.guildId,
-        row.userId,
-        row.userName,
-        row.question,
-        row.answer,
-        row.ephemeral ? 1 : 0,
-        row.interactionToken,
-        row.messageId,
-        row.shared ? 1 : 0,
-        row.createdAt,
-      );
+    this.db.transaction(() => {
+      this.db
+        .query(
+          `INSERT OR REPLACE INTO btw (
+             btw_id, session_id, channel_id, guild_id, user_id, user_name,
+             question, answer, ephemeral, interaction_token, message_id, shared, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.btwId,
+          row.sessionId,
+          row.channelId,
+          row.guildId,
+          row.userId,
+          row.userName,
+          row.question,
+          row.answer,
+          row.ephemeral ? 1 : 0,
+          row.interactionToken,
+          row.messageId,
+          row.shared ? 1 : 0,
+          row.createdAt,
+        );
+      this.db
+        .query(
+          `INSERT OR REPLACE INTO btw_state (
+             btw_id, subagent_id, turn_id, tool_calls, viewed, answer_version, noted_version
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.btwId,
+          row.subagentId ?? null,
+          row.turnId ?? null,
+          row.toolCalls ?? 0,
+          row.viewed ? 1 : 0,
+          row.answerVersion ?? 1,
+          row.notedVersion ?? 0,
+        );
+    })();
   }
 
   btw(btwId: string): BtwRow | null {
     const r = this.db
       .query(
-        `SELECT btw_id, session_id, channel_id, guild_id, user_id, user_name,
-                question, answer, ephemeral, interaction_token, message_id, shared, created_at
-         FROM btw WHERE btw_id = ?`,
+        `SELECT b.btw_id, b.session_id, b.channel_id, b.guild_id, b.user_id, b.user_name,
+                b.question, b.answer, b.ephemeral, b.interaction_token, b.message_id, b.shared, b.created_at,
+                s.subagent_id, s.turn_id, s.tool_calls, s.viewed, s.answer_version, s.noted_version
+         FROM btw b LEFT JOIN btw_state s ON s.btw_id = b.btw_id
+         WHERE b.btw_id = ?`,
       )
       .get(btwId) as {
       btw_id: string;
@@ -862,11 +897,23 @@ export class DiscordStore {
       message_id: string | null;
       shared: number;
       created_at: number;
+      subagent_id: string | null;
+      turn_id: string | null;
+      tool_calls: number | null;
+      viewed: number | null;
+      answer_version: number | null;
+      noted_version: number | null;
     } | null;
     if (!r) return null;
     return {
       btwId: r.btw_id,
       sessionId: r.session_id,
+      subagentId: r.subagent_id,
+      turnId: r.turn_id,
+      toolCalls: r.tool_calls ?? 0,
+      viewed: r.viewed === 1,
+      answerVersion: r.answer_version ?? 1,
+      notedVersion: r.noted_version ?? 0,
       channelId: r.channel_id,
       guildId: r.guild_id,
       userId: r.user_id,
@@ -881,12 +928,59 @@ export class DiscordStore {
     };
   }
 
-  updateBtwAnswer(btwId: string, answer: string): void {
-    this.db.query("UPDATE btw SET answer = ? WHERE btw_id = ?").run(answer, btwId);
+  updateBtwAnswer(
+    btwId: string,
+    answer: string,
+    run?: { subagentId?: string | null; turnId?: string | null; toolCalls?: number; viewed?: boolean },
+  ): void {
+    this.db.transaction(() => {
+      this.db.query("UPDATE btw SET answer = ? WHERE btw_id = ?").run(answer, btwId);
+      const existing = this.db
+        .query("SELECT subagent_id, turn_id, tool_calls, viewed, answer_version, noted_version FROM btw_state WHERE btw_id = ?")
+        .get(btwId) as {
+        subagent_id: string | null;
+        turn_id: string | null;
+        tool_calls: number;
+        viewed: number;
+        answer_version: number;
+        noted_version: number;
+      } | null;
+      const nextVersion = (existing?.answer_version ?? 1) + 1;
+      this.db
+        .query(
+          `INSERT INTO btw_state (btw_id, subagent_id, turn_id, tool_calls, viewed, answer_version, noted_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(btw_id) DO UPDATE SET
+             subagent_id = excluded.subagent_id,
+             turn_id = excluded.turn_id,
+             tool_calls = excluded.tool_calls,
+             viewed = excluded.viewed,
+             answer_version = excluded.answer_version`,
+        )
+        .run(
+          btwId,
+          run?.subagentId ?? existing?.subagent_id ?? null,
+          run?.turnId ?? existing?.turn_id ?? null,
+          run?.toolCalls ?? existing?.tool_calls ?? 0,
+          run?.viewed !== undefined ? (run.viewed ? 1 : 0) : (existing?.viewed ?? 0),
+          nextVersion,
+          existing?.noted_version ?? 0,
+        );
+    })();
   }
 
-  markBtwShared(btwId: string): void {
-    this.db.query("UPDATE btw SET shared = 1 WHERE btw_id = ?").run(btwId);
+  markBtwShared(btwId: string, notedVersion?: number): void {
+    this.db.transaction(() => {
+      this.db.query("UPDATE btw SET shared = 1 WHERE btw_id = ?").run(btwId);
+      if (notedVersion !== undefined) {
+        this.db
+          .query(
+            `INSERT INTO btw_state (btw_id, noted_version) VALUES (?, ?)
+             ON CONFLICT(btw_id) DO UPDATE SET noted_version = MAX(btw_state.noted_version, excluded.noted_version)`,
+          )
+          .run(btwId, notedVersion);
+      }
+    })();
   }
 
   setBtwMessage(btwId: string, messageId: string): void {

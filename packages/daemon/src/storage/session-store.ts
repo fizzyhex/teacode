@@ -363,6 +363,8 @@ export interface SubagentMeta {
   role?: AgentRole;
   /** A vendor agent's own subagent, mirrored (see SubagentDetail.vendor). */
   vendor?: "claude-code";
+  /** Hidden side-question subagent (`/btw`): kept out of UI subagent lists and main-turn Details. */
+  kind?: "btw";
   agentType?: string;
   prompt: string;
   status: SubagentStatus;
@@ -781,14 +783,16 @@ export class SessionStore {
   }
 
   /** The session's subagents' metas, oldest first (the order `Subagent #<n>` counts in). */
-  async listSubagentMetas(sessionId: string): Promise<SubagentMeta[]> {
+  async listSubagentMetas(sessionId: string, opts?: { includeHidden?: boolean }): Promise<SubagentMeta[]> {
     const dir = getSessionChatDir(this.paths, sessionId);
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     const out: SubagentMeta[] = [];
     for (const ent of entries) {
       if (!ent.isDirectory() || !ent.name.startsWith("sub-")) continue;
       const meta = await this.loadSubagentMeta(sessionId, ent.name.slice(4));
-      if (meta) out.push(meta);
+      if (!meta) continue;
+      if (!opts?.includeHidden && meta.kind === "btw") continue;
+      out.push(meta);
     }
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
@@ -802,7 +806,7 @@ export class SessionStore {
       if (!ent.isDirectory() || !ent.name.startsWith("sub-")) continue;
       const subagentId = ent.name.slice(4);
       const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
-      if (!subMeta) continue;
+      if (!subMeta || subMeta.kind === "btw") continue;
       const subLog = await this.readLog(sessionId, subagentId);
       const subTools = this.reconstructTools(subLog);
       const subTurns = this.reconstructTurns(subLog, subagentId);
@@ -1072,6 +1076,12 @@ export class SessionStore {
   // -------------------------------------------------------------------------
   // Append-Only JSONL Log
   // -------------------------------------------------------------------------
+
+  async seedSubagentLog(sessionId: string, subagentId: string, entries: readonly SessionLogEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    const logPath = join(getSessionChatDir(this.paths, sessionId, subagentId), "session.jsonl");
+    await writeFile(logPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  }
 
   async appendLog(
     sessionId: string,

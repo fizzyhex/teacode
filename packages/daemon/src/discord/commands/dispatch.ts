@@ -115,8 +115,12 @@ const ATTACHMENT_OPTIONS = ["attachment0", "attachment1", "attachment2", "attach
 export interface CommandsOptions {
   /** A handler still busy after this long is deferred (Discord allows 3 s). */
   deferMs?: number;
-  /** The clock Share's clipboard expires by (tests). */
+  /** The clock Share's clipboard and /btw tokens expire by (tests). */
   now?: () => number;
+  /** Least gap between /btw progress edits (tests: shorter). */
+  progressEditGapMs?: number;
+  /** How long before a still-running /btw switches to DM handoff (tests: shorter). */
+  btwTokenLifeMs?: number;
 }
 
 function refusal(have: CommandLevel | null, need: CommandLevel): string {
@@ -184,7 +188,12 @@ export class DiscordCommands {
     private readonly opts: CommandsOptions = {},
   ) {
     this.share = new ShareCommands({ host, emoji: () => host.emoji(), now: opts.now });
-    this.btw = new BtwCommands({ host, now: opts.now });
+    this.btw = new BtwCommands({
+      host,
+      now: opts.now,
+      progressEditGapMs: opts.progressEditGapMs,
+      tokenLifeMs: opts.btwTokenLifeMs,
+    });
     this.fineTune = new FineTuneCommands({ host, store: () => host.fineTune(), now: opts.now });
     this.workspace = new WorkspaceCommands(host);
     this.sandbox = new SandboxCommands(host);

@@ -67,6 +67,7 @@ import { isResearcherModelRef, resolveResearcherTarget } from "../models/researc
 import type { CanonicalMessage, ExternalToolChunk, ResearchBackendKind, SignedThinking, SteerResult, ToolResultMedia, VendorEvent } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
+import { activeContext } from "../context/active-context.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { estimatePromptTokens, isContextOverflowError, promptWasTruncated } from "../context/context-overflow.ts";
 import { cutOffNote, isDegenerateReply, truncatedReplyError } from "./degenerate-reply.ts";
@@ -268,6 +269,8 @@ interface AgentLoopOptions {
   researchBackend?: ResearchBackendKind;
   /** Cleaned user prompt to pre-clear via the Licensing subagent before the main turn starts. */
   licensingPrompt?: string;
+  /** Override surface for a subagent run (e.g. `/btw` writes with the Discord writing guide). */
+  overrideSurface?: SessionSurface;
   /** Show the turn a vendor agent started by itself (see VendorEvent "self_turn"): nothing is sent to it. */
   vendorAttach?: boolean;
 }
@@ -2092,75 +2095,199 @@ export class SessionEngine {
   }
 
   /**
-   * One-shot, tool-less, history-free side question (`/btw`). Reads the
-   * session's log read-only (never mutates session.jsonl, never queues behind
-   * or interrupts a running turn) and runs a single model call at low reasoning.
+   * Run a `/btw` side question with full agent tools, sandbox, and permissions,
+   * keeping its history in a hidden side subagent (`sub-btw-*`) separate from
+   * the main session's `session.jsonl`.
+   *
+   * - Sees the main conversation as read-only context (seeded once on creation).
+   * - Never queues behind or interrupts a running main turn.
+   * - Follow Up refinements pass `subagentId` to continue the same side history.
+   * - When `sessionId` is null (channel has no session yet), falls back to a
+   *   direct tool-less `sideStream` call so no stray session is created.
    */
-  async askSideQuestion(opts: {
+  async runSideQuestion(opts: {
     sessionId: string | null;
+    subagentId?: string | null;
     model: ModelInfo;
+    reasoning?: ReasoningLevel;
     question: string;
-    refine?: { originalQuestion: string; previousAnswer: string; request: string };
+    followUp?: string;
     surface?: SessionSurface;
+    onProgress?: (state: { label?: string; sites: string[]; toolCalls: number }) => void;
     signal?: AbortSignal;
-  }): Promise<{ text: string; model: ModelInfo }> {
-    const meta = opts.sessionId ? await this.store.loadMeta(opts.sessionId).catch(() => null) : null;
-    const surface = opts.surface ?? meta?.surface ?? "discord";
-    const prose = surface === "discord" && meta?.prose !== undefined ? meta.prose : undefined;
-    let systemPrompt: string;
-    let messages: CanonicalMessage[];
+  }): Promise<{
+    text: string;
+    model: ModelInfo;
+    subagentId: string | null;
+    turnId: string | null;
+    durationMs: number;
+    toolCalls: number;
+    sites: string[];
+  }> {
+    const reasoning = opts.reasoning ?? opts.model.defaultReasoning;
+    const startedAt = Date.now();
 
-    if (opts.refine) {
-      systemPrompt = buildMessagesFromLog([], "default", { surface, prose }).systemPrompt;
-      messages = [
-        { role: "user", content: opts.refine.originalQuestion },
-        { role: "assistant", content: opts.refine.previousAnswer },
-        { role: "user", content: opts.refine.request },
-      ];
-    } else {
-      const entries = opts.sessionId ? await this.store.readLog(opts.sessionId).catch(() => []) : [];
-      const built = buildMessagesFromLog(entries, "default", { surface, prose });
-      systemPrompt = built.systemPrompt;
-      messages = [...built.messages];
+    if (!opts.sessionId) {
+      // No session in this channel yet: direct side call without creating a stray session.
+      const surface = opts.surface ?? "discord";
+      const systemPrompt = buildMessagesFromLog([], "default", { surface }).systemPrompt;
       const sidePrompt = [
         "<side_question>",
-        "This is a quick one-off side question asked outside the main conversation. Answer directly from the context above in a single reply — no tools are available and this exchange is not saved to the conversation.",
+        "This is a /btw side question asked outside any main conversation. Answer directly and concisely.",
+        "</side_question>",
+        "",
+        opts.followUp ?? opts.question,
+      ].join("\n");
+      let text = "";
+      for await (const chunk of this.registry.sideStream({
+        model: opts.model,
+        systemPrompt,
+        messages: [{ role: "user", content: sidePrompt }],
+        tools: [],
+        reasoning,
+        surface,
+        signal: opts.signal,
+      })) {
+        if (chunk.type === "text_delta") text += chunk.delta;
+        else if (chunk.type === "text_break" && text.trim()) text += "\n\n";
+        else if (chunk.type === "error") throw new Error(chunk.message);
+      }
+      const trimmed = text.trim();
+      if (!trimmed) throw new Error("No answer was returned.");
+      return {
+        text: trimmed,
+        model: opts.model,
+        subagentId: null,
+        turnId: null,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        toolCalls: 0,
+        sites: [],
+      };
+    }
+
+    const sessionId = opts.sessionId;
+    const meta = await this.store.loadMeta(sessionId).catch(() => null);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const surface = opts.surface ?? meta.surface ?? "discord";
+
+    let subagentId = opts.subagentId ?? null;
+    const existingMeta = subagentId ? await this.store.loadSubagentMeta(sessionId, subagentId).catch(() => null) : null;
+    if (!subagentId || !existingMeta) {
+      subagentId = `btw-${randomUUID().slice(0, 8)}`;
+      await this.store.createSubagentDir(sessionId, subagentId);
+      const parentEntries = await this.store.readLog(sessionId).catch(() => []);
+      const active = activeContext(parentEntries);
+      const seedEntries = [...(active.summary ? [active.summary] : []), ...active.entries];
+      await this.store.seedSubagentLog(sessionId, subagentId, seedEntries);
+      const firstLine = opts.question.split(/\r?\n/)[0]?.trim() || "btw";
+      await this.store.saveSubagentMeta({
+        id: subagentId,
+        sessionId,
+        kind: "btw",
+        title: `btw: ${firstLine.length > 40 ? `${firstLine.slice(0, 39)}…` : firstLine}`,
+        model: `${opts.model.provider}/${opts.model.id}`,
+        displayName: opts.model.displayName,
+        effort: reasoning,
+        role: "default",
+        prompt: opts.question,
+        status: "running",
+        createdAt: new Date().toISOString(),
+      });
+      const agentText = [
+        "<side_question>",
+        "This is a /btw side question asked outside the main conversation. You can see the conversation above for context and use your normal tools if needed to answer accurately. Keep your answer focused on this side question; this exchange stays separate from the main conversation unless the user shares it.",
         "</side_question>",
         "",
         opts.question,
       ].join("\n");
-      const prev = messages[messages.length - 1];
-      if (prev && prev.role === "user") {
-        messages[messages.length - 1] = { ...prev, content: `${prev.content}\n\n${sidePrompt}` };
-      } else {
-        messages.push({ role: "user", content: sidePrompt });
+      await this.store.appendLog(
+        sessionId,
+        { type: "user", text: opts.question, agentText, mentions: [], sender: "user" },
+        subagentId,
+      );
+    } else if (opts.followUp) {
+      existingMeta.status = "running";
+      await this.store.saveSubagentMeta(existingMeta);
+      await this.store.appendLog(
+        sessionId,
+        { type: "user", text: opts.followUp, agentText: opts.followUp, mentions: [], sender: "user" },
+        subagentId,
+      );
+    }
+
+    const activeSubId = subagentId;
+    let turnId: string | null = null;
+    let latestLabel: string | undefined;
+    const toolIds = new Set<string>();
+    const sites: string[] = [];
+    const off = this.onEvent((e) => {
+      if (!("sessionId" in e) || e.sessionId !== sessionId) return;
+      if (!("subagentId" in e) || e.subagentId !== activeSubId) return;
+      if (e.type === "turn.started") {
+        turnId = e.turnId;
+      } else if (e.type === "tool.started") {
+        latestLabel = e.tool.title || e.tool.tool;
+        toolIds.add(e.tool.id);
+        opts.onProgress?.({ label: latestLabel, sites: [...sites], toolCalls: toolIds.size });
+      } else if (e.type === "tool.finished") {
+        toolIds.add(e.tool.id);
+        // Extract viewed hosts lazily if web_fetch / browser ran
+        const cmd = e.tool.command ?? "";
+        const urls = cmd.match(/https?:\/\/[^\s"'<>)]+/g) ?? [];
+        let changed = false;
+        for (const u of urls) {
+          try {
+            const host = new URL(u).hostname.replace(/^www\./, "");
+            if (host && !sites.includes(host)) {
+              sites.push(host);
+              changed = true;
+            }
+          } catch {
+            // ignore malformed urls
+          }
+        }
+        if (changed) opts.onProgress?.({ label: latestLabel, sites: [...sites], toolCalls: toolIds.size });
       }
-    }
+    });
 
-    const reasoning: ReasoningLevel = !opts.model.supportsReasoning
-      ? "none"
-      : opts.model.supportedReasoningLevels?.includes("low")
-        ? "low"
-        : (opts.model.supportedReasoningLevels?.[0] ?? "low");
-
-    let text = "";
-    for await (const chunk of this.registry.sideStream({
-      model: opts.model,
-      systemPrompt,
-      messages,
-      tools: [],
-      reasoning,
-      surface,
-      prose,
-      signal: opts.signal,
-    })) {
-      if (chunk.type === "text_delta") text += chunk.delta;
-      else if (chunk.type === "text_break" && text.trim()) text += "\n\n";
-      else if (chunk.type === "error") throw new Error(chunk.message);
+    try {
+      const summary = await this.holdTurn(sessionId, activeSubId, () =>
+        this.runAgentLoop(sessionId, {
+          subagentId: activeSubId,
+          overrideModel: opts.model,
+          overrideReasoning: reasoning,
+          role: "default",
+          overrideSurface: surface,
+        }),
+      );
+      const subMeta = await this.store.loadSubagentMeta(sessionId, activeSubId).catch(() => null);
+      if (subMeta) {
+        subMeta.status = "completed";
+        subMeta.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(subMeta);
+      }
+      const trimmed = summary.trim();
+      if (!trimmed) throw new Error("No answer was returned.");
+      return {
+        text: trimmed,
+        model: opts.model,
+        subagentId: activeSubId,
+        turnId,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        toolCalls: toolIds.size,
+        sites,
+      };
+    } catch (err) {
+      const subMeta = await this.store.loadSubagentMeta(sessionId, activeSubId).catch(() => null);
+      if (subMeta) {
+        subMeta.status = "failed";
+        subMeta.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(subMeta);
+      }
+      throw err;
+    } finally {
+      off();
     }
-    const trimmed = text.trim();
-    if (!trimmed) throw new Error("No answer was returned.");
-    return { text: trimmed, model: opts.model };
   }
 
   async pinSection(sessionId: string, sectionPath: string): Promise<void> {
@@ -4325,8 +4452,8 @@ export class SessionEngine {
         if (nativeAgent) await this.compactor.resetNativeAfterClear(sessionId, opts.subagentId, turnKey);
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
-        // Only the main chat writes for the session's surface (Discord): a subagent answers its parent.
-        const surface = !opts.subagentId && effectiveRole === "default" ? freshMeta.surface : undefined;
+        // Only the main chat (or an explicit override like `/btw`) writes for the session's surface (Discord).
+        const surface = opts.overrideSurface ?? (!opts.subagentId && effectiveRole === "default" ? freshMeta.surface : undefined);
         // A prose lab session writes by its own copy of the Discord writing guide.
         const prose = surface === "discord" ? freshMeta.prose : undefined;
         // The one memory gate (setting, role, stock mode, and not a sandboxed or prose lab session):

@@ -40,9 +40,10 @@ export async function turnTools(
   sessionId: string,
   turnId: string,
   running?: { startedAt: string },
+  subagentId?: string,
 ): Promise<TurnDetails | null> {
-  const entries = await store.readLog(sessionId);
-  const turn = store.reconstructTurns(entries).find((t) => t.id === turnId) ?? (running ? { startedAt: running.startedAt, finishedAt: undefined } : null);
+  const entries = await store.readLog(sessionId, subagentId);
+  const turn = store.reconstructTurns(entries, subagentId).find((t) => t.id === turnId) ?? (running ? { startedAt: running.startedAt, finishedAt: undefined } : null);
   if (!turn) return null;
   const end = turn.finishedAt ?? new Date().toISOString();
   const within = (list: ToolRunInfo[]) =>
@@ -50,8 +51,10 @@ export async function turnTools(
   const tools = within(store.reconstructTools(entries));
   // The sites, kept nowhere else once the turn is over: from its tool runs, and its subagents' in the same span.
   const subTools: ToolRunInfo[] = [];
-  for (const sub of await store.listSubagentMetas(sessionId).catch(() => [])) {
-    subTools.push(...store.reconstructTools(await store.readLog(sessionId, sub.id).catch(() => [])));
+  if (!subagentId) {
+    for (const sub of await store.listSubagentMetas(sessionId).catch(() => [])) {
+      subTools.push(...store.reconstructTools(await store.readLog(sessionId, sub.id).catch(() => [])));
+    }
   }
   const sites = within([...tools, ...within(subTools)]).flatMap((t) => viewedHosts(t));
   return { durationMs: Math.max(0, Date.parse(end) - Date.parse(turn.startedAt)), tools, sites };

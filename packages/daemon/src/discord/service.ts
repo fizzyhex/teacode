@@ -603,7 +603,12 @@ export class DiscordService {
         durationAfterMs: this.opts.progressDurationAfterMs,
         tickMs: this.opts.progressTickMs,
       }),
-      commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
+      commands: new DiscordCommands(this.commandHost(() => running), {
+        deferMs: this.opts.commandDeferMs,
+        now: this.opts.now,
+        progressEditGapMs: this.opts.progressEditGapMs,
+        btwTokenLifeMs: this.opts.answerOnlyMs,
+      }),
       gateway: this.gatewayFor(() => running, settings.token, restClient, this.intents()),
     };
     this.running = running;
@@ -1394,6 +1399,7 @@ export class DiscordService {
         return;
       }
       case "tool.finished": {
+        if (e.subagentId?.startsWith("btw-")) return;
         const t = this.turns.get(e.sessionId);
         if (!e.subagentId) t?.tools.add(e.tool.id);
         const hosts = viewedHosts(e.tool).filter((h) => t && !t.sites.includes(h));
