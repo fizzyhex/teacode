@@ -43,6 +43,8 @@ export class Hearing {
   private queue: Promise<void> = Promise.resolve();
   /** When anyone last stopped talking. */
   lastSpeechEnd = 0;
+  /** Utterances waiting for (or in) the recogniser. */
+  transcribing = 0;
   closed = false;
 
   constructor(
@@ -169,6 +171,7 @@ export class Hearing {
 
   /** One at a time, in the order they ended: transcription is seconds of CPU. */
   private transcribe(userId: string, samples: Float32Array, startedAt: number, endedAt: number): void {
+    this.transcribing++;
     this.queue = this.queue.then(async () => {
       if (this.closed) return;
       const t0 = this.now();
@@ -189,6 +192,7 @@ export class Hearing {
         this.events.log(`transcription failed: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         clearTimeout(timer);
+        this.transcribing--;
       }
     });
   }

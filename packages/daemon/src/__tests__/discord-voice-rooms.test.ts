@@ -279,6 +279,32 @@ describe("a call", () => {
     expect(c.rooms.speaks("s1")).toBe(false);
   });
 
+  test("at the turn's end, only its last message is still to come: what came before and wasn't said yet is passed over", async () => {
+    const c = setup();
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
+    c.engine({ type: "turn.started", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "Give me a sec, I'll check. Looking now. " } as DaemonEvent);
+    c.engine({ type: "section.updated", sessionId: "s1", section: { id: "r1", content: "Give me a sec, I'll check. Looking now." } } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r2", displayPath: "", delta: "Found it. It's at four. " } as DaemonEvent);
+    c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    const sent = c.toWorker.filter((m) => m.t === "say" || m.t === "skip");
+    const spoken = sent.filter((m): m is Extract<DaemonToVoice, { t: "say" }> => m.t === "say" && Boolean(m.text));
+    const r2 = spoken.findIndex((m) => m.text.startsWith("Found it"));
+    expect(r2).toBeGreaterThan(0);
+    expect(sent).toContainEqual({ t: "skip", guildId: "g", replyId: "t1", index: r2 });
+    // The skip goes before the end of the reply.
+    expect(sent.at(-1)).toMatchObject({ t: "say", final: true });
+  });
+
+  test("a turn of one message skips nothing", async () => {
+    const c = setup();
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
+    c.engine({ type: "turn.started", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "Hello there. How are you?" } as DaemonEvent);
+    c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    expect(c.toWorker.some((m) => m.t === "skip")).toBe(false);
+  });
+
   test("listen mode never speaks", async () => {
     const c = setup();
     await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "listen" });

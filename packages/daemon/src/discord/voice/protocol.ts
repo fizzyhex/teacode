@@ -67,6 +67,8 @@ export type DaemonToVoice =
   | { t: "say"; guildId: string; replyId: string; text: string; final?: boolean }
   /** Drop a reply (or everything queued, without `replyId`) and stop talking. */
   | { t: "hush"; guildId: string; replyId?: string; reason: "stale" | "replaced" | "stopped" }
+  /** The turn ended: chunks before `index` (its last message's first) that haven't started are passed over. */
+  | { t: "skip"; guildId: string; replyId: string; index: number }
   /** Say replies in this ElevenLabs voice from now on (null: back to the local voice). */
   | { t: "voice"; guildId: string; elevenlabs: ElevenLabsVoice | null }
   /** Gather `seconds` of the user's speech, then make an ElevenLabs instant voice clone from it. */

@@ -108,6 +108,9 @@ export async function runVoiceWorker(): Promise<void> {
       case "hush":
         call?.core.hush(msg.replyId, msg.reason);
         return;
+      case "skip":
+        call?.core.mouth.skipBefore(msg.replyId, msg.index);
+        return;
       case "voice":
         call?.core.setTts(msg.elevenlabs ? elevenLabsTts(msg.elevenlabs) : null);
         return;

@@ -66,6 +66,10 @@ interface Reply {
   held: Map<string, string>;
   started: boolean;
   said: boolean;
+  /** Chunks sent to be said so far. */
+  chunks: number;
+  /** Each message's first chunk (its index among the reply's). */
+  firstChunk: Map<string, number>;
 }
 
 interface Room {
@@ -269,7 +273,7 @@ export class VoiceRooms {
         room.floor.turnStarted();
         // An older reply still waiting for its moment is out of date now.
         if (room.reply && !room.reply.started) this.send({ t: "hush", guildId: room.guildId, replyId: room.reply.turnId, reason: "replaced" });
-        room.reply = { turnId: e.turnId, sections: new Map(), held: new Map(), started: false, said: false };
+        room.reply = { turnId: e.turnId, sections: new Map(), held: new Map(), started: false, said: false, chunks: 0, firstChunk: new Map() };
         room.working = false;
         return;
       case "tool.started":
@@ -314,6 +318,10 @@ export class VoiceRooms {
           if (e.stopped) this.send({ t: "hush", guildId: room.guildId, replyId: reply.turnId, reason: "stopped" });
           else {
             for (const id of reply.sections.keys()) this.speak(room, id, (c) => c.end(), true);
+            // Only its last message matters now: what came before and hasn't been said yet is passed over.
+            const last = [...reply.sections.keys()].at(-1);
+            const from = last === undefined ? reply.chunks : (reply.firstChunk.get(last) ?? reply.chunks);
+            if (from > 0) this.send({ t: "skip", guildId: room.guildId, replyId: reply.turnId, index: from });
             this.send({ t: "say", guildId: room.guildId, replyId: reply.turnId, text: "", final: true });
           }
         }
@@ -366,20 +374,22 @@ export class VoiceRooms {
       }
       reply.held.delete(sectionId);
       if (isQuietReply(text)) continue;
-      this.sayChunk(room, reply, text);
+      this.sayChunk(room, reply, sectionId, text);
     }
     if (ending) {
       const rest = reply.held.get(sectionId);
       reply.held.delete(sectionId);
-      if (rest && !isQuietReply(rest)) this.sayChunk(room, reply, rest);
+      if (rest && !isQuietReply(rest)) this.sayChunk(room, reply, sectionId, rest);
     }
   }
 
-  private sayChunk(room: Room, reply: Reply, markdown: string): void {
+  private sayChunk(room: Room, reply: Reply, sectionId: string, markdown: string): void {
     const { spoken, chat } = routeForVoice(markdown);
     if (chat.length) void this.host.post(room.channelId, chat.join("\n")).catch((err: unknown) => this.host.log(`voice: posting failed: ${String(err)}`));
     if (!spoken) return;
     reply.said = true;
+    if (!reply.firstChunk.has(sectionId)) reply.firstChunk.set(sectionId, reply.chunks);
+    reply.chunks++;
     this.send({ t: "say", guildId: room.guildId, replyId: reply.turnId, text: spoken });
   }
 

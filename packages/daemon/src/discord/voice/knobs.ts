@@ -46,8 +46,18 @@ export interface VoiceKnobs {
   interChunkGapMs: number;
 
   // --- Being interrupted (barge-in) -----------------------------------------
-  /** Someone talking this long over the agent stops it. Lower: stops faster, but coughs stop it too. */
+  /** Someone talking this long over the agent pauses it. Lower: pauses sooner, and for more coughs. */
   bargeInMinSpeechMs: number;
+  /** Paused, it stops for good once they've talked this long without a break. */
+  bargeInConfirmMs: number;
+  /** ...or once what they said comes out as at least this many words (or a one-word "stop", "wait"). */
+  bargeInMinWords: number;
+  /** Paused, and they've been quiet this long with no words to show for it: it was noise, and it carries on. */
+  falseInterruptionMs: number;
+  /** The longest it stays paused before carrying on. */
+  bargeInMaxPauseMs: number;
+  /** Carrying on, it goes back this far, so the words cut off are heard again. */
+  resumeRewindMs: number;
   /** After a barge-in, the agent waits at least this long before it may speak again. */
   bargeInCooldownMs: number;
 
@@ -84,6 +94,11 @@ export const DEFAULT_VOICE_KNOBS: VoiceKnobs = {
   interChunkGapMs: 0,
 
   bargeInMinSpeechMs: 180,
+  bargeInConfirmMs: 1_500,
+  bargeInMinWords: 2,
+  falseInterruptionMs: 1_000,
+  bargeInMaxPauseMs: 5_000,
+  resumeRewindMs: 400,
   bargeInCooldownMs: 1_000,
 
   sfxVolume: 1,

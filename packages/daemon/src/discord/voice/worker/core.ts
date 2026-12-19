@@ -47,6 +47,8 @@ export class VoiceCore {
   private readonly send: (msg: VoiceToDaemon) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private cooldownUntil = 0;
+  /** Someone talking over the agent: it's paused until it's clear whether they meant to. */
+  private interruption: { userId: string; onset: number; at: number; quietSince?: number } | null = null;
   private readonly localTts: TtsEngine | undefined;
   private readonly bed: SoundBed | null;
 
@@ -59,7 +61,10 @@ export class VoiceCore {
     this.localTts = opts.engines.tts;
     this.hearing = new Hearing(opts.engines, this.knobs, this.now, {
       speech: (userId, state, at) => this.send({ t: "speech", guildId, userId, state, at }),
-      utterance: (u) => this.send({ t: "utterance", guildId, ...u }),
+      utterance: (u) => {
+        this.heardWhilePaused(u);
+        this.send({ t: "utterance", guildId, ...u });
+      },
       log: (msg) => this.send({ t: "log", msg }),
     });
     this.mouth = new Mouth(
@@ -173,24 +178,69 @@ export class VoiceCore {
     return now - this.hearing.lastSpeechEnd >= this.knobs.speakAfterSilenceMs;
   }
 
-  /** Someone has been talking over the agent long enough: it stops at once. */
+  /**
+   * Someone talking over the agent pauses it at once. It stops for good when
+   * they meant it: they keep talking (bargeInConfirmMs), or what they said
+   * comes out as words (heardWhilePaused). A sound that comes to nothing (a
+   * cough, a door, the agent's own voice through someone's speakers) and it
+   * carries on from a little before where it paused.
+   */
   private checkBargeIn(): void {
+    const now = this.now();
+    if (this.interruption) return this.whilePaused(now);
     const replyId = this.mouth.current;
     if (!replyId || !this.mouth.playing) return;
-    const now = this.now();
     const over = this.hearing.talking().find((t) => now - t.onset >= this.knobs.bargeInMinSpeechMs);
-    if (!over) return;
+    if (!over || !this.mouth.pause()) return;
+    this.interruption = { userId: over.userId, onset: over.onset, at: now };
+  }
+
+  private whilePaused(now: number): void {
+    const i = this.interruption!;
+    // The reply went (hushed, or the call's mode changed): nothing to come back to.
+    if (!this.mouth.current || !this.mouth.isPaused) {
+      this.interruption = null;
+      return;
+    }
+    const talking = this.hearing.talking();
+    const long = talking.find((t) => now - t.onset >= this.knobs.bargeInConfirmMs);
+    if (long) return this.stopFor(long.userId, now, long.onset);
+    if (talking.length > 0) {
+      i.quietSince = undefined;
+      return;
+    }
+    i.quietSince ??= now;
+    const waited = now - i.at >= this.knobs.bargeInMaxPauseMs;
+    // What they said may still be on its way to words.
+    if (this.hearing.transcribing > 0 && !waited) return;
+    if (now - i.quietSince < this.knobs.falseInterruptionMs && !waited) return;
+    this.interruption = null;
+    this.mouth.resume();
+    this.send({ t: "log", msg: `carried on: what ${i.userId} said over it came to nothing` });
+  }
+
+  /** Paused, and what someone said comes out as words: they meant it. */
+  private heardWhilePaused(u: { userId: string; text: string; startedAt: number; endedAt: number }): void {
+    const i = this.interruption;
+    if (!i || u.endedAt < i.onset || !meantIt(u.text, this.knobs.bargeInMinWords)) return;
+    this.stopFor(u.userId, this.now(), u.startedAt);
+  }
+
+  private stopFor(userId: string, now: number, onset: number): void {
+    this.interruption = null;
+    const replyId = this.mouth.current;
+    if (!replyId) return;
     const [gone] = this.mouth.hush(replyId, "bargeIn");
     this.cooldownUntil = now + this.knobs.bargeInCooldownMs;
     this.send({
       t: "bargeIn",
       guildId: this.opts.guildId,
       replyId,
-      userId: over.userId,
+      userId,
       spoken: gone?.spoken ?? [],
       unspoken: gone?.unspoken ?? [],
       at: now,
-      stopMs: now - over.onset,
+      stopMs: now - onset,
     });
   }
 
@@ -209,4 +259,11 @@ export class VoiceCore {
       }
     }, FRAME_MS / 4);
   }
+}
+
+/** Words enough to mean an interruption: `minWords` of them, or one that asks it to stop. */
+export function meantIt(text: string, minWords: number): boolean {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+  if (words.length >= minWords) return true;
+  return words.length === 1 && /^(stop|wait|hold|hang|shush|quiet|pause|enough|no|nope)$/.test(words[0]!);
 }

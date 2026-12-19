@@ -1,7 +1,12 @@
 // The mouth: turns a reply's text chunks into audio and plays it, 20 ms at a
 // time. It speaks only into a silence (never over someone), synthesises each
 // chunk as soon as its text arrives (so audio is ready when the floor is), and
-// stops within a frame when someone talks over it (barge-in, decided by core.ts).
+// pauses within a frame when someone talks over it, then carries on or stops
+// (barge-in, decided by core.ts).
+//
+// A reply can have several chunks from several of the turn's messages; when
+// the turn ends, the ones before its last message that haven't started are
+// skipped (skipBefore): the one playing finishes, then the last message.
 
 import type { VoiceKnobs } from "../knobs.ts";
 import { DISCORD_RATE, FRAME_MS, FRAME_SAMPLES, monoToStereoInt16, resample, type TtsEngine } from "./engines.ts";
@@ -32,6 +37,8 @@ interface Chunk {
   synthDone: boolean;
   failed?: boolean;
   started: boolean;
+  /** Passed over: the turn moved on to its last message before it played. */
+  skipped?: boolean;
 }
 
 interface Reply {
@@ -61,6 +68,12 @@ export class Mouth {
   /** The working sounds (typing, cues), mixed under speech; null: none. */
   private bed: SoundBed | null = null;
   private bedOn = false;
+  /** Paused by someone talking over it (core.ts decides whether it carries on). */
+  private paused = false;
+  /** The chunk's last frames played, to go back over on carrying on. */
+  private recent: Float32Array[] = [];
+  /** Frames to play again before going on. */
+  private replay: Float32Array[] = [];
 
   constructor(
     tts: TtsEngine | undefined,
@@ -116,12 +129,48 @@ export class Mouth {
     if (r.final && r.chunks.length === 0) this.finish(r, false);
   }
 
+  /** Stop sending speech, keeping its place: someone is talking over it. False when it wasn't talking. */
+  pause(): boolean {
+    if (!this.talking || this.paused) return false;
+    this.paused = true;
+    const back = Math.round(this.knobs.resumeRewindMs / FRAME_MS);
+    this.replay = back > 0 ? this.recent.slice(-back) : [];
+    this.recent = [];
+    // The receiver's decoder fades out on a few silence frames instead of guessing.
+    this.silenceLeft = SILENCE_FRAMES;
+    return true;
+  }
+
+  /** Carry on from a pause, a little before where it stopped. */
+  resume(): void {
+    this.paused = false;
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  /**
+   * The turn has ended: of `replyId`'s chunks before `index` (its last message's
+   * first), those not yet started are passed over. The one playing finishes.
+   */
+  skipBefore(replyId: string, index: number): void {
+    const r = this.replies.find((x) => x.id === replyId);
+    if (!r) return;
+    for (const c of r.chunks) {
+      if (c.index >= index || c.started) continue;
+      c.skipped = true;
+      c.synthDone = true;
+      c.audio = [];
+    }
+  }
+
   /** Drop a reply (or all of them) and stop talking now. Returns what was dropped unsaid. */
   hush(replyId: string | undefined, reason: string): { replyId: string; spoken: string[]; unspoken: string[] }[] {
     const gone: { replyId: string; spoken: string[]; unspoken: string[] }[] = [];
     for (const r of [...this.replies]) {
       if (replyId && r.id !== replyId) continue;
-      const unspoken = r.chunks.slice(r.started ? r.playing : 0).map((c) => c.text);
+      const unspoken = r.chunks.slice(r.started ? r.playing : 0).filter((c) => !c.skipped).map((c) => c.text);
       // A chunk cut off mid-way counts as unspoken: the listener lost its end.
       gone.push({ replyId: r.id, spoken: [...r.spoken], unspoken });
       this.drop(r, reason, unspoken);
@@ -132,6 +181,9 @@ export class Mouth {
   close(): void {
     for (const r of [...this.replies]) r.abort.abort();
     this.replies.length = 0;
+    this.paused = false;
+    this.replay = [];
+    this.recent = [];
     this.bed?.clear();
     if (this.talking || this.bedOn) this.out.speaking(false);
     this.talking = false;
@@ -172,17 +224,26 @@ export class Mouth {
       this.silenceLeft--;
       return "silence";
     }
+    if (this.paused) return null;
     this.expire(now);
     const r = this.replies[0];
     if (!r) return null;
+    while (r.chunks[r.playing]?.skipped) r.playing++;
     if (!r.started) {
-      if (r.chunks.length === 0 || !this.floorFree(now)) return null;
+      const first = r.chunks[r.playing];
+      if (!first) {
+        // Everything it had was passed over.
+        if (r.final && r.chunks.length > 0) this.finish(r, false);
+        return null;
+      }
+      if (!this.floorFree(now)) return null;
       // Wait for the first chunk to have something to say: starting into an underrun stutters.
-      if (r.chunks[0]!.audio.length === 0 && !r.chunks[0]!.synthDone) return null;
+      if (first.audio.length === 0 && !first.synthDone) return null;
       r.started = true;
       this.talking = true;
       if (!this.bedOn) this.out.speaking(true);
     }
+    if (this.replay.length) return this.replay.shift()!;
     if (now < this.gapUntil) return null;
     const chunk = r.chunks[r.playing];
     if (!chunk) {
@@ -191,14 +252,21 @@ export class Mouth {
     }
     if (!chunk.started) {
       chunk.started = true;
+      this.recent = [];
       this.events.playing(r.id, chunk.index, chunk.text, "start", now);
     }
     const frame = this.take(chunk);
-    if (frame) return frame;
+    if (frame) {
+      // A copy: the frame itself gets the working sounds mixed into it.
+      this.recent.push(frame.slice());
+      if (this.recent.length > 50) this.recent.shift();
+      return frame;
+    }
     if (!chunk.synthDone) return null; // still being made: an underrun
     this.events.playing(r.id, chunk.index, chunk.text, "end", now);
     if (!chunk.failed) r.spoken.push(chunk.text);
     r.playing++;
+    while (r.chunks[r.playing]?.skipped) r.playing++;
     if (this.knobs.interChunkGapMs > 0) this.gapUntil = now + this.knobs.interChunkGapMs;
     if (r.playing >= r.chunks.length && r.final) this.finish(r, true);
     return null;
@@ -232,7 +300,7 @@ export class Mouth {
     if (!tts) return;
     r.synthesizing = (async () => {
       for (;;) {
-        const chunk = r.chunks.find((c) => !c.synthDone);
+        const chunk = r.chunks.find((c) => !c.synthDone && !c.skipped);
         if (!chunk || r.abort.signal.aborted) break;
         const engine = this.tts ?? tts;
         try {
@@ -280,6 +348,9 @@ export class Mouth {
   }
 
   private stopAudio(): void {
+    this.paused = false;
+    this.replay = [];
+    this.recent = [];
     if (!this.talking) return;
     this.talking = false;
     this.gapUntil = 0;
