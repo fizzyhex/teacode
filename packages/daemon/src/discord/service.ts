@@ -18,7 +18,7 @@ import {
   type GatewayMessageCreateDispatchData,
   type GatewayMessageReactionAddDispatchData,
 } from "discord-api-types/v10";
-import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput, ModelInfo } from "@teacode/protocol";
+import { ReasoningLevelSchema, type DaemonEvent, type DiscordConfigureResult, type DiscordStatus, type MediaAttachmentInput, type Mention, type ModelInfo, type ReasoningLevel } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
 import { ModelPolicyError, SteerRefusedError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
@@ -55,7 +55,8 @@ import { DiscordCommands } from "./commands/dispatch.ts";
 import { parseBtwMessage } from "./commands/btw.ts";
 import type { CommandHost, SubmitOptions } from "./commands/host.ts";
 import type { FineTuneRecord, FineTuneStore } from "../finetune/store.ts";
-import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedText } from "./commands/models.ts";
+import { currentModel, effortLevels, guestModels, inModels, mentionFor, modelKey, modelName, notAllowedText } from "./commands/models.ts";
+import { nearestLevel, setVoiceReasoning, voiceReasoning, type VoiceReasoning } from "./voice/effort.ts";
 import { processVoiceTransport } from "./voice/host.ts";
 import { voiceKnobs, type VoiceKnobs } from "./voice/knobs.ts";
 import { VoiceRooms, type CallMember } from "./voice/rooms.ts";
@@ -1397,12 +1398,16 @@ export class DiscordService {
     }
     let params: Record<string, unknown> = { sessionId, text, mentions: fallback ? [fallback] : [] };
     if (speaker.author.kind === "guest") params = this.deps.guestSendParams(params);
-    await engine.setSessionSurface(sessionId, r.voice.surfaceFor(sessionId) ?? "discord");
+    const surface = r.voice.surfaceFor(sessionId);
+    // A call it talks in thinks at the call's level (typed replies, in a call it only listens to, keep the session's).
+    const effort = surface === "voice" ? await this.voiceEffort(r, sessionId, (params.mentions as Mention[] | undefined)?.[0] ?? null) : undefined;
+    await engine.setSessionSurface(sessionId, surface ?? "discord");
     try {
       const { done } = await engine.submitChat({
         ...(params as unknown as ChatSendOptions),
         author: speaker.author,
         ...(friendGate ? { friendGate: true } : {}),
+        ...(effort ? { effort } : {}),
       });
       done.catch(() => {});
     } catch (err) {
@@ -1410,6 +1415,16 @@ export class DiscordService {
       if (err instanceof SteerRefusedError) return;
       throw err;
     }
+  }
+
+  /** The level a voice turn in `sessionId` thinks at, for the model that will answer it; undefined: the session's own. */
+  private async voiceEffort(r: Running, sessionId: string, mention: Mention | null): Promise<ReasoningLevel | undefined> {
+    const engine = this.engine;
+    const want = voiceReasoning(readSettings(this.opts.home).voice);
+    if (!engine || want === "session") return undefined;
+    const answering = mention ? engine.registry.resolveMention(mention) : await currentModel(engine, r.store, sessionId);
+    if (!answering?.model.supportsReasoning) return undefined;
+    return nearestLevel(want, effortLevels(answering.model));
   }
 
   /** `/voice …`: what the commands can ask of the calls. */
@@ -1424,6 +1439,22 @@ export class DiscordService {
       hush: (guildId) => running().voice.hush(guildId),
       clone: (guildId, userId, name, seconds) => running().voice.clone(guildId, userId, name, seconds),
       clones: () => listClones(this.opts.home).map((c) => c.name),
+      effort: async (guildId, level) => {
+        const home = this.opts.home;
+        if (level) {
+          if (level !== "session" && !ReasoningLevelSchema.safeParse(level).success) return `"${level}" isn't a reasoning level.`;
+          setVoiceReasoning(home, level as VoiceReasoning);
+        }
+        const now = voiceReasoning(readSettings(home).voice);
+        if (now === "session") return `${level ? "From now on, in" : "In"} calls I talk in, I think as hard as the session does.`;
+        // What it comes to for whoever answers in this server's call, if there's one.
+        const call = running().voice.inGuild(guildId);
+        const engine = this.engine;
+        const answering = call && engine ? await currentModel(engine, running().store, call.sessionId).catch(() => null) : null;
+        const actual = answering?.model.supportsReasoning ? nearestLevel(now, effortLevels(answering.model)) : undefined;
+        const note = actual && actual !== now ? ` (${modelName(answering!.model)} goes to ${actual})` : "";
+        return `${level ? "From now on, in" : "In"} calls I talk in, I think at ${now}${note}. Typed replies keep the session's level.`;
+      },
       switchVoice: (guildId, name) => {
         const home = this.opts.home;
         if (name === OWN_VOICE) {

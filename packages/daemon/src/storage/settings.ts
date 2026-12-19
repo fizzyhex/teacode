@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   AppIconSchema,
+  ReasoningLevelSchema,
+  type ReasoningLevel,
   DEFAULT_APP_ICON,
   appIconHasForm,
   type AppIcon,
@@ -126,6 +128,8 @@ export interface VoiceSettings {
   clones?: VoiceClone[];
   /** The clone the agent talks in (its voice id); absent: its own voice. */
   current?: string;
+  /** How hard it thinks in a call it talks in (`/voice effort`); absent: medium. "session": the session's own. */
+  reasoning?: ReasoningLevel | "session";
 }
 
 export interface VoiceClone {
@@ -165,6 +169,7 @@ export function parseVoice(raw: unknown): VoiceSettings | undefined {
   const threads = typeof r.threads === "number" && r.threads >= 1 && r.threads <= 16 ? Math.floor(r.threads) : undefined;
   const clones = parseClones(r.clones);
   const current = str(r.current) && clones.some((c) => c.voiceId === str(r.current)) ? str(r.current) : undefined;
+  const reasoning = r.reasoning === "session" || ReasoningLevelSchema.safeParse(r.reasoning).success ? (r.reasoning as ReasoningLevel | "session") : undefined;
   const out: VoiceSettings = {
     enabled: r.enabled === true,
     ...(str(r.asr) ? { asr: str(r.asr) } : {}),
@@ -174,6 +179,7 @@ export function parseVoice(raw: unknown): VoiceSettings | undefined {
     ...(str(r.elevenLabsKey) ? { elevenLabsKey: str(r.elevenLabsKey) } : {}),
     ...(clones.length ? { clones } : {}),
     ...(current ? { current } : {}),
+    ...(reasoning ? { reasoning } : {}),
   };
   return out.enabled || Object.keys(out).length > 1 ? out : undefined;
 }

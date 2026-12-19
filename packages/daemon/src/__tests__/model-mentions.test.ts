@@ -213,6 +213,21 @@ describe("chat.send with model handles", () => {
     const own = await send(formatModelHandle({ provider: "mock", model: "thinker", reasoning: "high" }), "medium");
     expect(own.reasoning).toBe("high");
   });
+
+  test("`effort` sets the level of the turn it starts, that turn only (a voice call's level)", async () => {
+    const session = await engine.createSession({ title: "New Session" });
+    const author = { kind: "owner", name: "me" };
+    const mentions = [{ agent: "Mock", provider: "mock", model: "thinker", reasoning: "high" }];
+    await (await engine.submitChat({ sessionId: session.id, text: "think hard", mentions, author } as never)).done;
+    expect(seen.at(-1)!.reasoning).toBe("high");
+    await (await engine.submitChat({ sessionId: session.id, text: "quick one", mentions: [], author, effort: "low" } as never)).done;
+    expect(seen.at(-1)!.reasoning).toBe("low");
+    // The session's agent keeps its level: the next typed message thinks as before.
+    const meta = await engine.store.loadMeta(session.id);
+    expect(meta?.activeAgents[0]).toMatchObject({ model: "thinker", reasoning: "high" });
+    await (await engine.submitChat({ sessionId: session.id, text: "and again", mentions: [], author } as never)).done;
+    expect(seen.at(-1)!.reasoning).toBe("high");
+  });
 });
 
 describe("models.setNickname over RPC", () => {

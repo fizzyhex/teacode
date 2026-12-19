@@ -48,6 +48,8 @@ export interface VoiceControl {
   switchVoice(guildId: string | null, name: string): string;
   /** Delete a saved clone (from ElevenLabs too). What happened, to show. */
   deleteVoice(guildId: string | null, name: string): Promise<string>;
+  /** How hard it thinks in calls it talks in: set it (a level, or "session"), or with none, say what it is. What to show. */
+  effort(guildId: string, level: string | null): Promise<string>;
 }
 
 export interface CommandHost {

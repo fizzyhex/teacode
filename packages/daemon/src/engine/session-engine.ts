@@ -240,6 +240,12 @@ export interface ChatSendOptions extends ChatSendPayload {
    * sandboxed then: sandboxed, a plain send; not, `steerOnly`.
    */
   friendGate?: boolean;
+  /**
+   * The reasoning level for the turn this message starts, that turn only (the
+   * session's agents keep theirs): a voice call's level. Ignored when it joins
+   * a running turn, or for a model that doesn't reason.
+   */
+  effort?: ReasoningLevel;
 }
 
 export interface ChatSendResult {
@@ -2676,7 +2682,7 @@ export class SessionEngine {
       });
       const done = this.holdTurn(sessionId, subagentId, async () => {
         try {
-          await this.startTurn(sessionId, subagentId, { author, payload, sender: internal.sender }, gotId);
+          await this.startTurn(sessionId, subagentId, { author, payload, sender: internal.sender, effort: opts.effort }, gotId);
         } catch (err) {
           failed(err);
           throw err;
@@ -3217,7 +3223,7 @@ export class SessionEngine {
   private async startTurn(
     sessionId: string,
     subagentId: string | undefined,
-    first?: { author: Author; payload: ChatSendPayload; sender?: "parent" },
+    first?: { author: Author; payload: ChatSendPayload; sender?: "parent"; effort?: ReasoningLevel },
     onMessageId?: (id: string) => void,
     /** Called once a turn is certain to run, just before it starts. */
     onRunning?: () => void,
@@ -3241,6 +3247,10 @@ export class SessionEngine {
       const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start", { sender: first.sender });
       onMessageId?.(prepared.entry.id);
       runOpts = prepared.runOpts;
+      // This turn's level only: the mention it runs with is a copy.
+      if (first.effort && runOpts?.primaryMention && !runOpts.overrideModel) {
+        runOpts = { ...runOpts, primaryMention: { ...runOpts.primaryMention, reasoning: first.effort } };
+      }
     }
     if (!runOpts) return false;
     onRunning?.();

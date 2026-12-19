@@ -46,6 +46,10 @@ export async function voiceCommand(host: CommandHost, where: Where, speaker: Spe
       return void (await r.note(`-# ${voice.switchVoice(guildId, String(p.values.get("voice") ?? ""))}`));
     case "delete":
       return void (await r.note(`-# ${await voice.deleteVoice(guildId, String(p.values.get("voice") ?? ""))}`));
+    case "effort": {
+      const level = p.values.get("level");
+      return void (await r.note(`-# ${await voice.effort(guildId, typeof level === "string" ? level : null)}`));
+    }
   }
 }
 

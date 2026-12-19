@@ -409,6 +409,22 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
         level: "owner",
         options: [{ name: "voice", description: "The clone", type: "string", required: true, autocomplete: "voice-clone" }],
       },
+      {
+        name: "effort",
+        description: "How hard I think in calls I talk in (default medium); with none, what it is now",
+        level: "drive",
+        options: [
+          {
+            name: "level",
+            description: "The reasoning level",
+            type: "string",
+            choices: [
+              { name: "Session's own", value: "session" },
+              ...(["none", "low", "medium", "high", "xhigh"] as const).map((l) => ({ name: l, value: l })),
+            ],
+          },
+        ],
+      },
     ],
   },
   {
