@@ -62,7 +62,7 @@ export interface BuildResult {
 }
 
 /** Packages @discordjs/voice (and prism-media) try at runtime and do without. */
-const VOICE_OPTIONAL_DEPS = ["@discordjs/opus", "node-opus", "ffmpeg-static", "sodium-native", "sodium", "libsodium-wrappers", "@stablelib/xchacha20poly1305", "@noble/ciphers"];
+export const VOICE_OPTIONAL_DEPS = ["@discordjs/opus", "node-opus", "ffmpeg-static", "sodium-native", "sodium", "libsodium-wrappers", "@stablelib/xchacha20poly1305", "@noble/ciphers"];
 
 /**
  * Compile the daemon for `target` (cross-compiling as needed). Needs the

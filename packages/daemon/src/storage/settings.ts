@@ -24,10 +24,12 @@ import {
   MagicImagesLicenceSchema,
   type MagicImagesLicence,
   type MagicImagesSetInput,
+  type VoiceSetInput,
   type SandboxToolsSettings,
 } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import { cleanIdleMinutes } from "../push/attendance.ts";
+import { DEFAULT_VOICE_MODELS } from "../discord/voice/models.ts";
 
 /** Daemon-wide settings kept in `<TEACODE_HOME>/settings.json`. */
 export interface DaemonSettings {
@@ -73,6 +75,8 @@ export interface DaemonSettings {
   magicImages?: MagicImagesSettings;
   /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep) and uv Python/yt-dlp. Off by default. */
   sandboxTools?: SandboxToolsSettings;
+  /** Discord voice calls (opt-in downloads). The ElevenLabs key stays here and is never sent to clients. */
+  voice?: VoiceSettings;
   /**
    * "Open sites from web results without asking" (Devices -> This device): in a sandboxed
    * session, the sites a `tc web_search` returned open without an ask until the turn ends
@@ -105,6 +109,48 @@ export interface MagicImagesSettings {
   licence: MagicImagesLicence;
   /** Hide sensitive/mature images (`mature=false`). On by default. */
   hideSensitive: boolean;
+}
+
+export interface VoiceSettings {
+  enabled: boolean;
+  /** Model ids (discord/voice/models.ts); absent: the defaults. */
+  asr?: string;
+  tts?: string;
+  /** CPU threads per speech model (default 2). */
+  threads?: number;
+  /** Overrides of discord/voice/knobs.ts (edit settings.json to tune). */
+  knobs?: Record<string, number>;
+  /** The owner's own ElevenLabs key (cloned voices). */
+  elevenLabsKey?: string;
+}
+
+export function parseVoice(raw: unknown): VoiceSettings | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const knobs: Record<string, number> = {};
+  if (r.knobs && typeof r.knobs === "object" && !Array.isArray(r.knobs)) {
+    for (const [k, v] of Object.entries(r.knobs as Record<string, unknown>)) if (typeof v === "number" && Number.isFinite(v)) knobs[k] = v;
+  }
+  const threads = typeof r.threads === "number" && r.threads >= 1 && r.threads <= 16 ? Math.floor(r.threads) : undefined;
+  const out: VoiceSettings = {
+    enabled: r.enabled === true,
+    ...(str(r.asr) ? { asr: str(r.asr) } : {}),
+    ...(str(r.tts) ? { tts: str(r.tts) } : {}),
+    ...(threads ? { threads } : {}),
+    ...(Object.keys(knobs).length ? { knobs } : {}),
+    ...(str(r.elevenLabsKey) ? { elevenLabsKey: str(r.elevenLabsKey) } : {}),
+  };
+  return out.enabled || Object.keys(out).length > 1 ? out : undefined;
+}
+
+export function mergeVoice(prev: VoiceSettings | undefined, patch: VoiceSetInput): VoiceSettings {
+  const next: VoiceSettings = { ...(prev ?? { enabled: false }) };
+  if (patch.enabled !== undefined) next.enabled = patch.enabled;
+  if (patch.asr !== undefined) next.asr = patch.asr.trim() || undefined;
+  if (patch.tts !== undefined) next.tts = patch.tts.trim() || undefined;
+  if (patch.elevenLabsKey !== undefined) next.elevenLabsKey = patch.elevenLabsKey.trim() || undefined;
+  return next;
 }
 
 export interface DiscordSettings {
@@ -369,6 +415,7 @@ export function readSettings(home: string): DaemonSettings {
   const webSearch = parseWebSearch(raw.webSearch);
   const magicImages = parseMagicImages(raw.magicImages);
   const sandboxTools = parseSandboxTools(raw.sandboxTools);
+  const voice = parseVoice(raw.voice);
   return {
     approvals: parseApprovals(raw),
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
@@ -385,6 +432,7 @@ export function readSettings(home: string): DaemonSettings {
     ...(webSearch ? { webSearch } : {}),
     ...(magicImages ? { magicImages } : {}),
     ...(sandboxTools ? { sandboxTools } : {}),
+    ...(voice ? { voice } : {}),
     ...(discord ? { discord } : {}),
   };
 }
@@ -452,6 +500,11 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
     const cleaned = parseMagicImages(patch.magicImages);
     if (cleaned) next.magicImages = cleaned;
     else delete next.magicImages;
+  }
+  if (patch.voice !== undefined) {
+    const cleaned = parseVoice(patch.voice);
+    if (cleaned) next.voice = cleaned;
+    else delete next.voice;
   }
   if (patch.sandboxTools !== undefined) {
     const cleaned = parseSandboxTools(patch.sandboxTools);
@@ -544,5 +597,11 @@ export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = 
       hideSensitive: s.magicImages?.hideSensitive !== false,
     },
     ...(s.sandboxTools ? { sandboxTools: s.sandboxTools } : {}),
+    voice: {
+      enabled: s.voice?.enabled === true,
+      asr: s.voice?.asr ?? DEFAULT_VOICE_MODELS.asr,
+      tts: s.voice?.tts ?? DEFAULT_VOICE_MODELS.tts,
+      hasElevenLabsKey: Boolean(s.voice?.elevenLabsKey),
+    },
   };
 }

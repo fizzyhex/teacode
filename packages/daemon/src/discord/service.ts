@@ -56,6 +56,12 @@ import { parseBtwMessage } from "./commands/btw.ts";
 import type { CommandHost, SubmitOptions } from "./commands/host.ts";
 import type { FineTuneRecord, FineTuneStore } from "../finetune/store.ts";
 import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedText } from "./commands/models.ts";
+import { processVoiceTransport } from "./voice/host.ts";
+import { voiceKnobs, type VoiceKnobs } from "./voice/knobs.ts";
+import { VoiceRooms, type CallMember } from "./voice/rooms.ts";
+import { voiceAbility, voiceInit } from "./voice/setup.ts";
+import { isQuietReply } from "./voice/speech-text.ts";
+import type { GatewaySendPayload } from "discord-api-types/v10";
 
 /** How long after turn.finished the answer waits, so late section writes (file watcher) land. */
 const DEFAULT_SETTLE_MS = 400;
@@ -238,6 +244,10 @@ interface Running {
   progress: ProgressLines;
   /** Preview Page: the session's headless browser tab, watched from the channel (page-preview.ts). */
   previews: PagePreviews;
+  /** Voice calls the bot is in (voice/rooms.ts). */
+  voice: VoiceRooms;
+  /** Who is in which voice channel: `<guild>:<user>` → channel id (VOICE_STATE_UPDATE). */
+  voiceStates: Map<string, string>;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -610,7 +620,10 @@ export class DiscordService {
         btwTokenLifeMs: this.opts.answerOnlyMs,
       }),
       gateway: this.gatewayFor(() => running, settings.token, restClient, this.intents()),
+      voice: null as unknown as VoiceRooms,
+      voiceStates: new Map(),
     };
+    running.voice = this.voiceRooms(() => running);
     this.running = running;
     // Network asks of sandboxed sessions become cards here.
     this.sandbox()?.setNetworkAsker((ask) => running.status.askNetwork(ask));
@@ -673,6 +686,7 @@ export class DiscordService {
     if (!r) return;
     this.running = null;
     this.automations?.stopped();
+    await r.voice.stop().catch((err: unknown) => this.log(`discord: leaving voice calls failed: ${describe(err)}`));
     r.presence.stopAll();
     r.progress.stopAll();
     r.previews.stop();
@@ -706,7 +720,13 @@ export class DiscordService {
       case GatewayDispatchEvents.GuildCreate: {
         // The bot is in this server (again): it posts there as itself.
         r.store.setBotAbsent(p.d.id, false);
-        const d = p.d as { roles?: { id: string; name: string }[]; channels?: { id: string; name?: string }[]; threads?: { id: string; name?: string }[] };
+        const d = p.d as {
+          roles?: { id: string; name: string }[];
+          channels?: { id: string; name?: string }[];
+          threads?: { id: string; name?: string }[];
+          voice_states?: { user_id: string; channel_id: string | null }[];
+        };
+        for (const v of d.voice_states ?? []) if (v.channel_id) r.voiceStates.set(`${p.d.id}:${v.user_id}`, v.channel_id);
         for (const role of d.roles ?? []) r.roles.set(role.id, role.name);
         for (const c of [...(d.channels ?? []), ...(d.threads ?? [])]) if (c.name) r.channels.set(c.id, c.name);
         return;
@@ -722,6 +742,19 @@ export class DiscordService {
       case GatewayDispatchEvents.GuildRoleCreate:
       case GatewayDispatchEvents.GuildRoleUpdate:
         r.roles.set(p.d.role.id, p.d.role.name);
+        return;
+      case GatewayDispatchEvents.VoiceStateUpdate: {
+        const d = p.d;
+        if (d.guild_id) {
+          const key = `${d.guild_id}:${d.user_id}`;
+          if (d.channel_id) r.voiceStates.set(key, d.channel_id);
+          else r.voiceStates.delete(key);
+        }
+        r.voice.voiceState(d as Parameters<VoiceRooms["voiceState"]>[0]);
+        return;
+      }
+      case GatewayDispatchEvents.VoiceServerUpdate:
+        r.voice.voiceServer(p.d);
         return;
       case GatewayDispatchEvents.MessageCreate:
         void this.track(this.onMessage(r, p.d)).catch((err: unknown) => this.log(`discord: message failed: ${describe(err)}`));
@@ -768,7 +801,7 @@ export class DiscordService {
     const route = waiting ? ({ kind: "choice" } as const) : routeMessage(msg, {
           botUserId: r.botUserId,
           store: r.store,
-          addressed: Boolean(speaker.pass) && r.access.passChannel(msg.author.id) === msg.channel_id,
+          addressed: (Boolean(speaker.pass) && r.access.passChannel(msg.author.id) === msg.channel_id) || r.voice.isCallChat(msg.channel_id),
         });
     if (!route) return;
 
@@ -904,8 +937,8 @@ export class DiscordService {
       });
     }
     // Every session Discord talks to (made, forked, personal or bound) writes for Discord:
-    // its system prompt carries the Discord writing guide from this turn on.
-    await engine.setSessionSurface(sessionId, "discord");
+    // its system prompt carries the Discord writing guide from this turn on (in a call, the call's).
+    await engine.setSessionSurface(sessionId, r.voice.surfaceFor(sessionId) ?? "discord");
     // Before sending: a quick turn may finish before submitChat even returns.
     if (!noFollowUp) r.presence.start(sessionId, trigger);
     try {
@@ -1290,7 +1323,88 @@ export class DiscordService {
       images: (list, skipped) => this.images(list, skipped),
       download: (url, maxBytes) => this.download(url, maxBytes),
       fineTune: () => this.deps?.fineTune?.() ?? null,
+      voice: this.voiceControl(running),
       log: (msg) => this.log(msg),
+    };
+  }
+
+  // --- voice calls ----------------------------------------------------------------
+
+  private voiceRooms(running: () => Running): VoiceRooms {
+    let knobs: VoiceKnobs = voiceKnobs(readSettings(this.opts.home).voice?.knobs);
+    return new VoiceRooms({
+      transport: () => processVoiceTransport(),
+      init: () => {
+        const init = voiceInit(this.opts.home);
+        if (typeof init !== "string") knobs = init.knobs;
+        return init;
+      },
+      knobs: () => knobs,
+      botUserId: () => running().botUserId,
+      sendGateway: (payload) =>
+        void running()
+          .gateway.send(payload as GatewaySendPayload)
+          .catch((err: unknown) => this.log(`discord: voice gateway send failed: ${describe(err)}`)),
+      speaker: (guildId, who) => (who.user.bot ? null : running().access.speaker(who.user, guildId, who.member)),
+      member: async (guildId, userId) => {
+        const m = await running().rest.member(guildId, userId);
+        return m.user ? ({ user: m.user, member: m } as CallMember) : null;
+      },
+      submit: (sessionId, text, speaker, friendGate) => this.voiceSubmit(running(), sessionId, text, speaker, friendGate),
+      note: async (sessionId, text) => this.engine?.injectNote(sessionId, text),
+      setSurface: async (sessionId, surface) => this.engine?.setSessionSurface(sessionId, surface),
+      post: async (channelId, markdown) => {
+        const msg = await running().rest.send(channelId, { content: markdown.slice(0, 2000), flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
+        return msg.id;
+      },
+      edit: async (channelId, messageId, markdown) => {
+        await running().rest.edit(channelId, messageId, { content: markdown.slice(0, 2000), allowed_mentions: { parse: [] } });
+      },
+      elevenLabsKey: () => readSettings(this.opts.home).voice?.elevenLabsKey ?? null,
+      log: this.log,
+    });
+  }
+
+  /** What was said in a call, into its session as the last speaker (the model as for an unaddressed message). */
+  private async voiceSubmit(r: Running, sessionId: string, text: string, speaker: Speaker, friendGate: boolean): Promise<void> {
+    const engine = this.engine;
+    if (!engine || !this.deps) return;
+    if (friendGate && !this.sandbox()) return;
+    let fallback = r.store.defaultMention(sessionId);
+    if (speaker.author.kind === "guest") {
+      const allowed = this.guestModels();
+      const current = await currentModel(engine, r.store, sessionId);
+      if (!current || !inModels(allowed, current.model)) fallback = allowed[0] ? mentionFor(allowed[0]) : null;
+    }
+    let params: Record<string, unknown> = { sessionId, text, mentions: fallback ? [fallback] : [] };
+    if (speaker.author.kind === "guest") params = this.deps.guestSendParams(params);
+    await engine.setSessionSurface(sessionId, r.voice.surfaceFor(sessionId) ?? "discord");
+    try {
+      const { done } = await engine.submitChat({
+        ...(params as unknown as ChatSendOptions),
+        author: speaker.author,
+        ...(friendGate ? { friendGate: true } : {}),
+      });
+      done.catch(() => {});
+    } catch (err) {
+      // A friend's words can't start a turn in an unsandboxed session: they're heard, not answered.
+      if (err instanceof SteerRefusedError) return;
+      throw err;
+    }
+  }
+
+  /** `/voice …`: what the commands can ask of the calls. */
+  private voiceControl(running: () => Running): NonNullable<CommandHost["voice"]> {
+    return {
+      ability: () => voiceAbility(this.opts.home),
+      channelOf: (guildId, userId) => running().voiceStates.get(`${guildId}:${userId}`) ?? null,
+      inGuild: (guildId) => running().voice.inGuild(guildId),
+      join: (opts) => running().voice.join(opts),
+      leave: (guildId) => running().voice.leave(guildId),
+      setMode: (guildId, mode) => running().voice.setMode(guildId, mode),
+      hush: (guildId) => running().voice.hush(guildId),
+      clone: (guildId, userId, name, seconds) => running().voice.clone(guildId, userId, name, seconds),
+      localVoice: (guildId) => running().voice.setVoice(guildId, null),
     };
   }
 
@@ -1340,6 +1454,7 @@ export class DiscordService {
     // Prose lab runs only look like Discord sessions: nothing of theirs goes to Discord.
     if ("sessionId" in e && this.engine?.isLabSession(e.sessionId)) return;
     r.status.onEvent(e);
+    r.voice.onEngineEvent(e);
     const mirrored = r.mirror.onEvent(e);
     if (mirrored) void this.track(mirrored);
     switch (e.type) {
@@ -1479,6 +1594,8 @@ export class DiscordService {
   private checkLive(r: Running, sessionId: string): void {
     const t = this.turns.get(sessionId);
     if (!t || t.over) return;
+    // In a call it talks in, its replies are spoken, not posted.
+    if (r.voice.speaks(sessionId)) return;
     if (t.live) {
       if (t.live.state === "checking") t.live.again = true;
       return;
@@ -1626,6 +1743,8 @@ export class DiscordService {
   ): Promise<void> {
     const engine = this.engine;
     if (!engine) return;
+    // In a call it talks in, the answer was spoken (voice/rooms.ts); what's better read went to the chat.
+    if (r.voice.speaks(e.sessionId) && !triggers.some((t) => t.answerOnly)) return;
     // The latest Discord message the turn answered; a turn started elsewhere goes to the bound channel.
     const latest = triggers[triggers.length - 1];
     // Earlier prompts asked where the bot isn't: their placeholders point at the answer.
@@ -1673,7 +1792,9 @@ export class DiscordService {
     const said = sections.filter((s) => s.content.trim());
     const final = said.at(-1);
     const liveIsAnswer = Boolean(live && final?.id === live.sectionId);
-    const markdown = liveIsAnswer ? "" : (final?.content.trim() ?? "");
+    let markdown = liveIsAnswer ? "" : (final?.content.trim() ?? "");
+    // In a call, "(quiet)" is the agent choosing to say nothing.
+    if (markdown && r.voice.roomOf(e.sessionId) && isQuietReply(markdown)) markdown = "";
     const earlier = said
       .slice(0, -1)
       .filter((s) => s.id !== live?.sectionId)

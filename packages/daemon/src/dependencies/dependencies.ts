@@ -13,6 +13,7 @@ import {
   nativeName,
 } from "../browser/agent-browser.ts";
 import type { SandboxService } from "../sandbox/service.ts";
+import { removeVoiceInstall, startVoiceInstall, voiceInstallInfo } from "../discord/voice/setup.ts";
 
 export interface WebSearchAvailability {
   available: boolean;
@@ -233,12 +234,13 @@ export async function getDeviceDependenciesInfo(deps: {
               ? "Setting up Python packages and yt-dlp…"
               : `Python setup: ${toolsStatus.python}`,
     },
+    voice: voiceInstallInfo(deps.home),
   };
 }
 
 export async function installDeviceDependency(
   target: DependencyInstallTarget,
-  deps: { home: string; sandbox: SandboxService },
+  deps: { home: string; sandbox: SandboxService; changed?: () => void },
 ): Promise<{ ok: boolean; output: string; dependencies: DeviceDependenciesInfo }> {
   let result: { ok: boolean; output: string };
 
@@ -307,6 +309,12 @@ export async function installDeviceDependency(
       result = { ok: true, output: "Enabled sandbox Python & yt-dlp; setting up in background." };
       break;
     }
+    case "voice":
+      result = startVoiceInstall(deps.home, () => deps.changed?.());
+      break;
+    case "voice-remove":
+      result = removeVoiceInstall(deps.home);
+      break;
   }
 
   const dependencies = await getDeviceDependenciesInfo(deps);

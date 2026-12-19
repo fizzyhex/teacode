@@ -103,6 +103,7 @@ import {
   type MentionedInstance,
   type MentionedModel,
   type SessionSurface,
+  onDiscord,
   sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -4474,7 +4475,7 @@ export class SessionEngine {
         const messages = built.messages;
         // The model's optional prose goes after the static prompt (and the memory section), so the prefix
         // stays byte-stable. On Discord the session's writing guide stands in for it.
-        const systemPrompt = surface === "discord" ? built.systemPrompt : withProse(built.systemPrompt, resolved.model, effectiveRole);
+        const systemPrompt = onDiscord(surface) ? built.systemPrompt : withProse(built.systemPrompt, resolved.model, effectiveRole);
 
         const tools =
           effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions({ shellKind });
@@ -6206,7 +6207,7 @@ export class SessionEngine {
 
     const requestId = `br-${randomUUID().slice(0, 10)}`;
     const uiRes: { ok: boolean; result?: unknown; error?: string } = headless
-      ? await this.headless.run(opts.sessionId, opts.action, targetTabId, params, meta.surface !== "discord")
+      ? await this.headless.run(opts.sessionId, opts.action, targetTabId, params, !onDiscord(meta.surface))
       : await this.sendUiCommand(
           {
             type: "browser.command",

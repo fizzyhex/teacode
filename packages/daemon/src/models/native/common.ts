@@ -5,7 +5,15 @@ import { nativeAgentInstructions, stockDrops, vendorInstructions } from "../../c
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
-import { DISCORD_IDENTITY, DISCORD_SURFACE_PROMPT, discordSurfacePrompt, LICENSING_SYSTEM_PROMPT, type SessionSurface } from "../../context/system-prompt.ts";
+import {
+  DISCORD_IDENTITY,
+  DISCORD_SURFACE_PROMPT,
+  discordSurfacePrompt,
+  LICENSING_SYSTEM_PROMPT,
+  VOICE_SURFACE_PROMPT,
+  VOICE_TEXT_SURFACE_PROMPT,
+  type SessionSurface,
+} from "../../context/system-prompt.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
@@ -34,15 +42,17 @@ export const NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY = nativeAgentInstructions(new
 export function vendorInstructionsFor(req: Pick<StreamRequest, "role" | "surface" | "prose" | "memory" | "magicImages"> & { model?: StreamRequest["model"] }): string {
   if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
   const opts = { memory: req.memory, magicImages: req.magicImages };
-  if (req.surface !== "discord") {
+  if (req.surface !== "discord" && req.surface !== "voice" && req.surface !== "voice-text") {
     return req.model ? vendorInstructions(req.model, req.role, opts) : nativeAgentInstructions(new Set(), opts);
   }
   const teacode = nativeAgentInstructions(req.model ? stockDrops(req.model) : new Set(), opts);
   return `${DISCORD_IDENTITY}\n\n${teacode}\n\n${surfacePromptFor(req)}`;
 }
 
-/** The Discord surface prompt for `req`: its own writing guide (the prose lab's), else the embedded one. */
-export function surfacePromptFor(req: Pick<StreamRequest, "prose">): string {
+/** The Discord surface prompt for `req`: its own writing guide (the prose lab's), else the embedded one; in a voice call, the call's. */
+export function surfacePromptFor(req: Pick<StreamRequest, "prose"> & { surface?: SessionSurface }): string {
+  if (req.surface === "voice") return VOICE_SURFACE_PROMPT;
+  if (req.surface === "voice-text") return `${DISCORD_SURFACE_PROMPT}\n\n${VOICE_TEXT_SURFACE_PROMPT}`;
   return req.prose === undefined ? DISCORD_SURFACE_PROMPT : discordSurfacePrompt(req.prose);
 }
 
@@ -60,7 +70,9 @@ export function surfaceChangeNote(req: Pick<StreamRequest, "role" | "surface" | 
   if (req.role === "licensing") return null;
   if ((instructedFor ?? "") === surfaceKey(req.surface)) return null;
   const body =
-    req.surface === "discord"
+    req.surface === "voice" || req.surface === "voice-text"
+      ? `From now on this session is a Discord voice call. ${DISCORD_IDENTITY}\n\n${surfacePromptFor(req)}`
+      : req.surface === "discord"
       ? `From now on this session's replies are posted to Discord. ${DISCORD_IDENTITY}\n\n${surfacePromptFor(req)}`
       : "This session's replies are no longer posted to Discord: write for TeaCode, which renders your replies as Markdown, and set the Discord writing guide aside.";
   return `<teacode_context>\n${body}\n</teacode_context>`;

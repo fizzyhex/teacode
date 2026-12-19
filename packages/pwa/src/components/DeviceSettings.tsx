@@ -23,6 +23,7 @@ import {
   setOpenSearchResults,
   setRemoteSettings,
   setSandboxTools,
+  setVoice,
   setWebSearch,
 } from "../state/store.ts";
 
@@ -522,9 +523,96 @@ export function DeviceSettingsGroups({
                 </div>
               )}
             </SettingRow>
+            <VoiceRow settings={settings} />
           </div>
         </section>
       )}
     </>
+  );
+}
+
+/** Discord voice calls: an opt-in download, with its own (optional) ElevenLabs key for cloned voices. */
+function VoiceRow({ settings }: { settings: DaemonSettingsInfo }) {
+  const voice = deviceDependencies.value?.voice;
+  const [keyOpen, setKeyOpen] = useState(false);
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  if (!voice) return null;
+  const installing = voice.state === "installing" || installingDependency.value === "voice";
+  const on = voice.state === "ready";
+  const hasKey = settings.voice?.hasElevenLabsKey === true;
+  return (
+    <SettingRow
+      title="Discord voice calls"
+      sub={installing && voice.fraction !== undefined ? `${voice.detail} ${Math.round(voice.fraction * 100)}%` : voice.detail}
+      control={
+        installing ? (
+          <span class="mesh-pill">Installing…</span>
+        ) : on ? (
+          <button type="button" class="mesh-btn mesh-btn-quiet" disabled={installingDependency.value !== null} onClick={() => void installDependency("voice-remove")}>
+            Remove
+          </button>
+        ) : (
+          <button type="button" class="mesh-btn mesh-btn-primary" disabled={installingDependency.value !== null} onClick={() => void installDependency("voice")}>
+            {voice.state === "failed" ? "Retry" : "Install"}
+          </button>
+        )
+      }
+    >
+      {on && (
+        <div class="mesh-inline-actions mesh-actions-split">
+          <span class="dev-row-sub">
+            {hasKey ? "ElevenLabs key set: /clone can give the agent a cloned voice." : "Optional: your own ElevenLabs key lets /clone give the agent a cloned voice."}
+          </span>
+          <button type="button" class="mesh-btn mesh-btn-quiet" onClick={() => setKeyOpen(!keyOpen)}>
+            {keyOpen ? "Close" : hasKey ? "Replace key" : "Add key"}
+          </button>
+        </div>
+      )}
+      {on && keyOpen && (
+        <div class="mesh-form dev-key-form">
+          <input
+            type="password"
+            class="mesh-input"
+            aria-label="ElevenLabs API key"
+            placeholder="ElevenLabs API key"
+            value={key}
+            onInput={(e) => setKey((e.currentTarget as HTMLInputElement).value)}
+          />
+          <div class="mesh-inline-actions mesh-actions-split">
+            {hasKey ? (
+              <button
+                type="button"
+                class="dev-link"
+                onClick={async () => {
+                  await setVoice({ elevenLabsKey: "" });
+                  setKeyOpen(false);
+                }}
+              >
+                Remove key
+              </button>
+            ) : (
+              <span />
+            )}
+            <button
+              type="button"
+              class="mesh-btn mesh-btn-primary"
+              disabled={busy || !key.trim()}
+              onClick={async () => {
+                setBusy(true);
+                const ok = await setVoice({ elevenLabsKey: key.trim() });
+                setBusy(false);
+                if (ok) {
+                  setKey("");
+                  setKeyOpen(false);
+                }
+              }}
+            >
+              Save key
+            </button>
+          </div>
+        </div>
+      )}
+    </SettingRow>
   );
 }

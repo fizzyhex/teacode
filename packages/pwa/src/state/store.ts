@@ -603,6 +603,8 @@ function handleDaemonEvent(event: DaemonEvent): void {
 
   if (event.type === "settings.updated") {
     daemonSettings.value = event.settings;
+    // A voice install under way tells as it goes: look at its progress again.
+    if (deviceDependencies.value?.voice?.state === "installing") void refreshDependencies();
     return;
   }
 
@@ -1454,7 +1456,7 @@ export async function setSandboxTools(patch: { toolchain?: boolean; python?: boo
 }
 
 export async function installDependency(
-  target: "git" | "agent-browser" | "uv" | "sandbox-toolchain" | "sandbox-python",
+  target: "git" | "agent-browser" | "uv" | "sandbox-toolchain" | "sandbox-python" | "voice" | "voice-remove",
 ): Promise<{ ok: boolean; output: string }> {
   if (isDemoMesh()) return { ok: true, output: "Demo mode" };
   installingDependency.value = target;
@@ -1473,6 +1475,20 @@ export async function installDependency(
     return { ok: false, output: msg };
   } finally {
     installingDependency.value = null;
+  }
+}
+
+/** Voice settings: the ElevenLabs key (`""` clears it) or the models. */
+export async function setVoice(patch: { elevenLabsKey?: string; asr?: string; tts?: string }): Promise<boolean> {
+  if (isDemoMesh()) return true;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { voice: patch });
+    if (res) daemonSettings.value = res;
+    void refreshDependencies();
+    return true;
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not update voice settings.");
+    return false;
   }
 }
 

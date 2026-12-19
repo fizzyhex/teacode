@@ -386,6 +386,29 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     ],
   },
   {
+    name: "voice",
+    description: "Bring teacode into your voice call",
+    level: "drive",
+    surfaces: ["discord"],
+    subcommands: [
+      { name: "join", description: "Join your voice channel: listen to everyone and talk", level: "drive" },
+      { name: "listen", description: "Join (or stay in) your voice channel, only listening; replies go to its chat", level: "drive" },
+      { name: "leave", description: "Leave the call", level: "drive" },
+      { name: "hush", description: "Stop talking now", level: "chat" },
+      { name: "local-voice", description: "Talk in teacode's own voice again (after /clone)", level: "drive" },
+    ],
+  },
+  {
+    name: "clone",
+    description: "Clone someone's voice from the call for teacode to talk in (ElevenLabs)",
+    level: "owner",
+    surfaces: ["discord"],
+    options: [
+      { name: "user", description: "Whose voice", type: "user", required: true },
+      { name: "seconds", description: "How much of their speech to gather (default 30)", type: "string", choices: [10, 30, 60, 120].map((n) => ({ name: `${n} seconds`, value: String(n) })) },
+    ],
+  },
+  {
     name: "paste",
     description: "Paste the answer you Shared",
     // Anyone may paste what they copied: it was in front of them already.

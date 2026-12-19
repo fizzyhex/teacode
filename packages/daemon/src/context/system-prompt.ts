@@ -3,6 +3,7 @@ import type { AgentRole } from "@teacode/protocol";
 import { resolveCwd } from "../storage/paths.ts";
 // Embedded into the compiled daemon (`bun build --compile` inlines text imports).
 import discordProse from "../discord/prose.md" with { type: "text" };
+import voiceGuide from "../discord/voice/voice.md" with { type: "text" };
 import { MEMORY_PROMPT_SECTION } from "../memory/memory-text.ts";
 
 /** Who the agent is: the opening line of every main-chat system prompt. */
@@ -89,8 +90,43 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 Images the user attaches are included in their message itself: look at them there. Images in tool results (\`tc read\`, browser captures) are saved to disk and shown as \`[Resource offloaded to file:///…]\`: open that file with \`read_file\` to see the image. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use \`read_file\`.
 `;
 
-/** Where a session's replies are read, when not the teacode app: Discord posts them as chat messages. */
-export type SessionSurface = "discord";
+/**
+ * Where a session's replies are read, when not the teacode app: Discord posts
+ * them as chat messages ("discord"); in a Discord voice call they're spoken
+ * ("voice"), or, listening only, posted to the call's text chat ("voice-text").
+ */
+export type SessionSurface = "discord" | "voice" | "voice-text";
+
+/** A surface on Discord (all of them, so far): no desktop app reads its replies. */
+export function onDiscord(surface: SessionSurface | undefined): boolean {
+  return surface === "discord" || surface === "voice" || surface === "voice-text";
+}
+
+/** The voice writing guide as embedded at build time (discord/voice/voice.md). */
+export const EMBEDDED_VOICE_GUIDE: string = voiceGuide;
+
+/** How a voice call reaches the agent, for both voice surfaces. */
+const VOICE_CALL_LINES = `You hear people through a speech recogniser. What they say reaches you as lines like \`[Name] what they said\`, a few at a time, when the conversation pauses. The recogniser can mishear words, names especially. Messages typed in the call's text chat reach you as ordinary messages.
+
+Join in when you have something worth saying, whether or not anyone talks to you by name. When you have nothing to add, reply with just \`(quiet)\`: nothing is said or posted, and the conversation carries on.`;
+
+/** The voice call section (talking): the guide, and what teacode does with the reply. */
+export const VOICE_SURFACE_PROMPT = `## Voice call
+
+You're taking part in a voice call on Discord, and your replies are spoken aloud. ${VOICE_CALL_LINES}
+
+Write by this guide:
+
+${EMBEDDED_VOICE_GUIDE.trim()}
+
+Links, code blocks, tables and addresses are posted to the call's text chat for you instead of being read out. A link's words are still said, and so is \`inline code\` that reads as words.
+
+When someone talks over you, you stop, and you're told where you were cut off.`;
+
+/** The voice call section (listening only): replies go to the call's text chat. */
+export const VOICE_TEXT_SURFACE_PROMPT = `## Voice call
+
+You're listening to a voice call on Discord. You don't speak in it: your replies are posted to the call's text chat. ${VOICE_CALL_LINES}`;
 
 /** The writing guide as embedded at build time (discord/prose.md). */
 export const EMBEDDED_DISCORD_PROSE: string = discordProse;
@@ -113,6 +149,14 @@ In short replies, each line you write is sent as its own Discord message, so bre
 
 /** The Discord surface prompt with the embedded writing guide. */
 export const DISCORD_SURFACE_PROMPT = discordSurfacePrompt(EMBEDDED_DISCORD_PROSE);
+
+/** The built-in loop's main-chat system prompt in a Discord voice call. */
+export function voiceSystemPrompt(surface: "voice" | "voice-text", memory = false): string {
+  const section = surface === "voice" ? VOICE_SURFACE_PROMPT : `${DISCORD_SURFACE_PROMPT}\n\n${VOICE_TEXT_SURFACE_PROMPT}`;
+  return `${withMemoryText(asTeapilot(STATIC_SYSTEM_PROMPT), memory)}
+${section}
+`;
+}
 
 /**
  * `prompt` with teacode's memory section after it, when `memory` (the same
@@ -204,7 +248,8 @@ export function systemPromptFor(
   if (role === "licensing") return LICENSING_SYSTEM_PROMPT;
   const memory = opts.memory === true;
   let base: string;
-  if (surface !== "discord") base = withMemoryText(STATIC_SYSTEM_PROMPT, memory);
+  if (surface === "voice" || surface === "voice-text") base = voiceSystemPrompt(surface, memory);
+  else if (surface !== "discord") base = withMemoryText(STATIC_SYSTEM_PROMPT, memory);
   else if (prose !== undefined) base = discordSystemPrompt(prose, memory);
   else base = memory ? DISCORD_STATIC_SYSTEM_PROMPT_WITH_MEMORY : DISCORD_STATIC_SYSTEM_PROMPT;
   return applyRuntimeCapabilities(withMagicImagesText(base, opts.magicImages), opts);

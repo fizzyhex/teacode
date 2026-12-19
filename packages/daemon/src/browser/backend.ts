@@ -25,7 +25,7 @@ export function chooseBrowserBackend(o: {
   desktopTabs: number;
 }): BrowserBackend {
   if (isHeadlessTabId(o.tabId)) return "headless";
-  if (o.surface === "discord") return "headless";
+  if (o.surface === "discord" || o.surface === "voice" || o.surface === "voice-text") return "headless";
   if (!o.desktopAvailable) return "headless";
   if (o.tabId?.trim()) return "desktop";
   if (o.action !== "new" && o.headlessOpen && o.desktopTabs === 0) return "headless";

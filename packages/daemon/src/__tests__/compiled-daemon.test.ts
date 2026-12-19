@@ -1,3 +1,4 @@
+import { VOICE_OPTIONAL_DEPS } from "../mesh/daemon-build.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -86,7 +87,7 @@ describe("subcommands (from source)", () => {
  */
 describe("compiled daemon: bundled module init", () => {
   test("pi-ai modules the daemon calls at runtime are initialised at startup", async () => {
-    const out = await Bun.build({ entrypoints: [INDEX], target: "bun", minify: { syntax: true } });
+    const out = await Bun.build({ entrypoints: [INDEX], target: "bun", minify: { syntax: true }, external: VOICE_OPTIONAL_DEPS });
     expect(out.success).toBe(true);
     const src = await out.outputs.find((o) => o.kind === "entry-point")!.text();
     const lines = src.split("\n");

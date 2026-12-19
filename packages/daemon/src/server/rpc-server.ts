@@ -52,6 +52,7 @@ import {
   cleanNickname,
   mergeEndpointKeys,
   mergeMagicImages,
+  mergeVoice,
   parseAppIcon,
   parseSandboxTools,
   parseWebSearch,
@@ -2240,6 +2241,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           memory?: boolean;
           webSearch?: WebSearchSettings;
           magicImages?: MagicImagesSettings;
+          voice?: ReturnType<typeof mergeVoice>;
           openSearchResults?: boolean;
           sandboxTools?: ReturnType<typeof parseSandboxTools>;
         } = {};
@@ -2260,6 +2262,9 @@ export class DaemonRpcServer implements UiCommandRouter {
             readSettings(this.home).magicImages,
             params.magicImages as Parameters<typeof mergeMagicImages>[1],
           );
+        }
+        if (params.voice !== undefined) {
+          patch.voice = mergeVoice(readSettings(this.home).voice, params.voice as Parameters<typeof mergeVoice>[1]);
         }
         if (Array.isArray(params.endpoints)) {
           patch.endpoints = mergeEndpointKeys(
@@ -2291,7 +2296,12 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "dependencies.install": {
         const res = await installDeviceDependency(
           params.target as Parameters<typeof installDeviceDependency>[0],
-          { home: this.home, sandbox: this.engine.sandbox },
+          {
+            home: this.home,
+            sandbox: this.engine.sandbox,
+            // A background install (voice) tells the clients as it goes: they look again.
+            changed: () => this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home), { memoryDir: memoryRoot(this.home) }) }),
+          },
         );
         const info: DaemonSettingsInfo = settingsInfo(readSettings(this.home), { memoryDir: memoryRoot(this.home) });
         this.broadcastEvent({ type: "settings.updated", settings: info });

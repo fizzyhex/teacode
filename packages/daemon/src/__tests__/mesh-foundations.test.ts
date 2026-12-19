@@ -343,7 +343,14 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
       magicImages: { enabled: false, hasKey: false, verified: false, licence: "any", hideSensitive: true },
       // "Open sites from web results without asking" is on by default.
       openSearchResults: true,
+      // Discord voice is off until its downloads are installed.
+      voice: { enabled: false, asr: "parakeet-tdt-0.6b-v2-int8", tts: "pocket-tts-int8", hasElevenLabsKey: false },
     });
+    // The ElevenLabs key is kept, never shown.
+    const voiced = await o.call<DaemonSettingsInfo>("settings.set", { voice: { elevenLabsKey: "el-secret" } });
+    expect(voiced.voice?.hasElevenLabsKey).toBe(true);
+    expect(JSON.stringify(voiced)).not.toContain("el-secret");
+    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8")).voice.elevenLabsKey).toBe("el-secret");
     // Memory is a plain switch, saved like the rest.
     expect((await o.call<DaemonSettingsInfo>("settings.set", { memory: true })).memory).toBe(true);
     expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8")).memory).toBe(true);

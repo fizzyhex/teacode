@@ -5,6 +5,7 @@ import {
   Routes,
   type APIApplication,
   type APIChannel,
+  type APIGuildMember,
   type APIMessage,
   type APIUser,
   type RESTPostAPIChannelMessageJSONBody,
@@ -69,6 +70,10 @@ export class DiscordRest {
       body: withAttachments,
       ...(raw.length > 0 ? { files: raw } : {}),
     }) as Promise<APIMessage>;
+  }
+
+  member(guildId: string, userId: string): Promise<APIGuildMember> {
+    return this.rest.get(Routes.guildMember(guildId, userId)) as Promise<APIGuildMember>;
   }
 
   message(channelId: string, messageId: string): Promise<APIMessage> {

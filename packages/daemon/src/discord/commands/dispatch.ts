@@ -7,6 +7,7 @@
 // DM), /prompt and Reply defer publicly and the answer comes back through the
 // interaction itself (outlet.ts); /thread can't, and says so.
 
+import { cloneCommand, voiceCommand } from "./voice.ts";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -294,6 +295,10 @@ export class DiscordCommands {
         return this.teacode(i, where, r, p);
       case "workspace":
         return this.workspace.command(i, where, speaker, r, p);
+      case "voice":
+        return voiceCommand(this.host, where, speaker, r, p);
+      case "clone":
+        return cloneCommand(this.host, where, r, p, data);
     }
   }
 

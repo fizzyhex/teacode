@@ -1,0 +1,217 @@
+// Discord voice, the daemon's side: when the agent gets a turn (floor.ts), how
+// its reply becomes speech and chat posts (speech-text.ts), and a call end to
+// end over a fake worker (rooms.ts).
+
+import { describe, expect, test } from "bun:test";
+import type { DaemonEvent } from "@teacode/protocol";
+import type { Speaker } from "../discord/access.ts";
+import { VoiceFloor, type FloorTimers, type HeardLine } from "../discord/voice/floor.ts";
+import { inProcessVoiceTransport } from "../discord/voice/host.ts";
+import { DEFAULT_VOICE_KNOBS, voiceKnobs } from "../discord/voice/knobs.ts";
+import type { DaemonToVoice, VoiceToDaemon } from "../discord/voice/protocol.ts";
+import { cutOffNote, VoiceRooms, type CallMember } from "../discord/voice/rooms.ts";
+import { isQuietReply, routeForVoice, SpeechChunker, speakable } from "../discord/voice/speech-text.ts";
+
+/** A clock and timers the test moves by hand. */
+function manualTimers(): FloorTimers & { advance(ms: number): void; t: number } {
+  let t = 0;
+  let seq = 0;
+  const due = new Map<number, { at: number; fn: () => void }>();
+  return {
+    get t() {
+      return t;
+    },
+    now: () => t,
+    set: (fn, ms) => {
+      const id = ++seq;
+      due.set(id, { at: t + ms, fn });
+      return id;
+    },
+    clear: (h) => void due.delete(h as number),
+    advance(ms: number) {
+      const end = t + ms;
+      for (;;) {
+        const next = [...due.entries()].filter(([, d]) => d.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        due.delete(next[0]);
+        t = next[1].at;
+        next[1].fn();
+      }
+      t = end;
+    },
+  };
+}
+
+describe("the floor", () => {
+  const line = (userId: string, text: string, endedAt: number): HeardLine => ({ userId, text, startedAt: endedAt - 1000, endedAt });
+
+  test("a pause after what was said gives the agent one turn with every line since its last", () => {
+    const timers = manualTimers();
+    const turns: HeardLine[][] = [];
+    const floor = new VoiceFloor(() => DEFAULT_VOICE_KNOBS, { turn: (l) => turns.push(l) }, timers);
+    floor.speech("a", "start");
+    floor.speech("a", "end");
+    floor.heard(line("a", "what's the weather like", 0));
+    floor.speech("b", "start");
+    timers.advance(1000);
+    expect(turns).toHaveLength(0); // someone is talking
+    floor.speech("b", "end");
+    floor.heard(line("b", "and tomorrow too", timers.t));
+    timers.advance(DEFAULT_VOICE_KNOBS.replyDelayMs - 1);
+    expect(turns).toHaveLength(0);
+    timers.advance(1);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.map((l) => l.text)).toEqual(["what's the weather like", "and tomorrow too"]);
+  });
+
+  test("never during its own turn, and a one-word line waits for the next", () => {
+    const timers = manualTimers();
+    const turns: HeardLine[][] = [];
+    const floor = new VoiceFloor(() => DEFAULT_VOICE_KNOBS, { turn: (l) => turns.push(l) }, timers);
+    floor.heard(line("a", "yeah", 0));
+    timers.advance(5000);
+    expect(turns).toHaveLength(0);
+    floor.turnStarted();
+    floor.heard(line("a", "tell me more", timers.t));
+    timers.advance(5000);
+    expect(turns).toHaveLength(0);
+    floor.turnEnded();
+    timers.advance(DEFAULT_VOICE_KNOBS.minTurnGapMs);
+    expect(turns.map((t) => t.map((l) => l.text))).toEqual([["yeah", "tell me more"]]);
+  });
+});
+
+describe("speech text", () => {
+  const knobs = () => voiceKnobs();
+
+  test("the first sentence goes as soon as it ends; the rest in larger pieces", () => {
+    const c = new SpeechChunker(knobs);
+    expect(c.push("Sure thing")).toEqual([]);
+    expect(c.push(". The meeting moved to Tuesday")).toEqual(["Sure thing. "]);
+    expect(c.push(" at three. It's in the big room.")).toEqual([]);
+    expect(c.end().join("")).toBe("The meeting moved to Tuesday at three. It's in the big room.");
+  });
+
+  test("links, code and addresses go to the chat; the words are said", () => {
+    const r = routeForVoice("See [the docs](https://example.com/docs) for it. Run this:\n```sh\nbun test\n```\nThen email me@example.com.");
+    expect(r.spoken).toBe("See the docs for it. Run this. Then email.");
+    expect(r.chat).toEqual(["[the docs](<https://example.com/docs>)", "```sh\nbun test\n```", "`me@example.com`"]);
+  });
+
+  test("markdown comes out and symbols are said as words", () => {
+    expect(speakable("**Two** things: 50% faster, e.g. on CPU & GPU.")).toBe("Two things: 50 percent faster, for example on CPU and GPU.");
+  });
+
+  test("the quiet marker", () => {
+    for (const q of ["(quiet)", "[quiet]", "", "  (Quiet).  "]) expect(isQuietReply(q)).toBe(true);
+    expect(isQuietReply("Quiet down, everyone, I have news.")).toBe(false);
+  });
+});
+
+describe("a call", () => {
+  const alice: CallMember = { user: { id: "u-alice", username: "alice", global_name: "Alice" } };
+  const bob: CallMember = { user: { id: "u-bob", username: "bob" } };
+
+  function setup() {
+    const timers = manualTimers();
+    const toWorker: DaemonToVoice[] = [];
+    let reply: (m: VoiceToDaemon) => void = () => {};
+    const transport = inProcessVoiceTransport((msg, r) => {
+      reply = r;
+      toWorker.push(msg);
+      if (msg.t === "init") r({ t: "ready", versions: {} });
+    });
+    const submitted: { text: string; speaker: string }[] = [];
+    const notes: string[] = [];
+    const posts: string[] = [];
+    const gateway: unknown[] = [];
+    const surfaces: string[] = [];
+    const speaker = (who: CallMember): Speaker => ({ author: { id: "owner", kind: "owner", name: who.user.global_name ?? who.user.username }, level: "owner" });
+    const rooms = new VoiceRooms({
+      transport: () => transport,
+      init: () => ({ t: "init", runtime: { daveyNode: "x", sherpaJs: "y" }, models: {}, knobs: voiceKnobs() }),
+      knobs: () => voiceKnobs(),
+      botUserId: () => "bot",
+      sendGateway: (p) => gateway.push(p),
+      speaker: (_g, who) => (who.user.id === "u-stranger" ? null : speaker(who)),
+      member: async (_g, id) => (id === "u-bob" ? bob : null),
+      submit: async (_s, text, sp) => void submitted.push({ text, speaker: sp.author.name ?? "" }),
+      note: async (_s, text) => void notes.push(text),
+      setSurface: async (_s, surface) => void surfaces.push(surface),
+      post: async (_c, md) => {
+        posts.push(md);
+        return `m${posts.length}`;
+      },
+      edit: async () => {},
+      elevenLabsKey: () => null,
+      log: () => {},
+      timers,
+    });
+    const worker = (m: VoiceToDaemon) => reply(m);
+    const engine = (e: DaemonEvent) => rooms.onEngineEvent(e);
+    return { rooms, timers, toWorker, worker, engine, submitted, notes, posts, gateway, surfaces };
+  }
+
+  const said = (msgs: DaemonToVoice[]) => msgs.filter((m): m is Extract<DaemonToVoice, { t: "say" }> => m.t === "say");
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  test("what's said goes in as [Name] lines; the streamed reply is spoken, its link posted", async () => {
+    const c = setup();
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
+    expect(c.toWorker.map((m) => m.t)).toEqual(["init", "join"]);
+    expect(c.surfaces).toEqual(["voice"]);
+    expect(c.posts[0]).toContain("In the call");
+    expect(c.rooms.speaks("s1")).toBe(true);
+    expect(c.rooms.isCallChat("vc")).toBe(true);
+
+    c.rooms.voiceState({ guild_id: "g", channel_id: "vc", user_id: "u-alice", member: { user: alice.user } });
+    c.worker({ t: "speech", guildId: "g", userId: "u-alice", state: "start", at: 0 });
+    c.worker({ t: "speech", guildId: "g", userId: "u-alice", state: "end", at: 1000 });
+    c.worker({ t: "utterance", guildId: "g", userId: "u-alice", text: "where are the docs", startedAt: 0, endedAt: 1000, transcribeMs: 100 });
+    c.worker({ t: "utterance", guildId: "g", userId: "u-bob", text: "and the code please", startedAt: 0, endedAt: 1000, transcribeMs: 100 });
+    c.worker({ t: "utterance", guildId: "g", userId: "u-stranger", text: "hello there friends", startedAt: 0, endedAt: 1000, transcribeMs: 100 });
+    await flush();
+    c.timers.advance(2000);
+    await flush();
+    expect(c.submitted).toEqual([{ text: "[Alice] where are the docs\n[bob] and the code please", speaker: "bob" }]);
+
+    c.engine({ type: "turn.started", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "They're [here](https://x.dev/docs). " } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "I've put the link in the chat." } as DaemonEvent);
+    c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    const says = said(c.toWorker);
+    expect(says.map((s) => s.text).join(" ").trim()).toBe("They're here. I've put the link in the chat.");
+    expect(says.at(-1)!.final).toBe(true);
+    expect(c.posts).toContain("[here](<https://x.dev/docs>)");
+  });
+
+  test("a quiet reply says nothing; being talked over is noted for the agent; leaving tells the gateway", async () => {
+    const c = setup();
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
+    c.engine({ type: "turn.started", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "(qui" } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "et)" } as DaemonEvent);
+    c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    expect(said(c.toWorker).filter((s) => s.text)).toEqual([]);
+
+    c.rooms.voiceState({ guild_id: "g", channel_id: "vc", user_id: "u-alice", member: { user: alice.user } });
+    c.worker({ t: "bargeIn", guildId: "g", replyId: "t1", userId: "u-alice", spoken: ["One."], unspoken: ["Two."], at: 0, stopMs: 40 });
+    await flush();
+    expect(c.notes).toEqual([cutOffNote("Alice", ["One."], ["Two."])]);
+
+    expect(await c.rooms.leave("g")).toBe(true);
+    expect(c.gateway).toContainEqual({ op: 4, d: { guild_id: "g", channel_id: null, self_mute: false, self_deaf: false } });
+    expect(c.surfaces.at(-1)).toBe("discord");
+    expect(c.rooms.speaks("s1")).toBe(false);
+  });
+
+  test("listen mode never speaks", async () => {
+    const c = setup();
+    await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "listen" });
+    expect(c.rooms.surfaceFor("s1")).toBe("voice-text");
+    c.engine({ type: "turn.started", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    c.engine({ type: "section.delta", sessionId: "s1", sectionId: "r1", displayPath: "", delta: "Hello there, everyone in the call." } as DaemonEvent);
+    c.engine({ type: "turn.finished", sessionId: "s1", turnId: "t1" } as DaemonEvent);
+    expect(said(c.toWorker)).toEqual([]);
+  });
+});

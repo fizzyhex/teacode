@@ -3,18 +3,22 @@
 
 import type { REST } from "@discordjs/rest";
 import { SimpleShardingStrategy, WebSocketManager, WebSocketShardEvents } from "@discordjs/ws";
-import { GatewayIntentBits, type GatewayDispatchPayload } from "discord-api-types/v10";
+import { GatewayIntentBits, type GatewayDispatchPayload, type GatewaySendPayload } from "discord-api-types/v10";
 
 export const GATEWAY_INTENTS =
   GatewayIntentBits.Guilds |
   GatewayIntentBits.GuildMessages |
   GatewayIntentBits.DirectMessages |
-  GatewayIntentBits.MessageContent;
+  GatewayIntentBits.MessageContent |
+  // Who is in which voice channel (voice calls: /voice join finds the caller's channel, hears who left).
+  GatewayIntentBits.GuildVoiceStates;
 
 export interface Gateway {
   /** What it identified with. */
   readonly intents: number;
   connect(): Promise<void>;
+  /** A payload to Discord (voice: opcode 4, joining or leaving a voice channel). */
+  send(payload: GatewaySendPayload): Promise<void>;
   /** Close the socket for good (no reconnect); resolves once it is closed. */
   destroy(): Promise<void>;
 }
@@ -51,6 +55,9 @@ export function createGateway(opts: {
       const p = ws.connect();
       connecting = p.catch(() => {});
       return p;
+    },
+    async send(payload) {
+      if (!destroyed) await ws.send(0, payload);
     },
     async destroy() {
       if (destroyed) return;

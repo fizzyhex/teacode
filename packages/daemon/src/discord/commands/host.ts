@@ -30,6 +30,21 @@ export interface SubmitOptions {
   record: boolean;
 }
 
+export interface VoiceControl {
+  /** What voice can do on this device now (installed and on). */
+  ability(): { listen: boolean; speak: boolean };
+  /** The voice channel a user is in, in a server. */
+  channelOf(guildId: string, userId: string): string | null;
+  inGuild(guildId: string): { channelId: string; sessionId: string; mode: "talk" | "listen" } | null;
+  join(opts: { guildId: string; channelId: string; sessionId: string; mode: "talk" | "listen" }): Promise<void>;
+  leave(guildId: string): Promise<boolean>;
+  setMode(guildId: string, mode: "talk" | "listen"): Promise<void>;
+  hush(guildId: string): boolean;
+  /** Null when cloning started, else why it can't. */
+  clone(guildId: string, userId: string, name: string, seconds: number): Promise<string | null>;
+  localVoice(guildId: string): boolean;
+}
+
 export interface CommandHost {
   readonly engine: SessionEngine;
   readonly rest: DiscordRest;
@@ -75,6 +90,8 @@ export interface CommandHost {
   };
   /** Fine Tune's pairs (`<home>/finetune.db`); null where the daemon didn't give one. */
   fineTune(): FineTuneStore | null;
+  /** Voice calls (`/voice`, `/clone`); absent in tests that don't need them. */
+  voice?: VoiceControl;
   /** Image attachments, downloaded for the session's media. */
   /** Pictures downloaded; any left out are named in `skipped`. */
   images(attachments: readonly APIAttachment[], skipped?: string[]): Promise<MediaAttachmentInput[]>;

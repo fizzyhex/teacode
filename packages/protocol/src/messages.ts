@@ -1592,6 +1592,30 @@ export const MagicImagesSetSchema = z.object({
 });
 export type MagicImagesSetInput = z.infer<typeof MagicImagesSetSchema>;
 
+/**
+ * Discord voice calls as clients see them (`settings.get`). The speech models
+ * are opt-in downloads (`dependencies.install` `voice`); the ElevenLabs key
+ * (cloned voices) never leaves the daemon.
+ */
+export const VoiceSettingsInfoSchema = z.object({
+  /** Turned on (the downloads were asked for). */
+  enabled: z.boolean(),
+  /** The speech recogniser and voice picked (model ids). */
+  asr: z.string(),
+  tts: z.string(),
+  hasElevenLabsKey: z.boolean(),
+});
+export type VoiceSettingsInfo = z.infer<typeof VoiceSettingsInfoSchema>;
+
+/** Voice settings patch for `settings.set`. `elevenLabsKey: ""` clears the key. */
+export const VoiceSetSchema = z.object({
+  enabled: z.boolean().optional(),
+  asr: z.string().max(128).optional(),
+  tts: z.string().max(128).optional(),
+  elevenLabsKey: z.string().max(256).optional(),
+});
+export type VoiceSetInput = z.infer<typeof VoiceSetSchema>;
+
 /** Opt-in sandbox tools (`settings.get` / `settings.set`). Both off by default. */
 export const SandboxToolsSettingsSchema = z.object({
   /** Opt-in download of pandoc, ImageMagick, and ripgrep inside the sandbox. */
@@ -1607,6 +1631,10 @@ export const DependencyInstallTargetSchema = z.enum([
   "uv",
   "sandbox-toolchain",
   "sandbox-python",
+  /** Discord voice calls: the voice runtime and speech models (downloads in the background). */
+  "voice",
+  /** Removes the voice downloads and turns voice off. */
+  "voice-remove",
 ]);
 export type DependencyInstallTarget = z.infer<typeof DependencyInstallTargetSchema>;
 
@@ -1645,6 +1673,21 @@ export const DeviceDependenciesInfoSchema = z.object({
     state: z.string(),
     detail: z.string(),
   }),
+  /** Discord voice calls (optional: an older daemon has none). */
+  voice: z
+    .object({
+      /** off: not asked for; installing: downloading now; ready: usable; failed: the last install failed. */
+      state: z.enum(["off", "installing", "ready", "failed"]),
+      /** 0..1 while installing. */
+      fraction: z.number().optional(),
+      /** What it adds, what's downloading, or why it failed. */
+      detail: z.string(),
+      /** Download size in MB of what isn't there yet. */
+      downloadMb: z.number(),
+      /** Can speak (a voice model is installed), not only listen. */
+      speaks: z.boolean(),
+    })
+    .optional(),
 });
 export type DeviceDependenciesInfo = z.infer<typeof DeviceDependenciesInfoSchema>;
 
@@ -1706,6 +1749,8 @@ export const DaemonSettingsInfoSchema = z.object({
   webSearch: WebSearchSettingsSchema.optional(),
   /** Magic images (Openverse stock photo illustration). Secret never leaves the daemon. */
   magicImages: MagicImagesInfoSchema.optional(),
+  /** Discord voice calls. Missing (an older daemon): no voice. */
+  voice: VoiceSettingsInfoSchema.optional(),
   /**
    * "Open sites from web results without asking": in a sandboxed session, the sites a
    * `tc web_search` returned open without an ask until the turn ends. Default on; missing (an older daemon): on.
@@ -2484,6 +2529,7 @@ export const RpcMethods = {
     memory: z.boolean().optional(),
     webSearch: WebSearchSettingsSchema.optional(),
     magicImages: MagicImagesSetSchema.optional(),
+    voice: VoiceSetSchema.optional(),
     openSearchResults: z.boolean().optional(),
     sandboxTools: SandboxToolsSettingsSchema.optional(),
   }),
