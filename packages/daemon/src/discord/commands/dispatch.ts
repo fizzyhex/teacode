@@ -60,6 +60,7 @@ import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels
 import { registerCommands } from "./register.ts";
 import { SandboxCommands } from "./sandbox.ts";
 import { ShareCommands } from "./share.ts";
+import { BtwCommands } from "./btw.ts";
 import { FineTuneCommands } from "./finetune.ts";
 import { WorkspaceCommands } from "./workspace.ts";
 import { providerGlyph } from "../glyphs.ts";
@@ -171,6 +172,8 @@ const errorText = (err: unknown): string => {
 export class DiscordCommands {
   private readonly forms = new Map<string, Form>();
   private readonly share: ShareCommands;
+  /** `/btw` side questions (btw.ts); the service also routes plain `/btw …` messages here. */
+  readonly btw: BtwCommands;
   /** "Apps → Fine Tune" (finetune.ts); the service tells it about the owner's reviews. */
   readonly fineTune: FineTuneCommands;
   private readonly workspace: WorkspaceCommands;
@@ -181,6 +184,7 @@ export class DiscordCommands {
     private readonly opts: CommandsOptions = {},
   ) {
     this.share = new ShareCommands({ host, emoji: () => host.emoji(), now: opts.now });
+    this.btw = new BtwCommands({ host, now: opts.now });
     this.fineTune = new FineTuneCommands({ host, store: () => host.fineTune(), now: opts.now });
     this.workspace = new WorkspaceCommands(host);
     this.sandbox = new SandboxCommands(host);
@@ -194,7 +198,7 @@ export class DiscordCommands {
   /** Whether `handle` takes this interaction (other component presses are the service's). */
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.ApplicationCommandAutocomplete) return true;
-    if (this.share.handles(i) || this.workspace.handles(i) || this.sandbox.handles(i)) return true;
+    if (this.share.handles(i) || this.btw.handles(i) || this.workspace.handles(i) || this.sandbox.handles(i)) return true;
     if (i.type === InteractionType.MessageComponent && i.data.custom_id.startsWith(FORK_BACK_PREFIX)) return true;
     return i.type === InteractionType.ModalSubmit && (i.data.custom_id.startsWith(FORM_PREFIX) || this.fineTune.handles(i.data.custom_id));
   }
@@ -212,6 +216,10 @@ export class DiscordCommands {
       if (i.type === InteractionType.MessageComponent && this.workspace.handles(i)) return await this.workspace.press(i);
       if (i.type === InteractionType.MessageComponent && this.sandbox.handles(i)) return await this.sandbox.press(i);
       if (i.type === InteractionType.MessageComponent && i.data.custom_id.startsWith(FORK_BACK_PREFIX)) return await this.forkBack(i);
+      if (i.type === InteractionType.MessageComponent && this.btw.handles(i)) {
+        const speaker = this.host.access.speaker(where.user, where.guildId, where.member);
+        return await this.btw.onComponent(i, where, speaker, r);
+      }
       // View Response works wherever the paste is (anyone who sees it may read it).
       if (i.type === InteractionType.MessageComponent) return await this.share.view(i);
       // Share and /paste need no access, and /paste answers through its own response, bot or not.
@@ -229,6 +237,9 @@ export class DiscordCommands {
         if (!speaker || !meetsLevel(commandLevel(speaker.level), need)) return void (await r.note(refusal(commandLevel(speaker?.level), need)));
         r.armDefer(true);
         return await this.fineTune.submit(i, where, speaker, r);
+      }
+      if (i.type === InteractionType.ModalSubmit && this.btw.handles(i)) {
+        return await this.btw.onModal(i, where, speaker, r);
       }
       if (i.type === InteractionType.ModalSubmit) return await this.onForm(i, where, speaker, r);
       if (i.type !== InteractionType.ApplicationCommand) return;
@@ -265,6 +276,8 @@ export class DiscordCommands {
         return this.personal(where, speaker, r, bool(p, "off"));
       case "fork":
         return this.fork(where, r);
+      case "btw":
+        return this.btw.command(i, where, speaker, r, str(p, "question") ?? "");
       case "session":
         return this.session(where, speaker, r, p);
       case "teacode":

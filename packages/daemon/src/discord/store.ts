@@ -64,6 +64,8 @@ export interface ClipboardRow {
   sessionId: string;
   turnId: string | null;
   sectionIds: string[];
+  /** Inline markdown (used by `/btw` copies, which have no session sections). */
+  markdown?: string | null;
   createdAt: number;
 }
 
@@ -82,12 +84,31 @@ export interface TurnFileRow {
   contentType: string | null;
 }
 
-/** A `/paste` whose full response opens from its View Response button. */
+/** A `/paste` (or `/btw` "Share as Button") whose full response opens from its View Response button. */
 export interface PasteRow {
   pasteId: string;
   sessionId: string;
   sectionIds: string[];
   userId: string;
+  /** Inline markdown (used by `/btw`, which has no session sections). */
+  markdown?: string | null;
+}
+
+/** A `/btw` side-question exchange, kept in discord.db so Follow Up and Share survive daemon restarts. */
+export interface BtwRow {
+  btwId: string;
+  sessionId: string | null;
+  channelId: string;
+  guildId: string | null;
+  userId: string;
+  userName: string;
+  question: string;
+  answer: string;
+  ephemeral: boolean;
+  interactionToken: string | null;
+  messageId: string | null;
+  shared: boolean;
+  createdAt: number;
 }
 
 /** The application-owned webhook mirroring uses in a channel (threads post through their parent's). */
@@ -254,6 +275,24 @@ const MIGRATIONS: string[] = [
      PRIMARY KEY (message_id, attachment_id)
    );
    CREATE INDEX IF NOT EXISTS turn_files_turn ON turn_files (session_id, turn_id);`,
+  // /btw side questions, plus inline markdown on clipboard & pastes so /btw can reuse Share → /paste.
+  `CREATE TABLE IF NOT EXISTS btw (
+     btw_id            TEXT PRIMARY KEY,
+     session_id        TEXT,
+     channel_id        TEXT NOT NULL,
+     guild_id          TEXT,
+     user_id           TEXT NOT NULL,
+     user_name         TEXT NOT NULL,
+     question          TEXT NOT NULL,
+     answer            TEXT NOT NULL,
+     ephemeral         INTEGER NOT NULL DEFAULT 1,
+     interaction_token TEXT,
+     message_id        TEXT,
+     shared            INTEGER NOT NULL DEFAULT 0,
+     created_at        INTEGER NOT NULL
+   );
+   ALTER TABLE clipboard ADD COLUMN markdown TEXT;
+   ALTER TABLE pastes ADD COLUMN markdown TEXT;`,
 ];
 
 const parseIds = (raw: string): string[] => {
@@ -386,6 +425,7 @@ export class DiscordStore {
     this.db.query("DELETE FROM answer_sections WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM finetune_shown WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM turn_files WHERE session_id = ?").run(sessionId);
+    this.db.query("UPDATE btw SET session_id = NULL WHERE session_id = ?").run(sessionId);
   }
 
   /** The scope talks to no session (its next message makes a new one). */
@@ -660,22 +700,23 @@ export class DiscordStore {
   setClipboard(row: ClipboardRow): void {
     this.db
       .query(
-        `INSERT INTO clipboard (user_id, message_id, session_id, turn_id, section_ids, created_at) VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO clipboard (user_id, message_id, session_id, turn_id, section_ids, markdown, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET message_id = excluded.message_id, session_id = excluded.session_id,
-           turn_id = excluded.turn_id, section_ids = excluded.section_ids, created_at = excluded.created_at`,
+           turn_id = excluded.turn_id, section_ids = excluded.section_ids, markdown = excluded.markdown, created_at = excluded.created_at`,
       )
-      .run(row.userId, row.messageId, row.sessionId, row.turnId, JSON.stringify(row.sectionIds), row.createdAt);
+      .run(row.userId, row.messageId, row.sessionId, row.turnId, JSON.stringify(row.sectionIds), row.markdown ?? null, row.createdAt);
   }
 
   clipboard(userId: string): ClipboardRow | null {
     const row = this.db
-      .query("SELECT user_id, message_id, session_id, turn_id, section_ids, created_at FROM clipboard WHERE user_id = ?")
+      .query("SELECT user_id, message_id, session_id, turn_id, section_ids, markdown, created_at FROM clipboard WHERE user_id = ?")
       .get(userId) as {
       user_id: string;
       message_id: string;
       session_id: string;
       turn_id: string | null;
       section_ids: string;
+      markdown: string | null;
       created_at: number;
     } | null;
     return row
@@ -685,6 +726,7 @@ export class DiscordStore {
           sessionId: row.session_id,
           turnId: row.turn_id,
           sectionIds: parseIds(row.section_ids),
+          ...(row.markdown != null ? { markdown: row.markdown } : {}),
           createdAt: row.created_at,
         }
       : null;
@@ -753,15 +795,102 @@ export class DiscordStore {
 
   addPaste(row: PasteRow): void {
     this.db
-      .query("INSERT OR REPLACE INTO pastes (paste_id, session_id, section_ids, user_id, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(row.pasteId, row.sessionId, JSON.stringify(row.sectionIds), row.userId, Date.now());
+      .query("INSERT OR REPLACE INTO pastes (paste_id, session_id, section_ids, user_id, markdown, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.pasteId, row.sessionId, JSON.stringify(row.sectionIds), row.userId, row.markdown ?? null, Date.now());
   }
 
   paste(pasteId: string): PasteRow | null {
     const row = this.db
-      .query("SELECT paste_id, session_id, section_ids, user_id FROM pastes WHERE paste_id = ?")
-      .get(pasteId) as { paste_id: string; session_id: string; section_ids: string; user_id: string } | null;
-    return row ? { pasteId: row.paste_id, sessionId: row.session_id, sectionIds: parseIds(row.section_ids), userId: row.user_id } : null;
+      .query("SELECT paste_id, session_id, section_ids, user_id, markdown FROM pastes WHERE paste_id = ?")
+      .get(pasteId) as { paste_id: string; session_id: string; section_ids: string; user_id: string; markdown: string | null } | null;
+    return row
+      ? {
+          pasteId: row.paste_id,
+          sessionId: row.session_id,
+          sectionIds: parseIds(row.section_ids),
+          userId: row.user_id,
+          ...(row.markdown != null ? { markdown: row.markdown } : {}),
+        }
+      : null;
+  }
+
+  // --- /btw side questions ----------------------------------------------------------
+
+  addBtw(row: BtwRow): void {
+    this.db
+      .query(
+        `INSERT OR REPLACE INTO btw (
+           btw_id, session_id, channel_id, guild_id, user_id, user_name,
+           question, answer, ephemeral, interaction_token, message_id, shared, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.btwId,
+        row.sessionId,
+        row.channelId,
+        row.guildId,
+        row.userId,
+        row.userName,
+        row.question,
+        row.answer,
+        row.ephemeral ? 1 : 0,
+        row.interactionToken,
+        row.messageId,
+        row.shared ? 1 : 0,
+        row.createdAt,
+      );
+  }
+
+  btw(btwId: string): BtwRow | null {
+    const r = this.db
+      .query(
+        `SELECT btw_id, session_id, channel_id, guild_id, user_id, user_name,
+                question, answer, ephemeral, interaction_token, message_id, shared, created_at
+         FROM btw WHERE btw_id = ?`,
+      )
+      .get(btwId) as {
+      btw_id: string;
+      session_id: string | null;
+      channel_id: string;
+      guild_id: string | null;
+      user_id: string;
+      user_name: string;
+      question: string;
+      answer: string;
+      ephemeral: number;
+      interaction_token: string | null;
+      message_id: string | null;
+      shared: number;
+      created_at: number;
+    } | null;
+    if (!r) return null;
+    return {
+      btwId: r.btw_id,
+      sessionId: r.session_id,
+      channelId: r.channel_id,
+      guildId: r.guild_id,
+      userId: r.user_id,
+      userName: r.user_name,
+      question: r.question,
+      answer: r.answer,
+      ephemeral: r.ephemeral === 1,
+      interactionToken: r.interaction_token,
+      messageId: r.message_id,
+      shared: r.shared === 1,
+      createdAt: r.created_at,
+    };
+  }
+
+  updateBtwAnswer(btwId: string, answer: string): void {
+    this.db.query("UPDATE btw SET answer = ? WHERE btw_id = ?").run(answer, btwId);
+  }
+
+  markBtwShared(btwId: string): void {
+    this.db.query("UPDATE btw SET shared = 1 WHERE btw_id = ?").run(btwId);
+  }
+
+  setBtwMessage(btwId: string, messageId: string): void {
+    this.db.query("UPDATE btw SET message_id = ? WHERE btw_id = ?").run(messageId, btwId);
   }
 
   // --- mirroring webhooks ------------------------------------------------------------

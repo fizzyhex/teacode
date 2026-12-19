@@ -254,6 +254,12 @@ export type SteerResult = boolean | { taken: Promise<boolean> };
 export interface ModelProviderAdapter {
   stream(req: StreamRequest): AsyncIterable<StreamChunk>;
   /**
+   * One-shot, tool-less, history-free side call (e.g. `/btw`): sees `req.messages`
+   * read-only, runs no tools, touches no native session binding, and does not
+   * wait for or interrupt a running turn.
+   */
+  sideCall?(req: StreamRequest): AsyncIterable<StreamChunk>;
+  /**
    * Deliver `text` into the running turn for `sessionKey`, if the transport
    * supports mid-turn input. Resolves false when it can't (the caller queues it).
    */

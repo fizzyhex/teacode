@@ -175,6 +175,13 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     surfaces: ["discord"],
   },
   {
+    name: "btw",
+    description: "Ask a quick side question (only you see it, out of context)",
+    level: "chat",
+    surfaces: ["discord"],
+    options: [{ name: "question", description: "What to ask", type: "string", required: true, maxLength: 4000 }],
+  },
+  {
     name: "session",
     description: "The session you talk to here",
     level: "chat",

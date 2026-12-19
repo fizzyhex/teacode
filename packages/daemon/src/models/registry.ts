@@ -708,6 +708,27 @@ export class ModelRegistry {
     return this.streamUnchecked(req);
   }
 
+  /**
+   * One-shot, tool-less, history-free side call (e.g. `/btw`). Runs without
+   * touching any native session binding or queuing behind a running turn.
+   * API models (`pi-ai`) and custom adapters stream directly with `tools: []`;
+   * native vendor transports use their `sideCall` if they support one.
+   */
+  sideStream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const clean: StreamRequest = { ...req, tools: [], sessionKey: undefined, sessionId: undefined, subagentId: undefined };
+    const custom = this.customAdapters.get(clean.model.provider) ?? this.customAdapters.get("*");
+    if (custom) return custom.sideCall ? custom.sideCall(clean) : custom.stream(clean);
+    const reason = this.unavailableReason(clean.model);
+    if (reason) return singleError(reason);
+    if (clean.model.transport === "pi-ai") return this.piAdapter.stream(clean);
+    if (isNativeAgentTransport(clean.model.transport)) {
+      const adapter = this.providers?.adapterFor(clean.model.transport);
+      if (!adapter) return singleError(`${clean.model.displayName} is not available.`);
+      if (adapter.sideCall) return adapter.sideCall(clean);
+    }
+    return singleError(`${clean.model.displayName} doesn't support tool-less /btw side questions yet.`);
+  }
+
   private streamUnchecked(req: StreamRequest): AsyncIterable<StreamChunk> {
     if (req.model.transport === "agy-acp") {
       return this.agyAdapter.stream(req);

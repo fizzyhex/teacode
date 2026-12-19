@@ -23,7 +23,7 @@ import type { APIAttachment } from "discord-api-types/v10";
 import { ModelPolicyError, SteerRefusedError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { interimReplyIds } from "../storage/step-replies.ts";
-import { DiscordAccess, type Speaker } from "./access.ts";
+import { DiscordAccess, displayName, type Speaker } from "./access.ts";
 import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
 import { parseDetailsCustomId, placeDetailsFooter, postAnswer, postErrorNote, prepareEarlier, renderAnswer, type AnswerTarget, type TurnSummary } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
@@ -52,6 +52,7 @@ import { Mirror } from "./mirror.ts";
 import { postChunks, shortReplyLines } from "./chunks.ts";
 import { planAnswer } from "./commands/answer-target.ts";
 import { DiscordCommands } from "./commands/dispatch.ts";
+import { parseBtwMessage } from "./commands/btw.ts";
 import type { CommandHost, SubmitOptions } from "./commands/host.ts";
 import type { FineTuneRecord, FineTuneStore } from "../finetune/store.ts";
 import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedText } from "./commands/models.ts";
@@ -770,6 +771,21 @@ export class DiscordService {
       role: (id) => r.roles.get(id),
       channel: (id) => r.channels.get(id),
     });
+    // Plain message typed `/btw …`: silent, no-ping, out of context, Follow Up + Copy only.
+    const btw = parseBtwMessage(text);
+    if (btw && route.kind !== "choice") {
+      await r.commands.btw.fromMessage({
+        channelId: msg.channel_id,
+        guildId,
+        messageId: msg.id,
+        userId: msg.author.id,
+        userName: displayName(msg.author, msg.member),
+        speaker,
+        sessionId: route.kind === "session" ? route.sessionId : null,
+        question: btw.question,
+      });
+      return;
+    }
     const attachments = await this.images(msg.attachments ?? []);
     if (!text && attachments.length === 0) return;
 

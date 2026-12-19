@@ -64,7 +64,7 @@ import {
 } from "../models/modalities.ts";
 import { isLicensingModelRef, resolveLicensingTarget } from "../models/licensing.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
-import type { ExternalToolChunk, ResearchBackendKind, SignedThinking, SteerResult, ToolResultMedia, VendorEvent } from "../models/types.ts";
+import type { CanonicalMessage, ExternalToolChunk, ResearchBackendKind, SignedThinking, SteerResult, ToolResultMedia, VendorEvent } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
@@ -2089,6 +2089,78 @@ export class SessionEngine {
   async injectNote(sessionId: string, note: string, subagentId?: string): Promise<void> {
     await this.store.appendLog(sessionId, { type: "note", note }, subagentId);
     this.emit({ type: "note.injected", sessionId, note });
+  }
+
+  /**
+   * One-shot, tool-less, history-free side question (`/btw`). Reads the
+   * session's log read-only (never mutates session.jsonl, never queues behind
+   * or interrupts a running turn) and runs a single model call at low reasoning.
+   */
+  async askSideQuestion(opts: {
+    sessionId: string | null;
+    model: ModelInfo;
+    question: string;
+    refine?: { originalQuestion: string; previousAnswer: string; request: string };
+    surface?: SessionSurface;
+    signal?: AbortSignal;
+  }): Promise<{ text: string; model: ModelInfo }> {
+    const meta = opts.sessionId ? await this.store.loadMeta(opts.sessionId).catch(() => null) : null;
+    const surface = opts.surface ?? meta?.surface ?? "discord";
+    const prose = surface === "discord" && meta?.prose !== undefined ? meta.prose : undefined;
+    let systemPrompt: string;
+    let messages: CanonicalMessage[];
+
+    if (opts.refine) {
+      systemPrompt = buildMessagesFromLog([], "default", { surface, prose }).systemPrompt;
+      messages = [
+        { role: "user", content: opts.refine.originalQuestion },
+        { role: "assistant", content: opts.refine.previousAnswer },
+        { role: "user", content: opts.refine.request },
+      ];
+    } else {
+      const entries = opts.sessionId ? await this.store.readLog(opts.sessionId).catch(() => []) : [];
+      const built = buildMessagesFromLog(entries, "default", { surface, prose });
+      systemPrompt = built.systemPrompt;
+      messages = [...built.messages];
+      const sidePrompt = [
+        "<side_question>",
+        "This is a quick one-off side question asked outside the main conversation. Answer directly from the context above in a single reply — no tools are available and this exchange is not saved to the conversation.",
+        "</side_question>",
+        "",
+        opts.question,
+      ].join("\n");
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "user") {
+        messages[messages.length - 1] = { ...prev, content: `${prev.content}\n\n${sidePrompt}` };
+      } else {
+        messages.push({ role: "user", content: sidePrompt });
+      }
+    }
+
+    const reasoning: ReasoningLevel = !opts.model.supportsReasoning
+      ? "none"
+      : opts.model.supportedReasoningLevels?.includes("low")
+        ? "low"
+        : (opts.model.supportedReasoningLevels?.[0] ?? "low");
+
+    let text = "";
+    for await (const chunk of this.registry.sideStream({
+      model: opts.model,
+      systemPrompt,
+      messages,
+      tools: [],
+      reasoning,
+      surface,
+      prose,
+      signal: opts.signal,
+    })) {
+      if (chunk.type === "text_delta") text += chunk.delta;
+      else if (chunk.type === "text_break" && text.trim()) text += "\n\n";
+      else if (chunk.type === "error") throw new Error(chunk.message);
+    }
+    const trimmed = text.trim();
+    if (!trimmed) throw new Error("No answer was returned.");
+    return { text: trimmed, model: opts.model };
   }
 
   async pinSection(sessionId: string, sectionPath: string): Promise<void> {

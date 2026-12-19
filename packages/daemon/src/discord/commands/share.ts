@@ -123,8 +123,8 @@ export class ShareCommands {
   private async render(sessionId: string, md: string, maxMessages: number): Promise<{ pages: PreparedMessage[]; overflow: boolean }> {
     const host = this.deps.host;
     const emoji = this.deps.emoji();
-    const meta = await host.engine.store.loadMeta(sessionId).catch(() => null);
-    const allowRoots = await host.engine.sandboxRoots(sessionId).catch(() => []);
+    const meta = sessionId ? await host.engine.store.loadMeta(sessionId).catch(() => null) : null;
+    const allowRoots = sessionId ? await host.engine.sandboxRoots(sessionId).catch(() => []) : [];
     const rendered = renderAnswer(
       md,
       { cwd: meta?.cwd, denyRoots: [...host.denyRoots], ...(allowRoots ? { allowRoots } : {}), emoji: (k) => emoji.get(catalogKey(k)) },
@@ -178,7 +178,7 @@ export class ShareCommands {
       if (clip) store.clearClipboard(where.user.id);
       return void (await r.note("-# your clipboard is empty."));
     }
-    const md = await this.markdown(clip.sessionId, clip.sectionIds);
+    const md = clip.markdown ?? (await this.markdown(clip.sessionId, clip.sectionIds));
     if (!md) return void (await r.note("-# That response is gone"));
 
     const head: APIMessageTopLevelComponent[] = [
@@ -237,7 +237,7 @@ export class ShareCommands {
       }
       components = tail([...head, ...preview]);
       files = extra.files;
-      store.addPaste({ pasteId, sessionId: clip.sessionId, sectionIds: clip.sectionIds, userId: where.user.id });
+      store.addPaste({ pasteId, sessionId: clip.sessionId, sectionIds: clip.sectionIds, userId: where.user.id, ...(clip.markdown ? { markdown: clip.markdown } : {}) });
     }
     // Never edited (View Response opens its own pager): standard when it can be.
     const id = await r.reply({ ...messageBody(components), allowed_mentions: { parse: [] } }, files);
@@ -272,7 +272,7 @@ export class ShareCommands {
       });
     };
     const paste = pasteId ? host.store.paste(pasteId) : null;
-    const md = paste ? await this.markdown(paste.sessionId, paste.sectionIds) : null;
+    const md = paste ? (paste.markdown ?? (await this.markdown(paste.sessionId, paste.sectionIds))) : null;
     if (!paste || !md) return void (await respond({ content: "-# That response is gone", allowed_mentions: { parse: [] } }));
 
     const { pages } = await this.render(paste.sessionId, md, 1_000);

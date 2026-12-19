@@ -2072,6 +2072,97 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     return promptForTurn(req.messages, { fresh });
   }
 
+  /**
+   * One-shot, tool-less, history-free side call (`/btw`): spawns an isolated
+   * `claude -p --tools "" --no-session-persistence --max-turns 1` process so it
+   * never touches the main session's process, transcript, or bindings.
+   */
+  async *sideCall(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const queue = new ChunkQueue();
+    const systemPrompt = req.systemPrompt?.trim() || vendorInstructionsFor(req);
+    const systemPromptFile = systemPrompt ? writeSystemPromptFile(systemPrompt, undefined) : undefined;
+    const argv = [
+      this.binaries.binaryFor(this.spec.id),
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--tools",
+      "",
+      "--no-session-persistence",
+      "--max-turns",
+      "1",
+    ];
+    if (req.model.id && req.model.id !== "default") argv.push("--model", req.model.id);
+    if (req.model.supportsReasoning && req.reasoning !== "none") argv.push("--effort", req.reasoning);
+    if (systemPromptFile) argv.push("--append-system-prompt-file", systemPromptFile);
+
+    let streamed = false;
+    let finished = false;
+    const prompt = promptForTurn(req.messages, { fresh: true });
+    const proc = new JsonlProcess({
+      argv,
+      cwd: tmpdir(),
+      onMessage: (msg) => {
+        if (msg.type === "stream_event") {
+          const ev = msg.event as { type?: string; delta?: { type?: string; text?: string } } | undefined;
+          if (ev?.type === "content_block_delta" && ev.delta?.type === "text_delta" && ev.delta.text) {
+            streamed = true;
+            queue.push({ type: "text_delta", delta: ev.delta.text });
+          }
+          return;
+        }
+        if (msg.type === "assistant" && !streamed) {
+          const content = (msg.message as { content?: Array<{ type?: string; text?: string }> } | undefined)?.content;
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block?.type === "text" && block.text) queue.push({ type: "text_delta", delta: block.text });
+            }
+          }
+          return;
+        }
+        if (msg.type === "result") {
+          finished = true;
+          const isError = msg.is_error === true || msg.subtype === "error";
+          if (isError) {
+            const errText = typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : "Claude Code side call failed.";
+            queue.push({ type: "error", message: errText });
+          } else {
+            if (!streamed && typeof msg.result === "string" && msg.result) {
+              queue.push({ type: "text_delta", delta: msg.result });
+            }
+            queue.push({ type: "done", stopReason: "end_turn" });
+          }
+          proc.endInput();
+          queue.close();
+        }
+      },
+      onExit: (code) => {
+        if (systemPromptFile) rmSync(systemPromptFile, { force: true });
+        if (!finished) {
+          const detail = lastLines(proc.stderr, 4);
+          queue.push({ type: "error", message: detail || `Claude Code exited (${code ?? "signal"}).` });
+          queue.close();
+        }
+      },
+    });
+
+    const onAbort = () => proc.kill();
+    req.signal?.addEventListener("abort", onAbort, { once: true });
+    proc.send({ type: "user", message: { role: "user", content: prompt } });
+    proc.endInput();
+
+    try {
+      yield* queue.drain();
+    } finally {
+      req.signal?.removeEventListener("abort", onAbort);
+      if (proc.isAlive) proc.kill();
+      if (systemPromptFile) rmSync(systemPromptFile, { force: true });
+    }
+  }
+
   forget(sessionKey: string): void {
     for (const [key, session] of [...this.sessions]) {
       if (!isSessionKeyOf(key, sessionKey)) continue;
