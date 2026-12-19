@@ -729,6 +729,7 @@ A denial holds for the rest of the turn: don't retry, say what you would have do
   edit <message link|id> <markdown | -file path | ->   Rewrite one of teacode's own messages.
   react <message link|id> <emoji>                   Unicode, or <:name:id>.
   upload <here|channel> <file> [--caption <text>] [--notify]
+Voice notes: tc voice clip "<words>" makes an .ogg in your current voice and prints the api call that posts it.
 here = the channel this session talks in; a bare message id means one in it.
 To give someone a file in your answer, link it: [workspace.zip](./workspace.zip). A file in your working folder goes up
 with the answer (pictures show with ![alt](./pic.png)); upload is for other channels, or before you answer.
@@ -751,6 +752,12 @@ Automations: scripts that keep running after this turn, on a Discord event or a 
   ({ event, guildId, channelId, userId, data }); call the API as above with $TEACODE_DISCORD_CAP. A call outside
   what was approved fails with 403. 5 failures in a row pause it. Missed schedules are skipped, not replayed.
   e.g. const ev = await Bun.stdin.json(); // then PUT /guilds/<g>/members/<ev.userId>/roles/<role>`;
+
+export const VOICE_HELP = `Usage: tc voice clip <words | -file path | - (stdin)> [--out file.ogg]
+Says the words in your current voice (the cloned one /voice switch picked, else your own) and writes an .ogg
+(voice.ogg, or the next free voice-N.ogg). It prints the tc discord api call that posts it as a Discord voice
+message: flags 8192 with the attachment's duration_secs and waveform, and no text. Audio tags such as [whisper]
+work with a cloned voice. Up to 2500 characters. Works during a turn on Discord.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>
 Load or list agent skills:

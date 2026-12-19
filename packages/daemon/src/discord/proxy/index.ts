@@ -29,6 +29,7 @@
  */
 
 import type { RawFile } from "@discordjs/rest";
+import { CLIP_MAX_CHARS } from "../voice/worker/clip.ts";
 import {
   ChannelType,
   PermissionFlagsBits,
@@ -367,6 +368,8 @@ export class DiscordProxy {
           return await this.verbReact(cap, ctx, body, waitMs);
         case "upload":
           return await this.verbUpload(cap, ctx, body, waitMs);
+        case "voice-clip":
+          return await this.verbVoiceClip(cap, ctx, body);
         default:
           return reply(404, { error: `Unknown Discord verb: ${verb}. See tc discord --help.` });
       }
@@ -374,6 +377,31 @@ export class DiscordProxy {
       if (err instanceof ProxyError) return reply(err.status, { error: err.message });
       if (err instanceof PendingSignal) return reply(202, { pending: true, text: err.message });
       throw err;
+    }
+  }
+
+  /**
+   * `tc voice clip`: words in the agent's current voice, as an Ogg Opus file
+   * with what a voice message's attachment needs. Any turn a person prompted
+   * (the owner, or a friend) may make one; it posts nothing, so no card.
+   */
+  private async verbVoiceClip(cap: Cap, ctx: DiscordProxyContext, body: Json): Promise<Response> {
+    if (cap.automation) return reply(403, { error: "Automations can't make voice clips." });
+    if (!ctx.voiceClip) return reply(503, { error: "Voice isn't available on this daemon." });
+    const text = String(body.text ?? "").trim();
+    if (!text) return reply(400, { error: "Give the words to say." });
+    if (text.length > CLIP_MAX_CHARS) return reply(400, { error: `That's ${text.length} characters: a clip takes at most ${CLIP_MAX_CHARS}.` });
+    try {
+      const clip = await ctx.voiceClip(text);
+      return reply(200, {
+        ok: true,
+        ogg: Buffer.from(clip.ogg).toString("base64"),
+        durationSecs: clip.durationSecs,
+        waveform: clip.waveform,
+        channelId: this.hereTarget(ctx, cap) ?? null,
+      });
+    } catch (err) {
+      return reply(502, { error: `The clip couldn't be made: ${err instanceof Error ? err.message : String(err)}` });
     }
   }
 

@@ -4,7 +4,7 @@ import { access, readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, DISCORD_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, DISCORD_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, VOICE_HELP, WAIT_HELP } from "../context/system-prompt.ts";
 import { MEMORY_HELP } from "../memory/memory-prompt.ts";
 import {
   executeEditFile,
@@ -1570,6 +1570,41 @@ ${usage}`);
   console.log(String(res.text ?? "OK"));
 }
 
+/**
+ * `tc voice clip`: words in the agent's current voice as an .ogg, with the
+ * attachment fields a Discord voice message needs, to post with `tc discord api`.
+ */
+async function cmdVoice(args: string[]): Promise<void> {
+  if (args[0] !== "clip" || args.includes("--help") || args.includes("-h")) {
+    console.log(VOICE_HELP);
+    return;
+  }
+  const words: string[] = [];
+  let out: string | undefined;
+  let file: string | undefined;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--out" || a.startsWith("--out=")) out = a.includes("=") ? a.slice(6) : args[++i];
+    else if (a === "-file" || a === "--file") file = args[++i];
+    else words.push(a);
+  }
+  const text = (await discordMarkdown(words, file)).trim();
+  if (!text) throw new Error(`Nothing to say.\n\n${VOICE_HELP}`);
+  const res = await discordCall("voice-clip", { text });
+  let path = out;
+  if (!path) {
+    path = "voice.ogg";
+    for (let n = 2; await access(path).then(() => true, () => false); n++) path = `voice-${n}.ogg`;
+  }
+  await Bun.write(path, Buffer.from(String(res.ogg ?? ""), "base64"));
+  const seconds = Number(res.durationSecs ?? 0);
+  const body = { flags: 8192, attachments: [{ id: 0, filename: basename(path), duration_secs: seconds, waveform: String(res.waveform ?? "") }] };
+  const channel = typeof res.channelId === "string" ? res.channelId : "<channel id>";
+  console.log(`Wrote ${path} (${seconds} s).
+To post it as a voice message (no text with it):
+  tc discord api POST /channels/${channel}/messages --file ${path} --json '${JSON.stringify(body)}'`);
+}
+
 /** `tc discord <verb>`: see DISCORD_HELP. Not in `tc --help`; the Discord tip names it. */
 async function cmdDiscord(args: string[]): Promise<void> {
   const verb = args[0];
@@ -1851,6 +1886,10 @@ async function main(): Promise<void> {
     // Hidden from `tc --help`: the Discord tip points at `tc discord --help`.
     case "discord":
       await cmdDiscord(rest);
+      break;
+    // Hidden from `tc --help` like discord: DISCORD_HELP names it.
+    case "voice":
+      await cmdVoice(rest);
       break;
     case "memory":
       await cmdMemory(rest);

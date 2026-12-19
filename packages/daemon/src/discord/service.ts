@@ -162,6 +162,8 @@ export interface DiscordProxyContext {
   access: DiscordAccess;
   botUserId: string;
   ownerIds: readonly string[];
+  /** A voice clip in the agent's current voice (voice/rooms.ts clip), when voice is set up. */
+  voiceClip?: (text: string) => Promise<{ ogg: Uint8Array; durationSecs: number; waveform: string }>;
 }
 
 /** Automations (discord/automations) ride on the running bot: its events, intents and interactions. */
@@ -379,7 +381,7 @@ export class DiscordService {
   get proxyContext(): DiscordProxyContext | null {
     const r = this.running;
     if (!r) return null;
-    return { rest: r.rest, store: r.store, access: r.access, botUserId: r.botUserId, ownerIds: r.settings.ownerIds };
+    return { rest: r.rest, store: r.store, access: r.access, botUserId: r.botUserId, ownerIds: r.settings.ownerIds, voiceClip: (text) => r.voice.clip(text) };
   }
 
   // --- RPCs ---------------------------------------------------------------

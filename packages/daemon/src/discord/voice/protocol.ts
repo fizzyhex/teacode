@@ -73,6 +73,8 @@ export type DaemonToVoice =
   | { t: "voice"; guildId: string; elevenlabs: ElevenLabsVoice | null }
   /** Gather `seconds` of the user's speech, then make an ElevenLabs instant voice clone from it. */
   | { t: "clone"; guildId: string; userId: string; name: string; seconds: number; apiKey: string; cloneId: string }
+  /** A voice clip (worker/clip.ts), in this voice (null: the local one). */
+  | { t: "clip"; clipId: string; text: string; elevenlabs: ElevenLabsVoice | null }
   | { t: "cancelClone"; guildId: string; cloneId: string }
   /** The agent's working sounds: typing on or off while it works, or a cue for a tool call that completed or failed. */
   | { t: "sfx"; guildId: string; typing?: boolean; cue?: "complete" | "fail" }
@@ -96,4 +98,6 @@ export type VoiceToDaemon =
   /** A reply was dropped before it was said (`hush`, or the moment passed). */
   | { t: "dropped"; guildId: string; replyId: string; reason: string; unspoken: string[] }
   | { t: "clone"; guildId: string; cloneId: string; state: "listening" | "making" | "done" | "failed"; seconds?: number; voiceId?: string; error?: string }
+  /** A clip made (`ogg` in base64), or why not. */
+  | { t: "clip"; clipId: string; ogg?: string; durationSecs?: number; waveform?: string; error?: string }
   | { t: "log"; msg: string };

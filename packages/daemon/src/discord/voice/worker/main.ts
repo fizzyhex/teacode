@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { cloneVoice, elevenLabsTts } from "../elevenlabs.ts";
 import { DEFAULT_VOICE_KNOBS, type VoiceKnobs } from "../knobs.ts";
 import { lineParser, type DaemonToVoice, type VoiceToDaemon } from "../protocol.ts";
+import { makeClip, type OpusEncoderClass } from "./clip.ts";
 import { VoiceCore } from "./core.ts";
 import type { DiscordLink } from "./discord-link.ts";
 import type { Engines } from "./engines.ts";
@@ -123,6 +124,17 @@ export async function runVoiceWorker(): Promise<void> {
       case "cancelClone":
         call?.core.cancelClone(msg.cloneId);
         return;
+      case "clip": {
+        const tts = msg.elevenlabs ? elevenLabsTts(msg.elevenlabs) : engines?.tts;
+        const fail = (error: string) => write({ t: "clip", clipId: msg.clipId, error });
+        if (!opus) return fail("voice isn't ready");
+        if (!tts) return fail("there's no voice to speak with: install one, or pick a clone with /voice switch");
+        // A local voice leaves out audio tags itself (sherpa.ts).
+        makeClip(tts, msg.text, opus as unknown as OpusEncoderClass, new AbortController().signal)
+          .then((c) => write({ t: "clip", clipId: msg.clipId, ogg: Buffer.from(c.ogg).toString("base64"), durationSecs: c.durationSecs, waveform: c.waveform }))
+          .catch((err: unknown) => fail(err instanceof Error ? err.message : String(err)));
+        return;
+      }
       case "shutdown":
         return void end(0);
     }

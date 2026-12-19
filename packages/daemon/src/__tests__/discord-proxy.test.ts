@@ -1031,3 +1031,60 @@ describe("security regressions", () => {
     expect(fake.callsTo("POST", `/guilds/${GUILD}/roles`)).toHaveLength(0);
   });
 });
+
+describe("voice clips (tc voice clip)", () => {
+  /** The running bot's context, with a clip maker standing in for the voice worker. */
+  function withClips(make: (text: string) => Promise<{ ogg: Uint8Array; durationSecs: number; waveform: string }>): () => void {
+    const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(server.discord), "proxyContext")!;
+    Object.defineProperty(server.discord, "proxyContext", {
+      configurable: true,
+      get: () => {
+        const ctx = own.get!.call(server.discord);
+        return ctx ? { ...ctx, voiceClip: make } : ctx;
+      },
+    });
+    return () => void delete (server.discord as unknown as Record<string, unknown>).proxyContext;
+  }
+
+  test("writes an .ogg and prints the call that posts it as a voice message here", async () => {
+    const asked: string[] = [];
+    const restore = withClips(async (text) => {
+      asked.push(text);
+      return { ogg: new Uint8Array([79, 103, 103, 83]), durationSecs: 1.5, waveform: "AAEC" };
+    });
+    try {
+      const { sessionId, cap } = await startTurn();
+      const out = join(root, "clip.ogg");
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("TEACODE_")) env[k] = v;
+      Object.assign(env, { TEACODE_DAEMON_HTTP: http, TEACODE_DISCORD_CAP: cap, TEACODE_DAEMON_TOKEN: agentTokenFor(cap) });
+      const p = Bun.spawn([process.execPath, "run", CLI, "voice", "clip", "[whisper]", "it's", "half", "past", "four.", "--out", out], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+      expect(stderr).toBe("");
+      expect(code).toBe(0);
+      expect(asked).toEqual(["[whisper] it's half past four."]);
+      expect([...new Uint8Array(await Bun.file(out).arrayBuffer())]).toEqual([79, 103, 103, 83]);
+      expect(stdout).toContain(`tc discord api POST /channels/${HERE}/messages --file ${out}`);
+      expect(stdout).toContain(`"flags":8192`);
+      expect(stdout).toContain(`"attachments":[{"id":0,"filename":"clip.ogg","duration_secs":1.5,"waveform":"AAEC"}]`);
+      await finishTurn(sessionId);
+    } finally {
+      restore();
+    }
+  });
+
+  test("without voice set up it says so; empty or too long words are refused", async () => {
+    const restore = withClips(async () => {
+      throw new Error("voice isn't installed");
+    });
+    try {
+      const { sessionId, cap } = await startTurn();
+      expect(await api(cap, "voice-clip", { text: "hello" })).toMatchObject({ status: 502, json: { error: "The clip couldn't be made: voice isn't installed" } });
+      expect((await api(cap, "voice-clip", { text: "  " })).status).toBe(400);
+      expect((await api(cap, "voice-clip", { text: "x".repeat(2_501) })).status).toBe(400);
+      await finishTurn(sessionId);
+    } finally {
+      restore();
+    }
+  });
+});

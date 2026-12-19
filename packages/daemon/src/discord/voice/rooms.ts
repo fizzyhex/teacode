@@ -99,6 +99,8 @@ interface Room {
 }
 
 const MIC = "\u{1F399}\u{FE0F}";
+/** The longest a voice clip is waited for (once the worker is up). */
+const CLIP_TIMEOUT_MS = 60_000;
 
 export class VoiceRooms {
   private readonly rooms = new Map<string, Room>();
@@ -441,6 +443,7 @@ export class VoiceRooms {
         if (this.worker !== worker) return;
         this.worker = null;
         this.ready = null;
+        for (const [clipId, done] of [...this.clips]) done({ t: "clip", clipId, error: reason });
         for (const guildId of [...this.rooms.keys()]) void this.leave(guildId, "gone", reason);
       });
     });
@@ -458,6 +461,37 @@ export class VoiceRooms {
     w?.close();
   }
 
+  /**
+   * A voice clip of `text` in the agent's current voice (a clone, else its own),
+   * for a voice message. Starts the worker if no call has; stops it again after
+   * if none has started since.
+   */
+  async clip(text: string): Promise<{ ogg: Uint8Array; durationSecs: number; waveform: string }> {
+    await this.startWorker();
+    const clipId = `clip-${++this.clipSeq}`;
+    try {
+      return await new Promise((resolve, reject) => {
+        const timers = this.host.timers ?? realTimers;
+        const timer = timers.set(() => {
+          this.clips.delete(clipId);
+          reject(new Error("the voice took too long"));
+        }, CLIP_TIMEOUT_MS);
+        this.clips.set(clipId, (msg) => {
+          timers.clear(timer);
+          this.clips.delete(clipId);
+          if (msg.error || !msg.ogg) return reject(new Error(msg.error ?? "no clip was made"));
+          resolve({ ogg: new Uint8Array(Buffer.from(msg.ogg, "base64")), durationSecs: msg.durationSecs ?? 0, waveform: msg.waveform ?? "" });
+        });
+        this.send({ t: "clip", clipId, text, elevenlabs: this.host.pickedVoice?.() ?? null });
+      });
+    } finally {
+      if (this.rooms.size === 0 && this.clips.size === 0) this.stopWorker();
+    }
+  }
+
+  private clipSeq = 0;
+  private readonly clips = new Map<string, (msg: Extract<VoiceToDaemon, { t: "clip" }>) => void>();
+
   /** Leave every call and stop the worker (the bot is stopping). */
   async stop(): Promise<void> {
     for (const guildId of [...this.rooms.keys()]) await this.leave(guildId, "gone");
@@ -467,6 +501,7 @@ export class VoiceRooms {
   private onWorker(msg: VoiceToDaemon): void {
     if (msg.t === "log") return this.host.log(`voice: ${msg.msg}`);
     if (msg.t === "ready" || msg.t === "initFailed") return;
+    if (msg.t === "clip") return this.clips.get(msg.clipId)?.(msg);
     const room = this.rooms.get(msg.guildId);
     if (msg.t === "gateway") return this.host.sendGateway(msg.payload);
     if (!room) return;
