@@ -80,7 +80,7 @@ describe("the system prompt for a session's surface", () => {
     const discord = systemPromptFor("default", "discord");
     expect(discord).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
     // On Discord the agent is teapilot: the same static prompt under that opening line.
-    expect(discord.startsWith("You are teapilot, the user's agent :3\n")).toBe(true);
+    expect(discord.startsWith("You are teapilot. You use Discord. :3\n")).toBe(true);
     expect(STATIC_SYSTEM_PROMPT.startsWith(`${IDENTITY}\n`)).toBe(true);
     expect(discord).toContain(STATIC_SYSTEM_PROMPT.slice(IDENTITY.length));
     expect(discord).not.toContain(IDENTITY);
@@ -105,7 +105,7 @@ describe("the system prompt for a session's surface", () => {
   test("vendor instructions: TeaCode's, plus the Discord section for a Discord session; licensing unchanged", () => {
     expect(vendorInstructionsFor({ role: "default" })).toBe(NATIVE_AGENT_INSTRUCTIONS);
     const discord = vendorInstructionsFor({ role: "default", surface: "discord" });
-    expect(discord.startsWith(`You are teapilot, the user's agent :3\n\n${NATIVE_AGENT_INSTRUCTIONS}`)).toBe(true);
+    expect(discord.startsWith(`You are teapilot. You use Discord. :3\n\n${NATIVE_AGENT_INSTRUCTIONS}`)).toBe(true);
     expect(discord).toContain(DISCORD_SURFACE_PROMPT);
     expect(discord).toContain(PROSE);
     expect(discord).toContain(SEND_LINE);

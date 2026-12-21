@@ -222,7 +222,7 @@ describe("a call", () => {
   test("a call that fails while its 'in the call' line is posting says it left, and why", async () => {
     const c = setup({ failJoin: "the codec wouldn't load" });
     await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
-    expect(c.posts[0]).toContain("In the call");
+    expect(c.posts[0]).toContain("listening!");
     expect(c.edits).toEqual(["m1 -# \u{1F399}\u{FE0F} Left the call: the codec wouldn't load."]);
     expect(c.rooms.inGuild("g")).toBeNull();
   });
@@ -235,7 +235,7 @@ describe("a call", () => {
     await c.rooms.join({ guildId: "g", channelId: "vc", sessionId: "s1", mode: "talk" });
     expect(c.toWorker.map((m) => m.t)).toEqual(["init", "join"]);
     expect(c.surfaces).toEqual(["voice"]);
-    expect(c.posts[0]).toContain("In the call");
+    expect(c.posts[0]).toContain("listening!");
     expect(c.rooms.speaks("s1")).toBe(true);
 
     c.rooms.voiceState({ guild_id: "g", channel_id: "vc", user_id: "u-alice", member: { user: alice.user } });

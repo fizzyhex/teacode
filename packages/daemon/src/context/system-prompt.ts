@@ -10,7 +10,7 @@ import { MEMORY_PROMPT_SECTION } from "../memory/memory-text.ts";
 const IDENTITY = "You are the user's agent working with the user towards their goals, using your own judgement along the way.";
 
 /** Who the agent is on Discord, in place of IDENTITY. */
-export const DISCORD_IDENTITY = "You are teapilot, the user's agent :3";
+export const DISCORD_IDENTITY = "You are teapilot. You use Discord. :3";
 
 /** `prompt`, opening with DISCORD_IDENTITY instead of IDENTITY. */
 function asTeapilot(prompt: string): string {

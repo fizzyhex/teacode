@@ -75,7 +75,7 @@ describe("a session's own writing guide", () => {
     expect(lab).toBe(discordSystemPrompt(LAB_PROSE));
     expect(lab).toContain(LAB_PROSE);
     expect(lab).not.toContain(EMBEDDED);
-    expect(lab.startsWith("You are teapilot, the user's agent :3\n")).toBe(true);
+    expect(lab.startsWith("You are teapilot. You use Discord. :3\n")).toBe(true);
     expect(systemPromptFor("default", "discord")).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
     expect(discordSystemPrompt(EMBEDDED_DISCORD_PROSE)).toBe(DISCORD_STATIC_SYSTEM_PROMPT);
     // Only a Discord main chat writes by it.

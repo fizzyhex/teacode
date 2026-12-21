@@ -165,7 +165,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
   },
   {
     name: "personal",
-    description: "Your own session in this channel: your mentions go there",
+    description: "Starts your own session in this channel in its own context",
     level: "chat",
     surfaces: ["discord"],
     options: [{ name: "off", description: "Back to the channel's shared session", type: "boolean" }],

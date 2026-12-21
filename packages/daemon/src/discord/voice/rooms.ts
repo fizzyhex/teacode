@@ -561,8 +561,8 @@ function leftText(why: string): string {
 
 function indicatorText(r: Room): string {
   return r.mode === "talk"
-    ? `-# ${MIC} In the call: listening (what's said is transcribed into this chat's session) and talking. Links and code go here.`
-    : `-# ${MIC} In the call: listening (what's said is transcribed into this chat's session). Replies come here as text.`;
+    ? `-# ${MIC} listening!`
+    : `-# ${MIC} listening! replies will be sent here as text.`;
 }
 
 function cloneText(c: NonNullable<Room["clone"]>, seconds: number, state: string, error?: string): string {
