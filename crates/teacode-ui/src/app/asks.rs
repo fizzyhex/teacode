@@ -468,7 +468,10 @@ impl TeaCodeApp {
             .gap(px(7.))
             .when(n == 1, |d| d.child(header_chip(&q.header)))
             .child(
+                // Capped at the row's width: a flex-wrap item is otherwise one unbroken line.
                 div()
+                    .min_w_0()
+                    .max_w_full()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors::TEXT_PRIMARY())
@@ -789,7 +792,7 @@ impl TeaCodeApp {
                                 .items_center()
                                 .gap(px(7.))
                                 .child(header_chip(&q.header))
-                                .child(div().text_size(px(12.)).text_color(colors::TEXT_PRIMARY()).child(q.question.clone())),
+                                .child(div().min_w_0().max_w_full().text_size(px(12.)).text_color(colors::TEXT_PRIMARY()).child(q.question.clone())),
                         )
                         .when(answered, |d| {
                             d.children(labels.iter().map(|l| answer_line(l.to_string())))
@@ -857,8 +860,8 @@ fn answer_line(text: String) -> impl IntoElement {
         .pl(px(14.))
         .text_size(px(12.))
         .text_color(colors::TEXT_PRIMARY())
-        .child(icon(Icon::Check, 11.0, colors::ACCENT_GREEN()))
-        .child(text)
+        .child(div().flex_shrink_0().child(icon(Icon::Check, 11.0, colors::ACCENT_GREEN())))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// An option's preview: monospace, beside the options (`side`) or under the focused one.
