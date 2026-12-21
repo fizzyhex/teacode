@@ -109,6 +109,7 @@ fn main() {
         return;
     }
     eprintln!("[teacode-ui] {}", build_label());
+    frame_stats::milestone("main");
     let daemon_url =
         std::env::var("TEACODE_URL").unwrap_or_else(|_| "ws://127.0.0.1:4789".to_string());
     let started_background = std::env::args().skip(1).any(|a| a == BACKGROUND_FLAG);
@@ -123,7 +124,15 @@ fn main() {
             eprintln!("[startup] could not update launch at startup: {err}");
         }
     }
-    let supervisor = DaemonSupervisor::ensure(&daemon_url);
+    // Finding or starting the daemon doesn't hold up the window: it connects when the daemon answers.
+    let (supervisor_tx, supervisor_rx) = tokio::sync::oneshot::channel();
+    let supervised_url = daemon_url.clone();
+    std::thread::spawn(move || {
+        let supervisor = DaemonSupervisor::ensure(&supervised_url);
+        frame_stats::milestone("daemon checked");
+        // Quit meanwhile: dropping it stops the daemon it started.
+        let _ = supervisor_tx.send(supervisor);
+    });
     // Fetches or updates uBlock Origin Lite for browser tabs (at most daily).
     browser_blocking::spawn_update_check();
 
@@ -138,8 +147,20 @@ fn main() {
             window: None,
             hwnd: None,
             automation_started: false,
-            supervisor,
+            supervisor: DaemonSupervisor::none(),
         });
+        cx.spawn(async move |cx| {
+            let Ok(supervisor) = supervisor_rx.await else { return };
+            cx.update(|cx| {
+                let issue = supervisor.startup_issue.clone();
+                let shell = cx.global_mut::<Shell>();
+                shell.supervisor = supervisor;
+                if let (Some(issue), Some(window)) = (issue, shell.window) {
+                    let _ = window.update(cx, |app, _, cx| app.set_daemon_startup_issue(Some(issue), cx));
+                }
+            });
+        })
+        .detach();
         cx.on_window_closed(|cx, closed| {
             let shell = cx.global_mut::<Shell>();
             if shell.window.is_some_and(|w| w.window_id() == closed) {
@@ -237,6 +258,7 @@ fn open_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
     let hwnd = window.update(cx, |_, w, _| win32_window::hwnd(w).map(|h| h.0 as isize)).ok().flatten();
     #[cfg(not(target_os = "windows"))]
     let hwnd = None;
+    frame_stats::milestone("window open");
     let shell = cx.global_mut::<Shell>();
     shell.window = Some(window);
     shell.hwnd = hwnd;

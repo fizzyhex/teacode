@@ -1,28 +1,30 @@
-import { SessionEngine } from "./engine/session-engine.ts";
-import { DaemonRpcServer } from "./server/rpc-server.ts";
-import { runSubcommand } from "./subcommands.ts";
-import { readSettings } from "./storage/settings.ts";
-import { teacodeHome } from "./models/native/common.ts";
-import { BUILD_COMMIT } from "./mesh/device-identity.ts";
-
-export { SessionEngine } from "./engine/session-engine.ts";
-export { DaemonRpcServer } from "./server/rpc-server.ts";
-export { SessionStore } from "./storage/session-store.ts";
-export { ModelRegistry } from "./models/registry.ts";
-export { ShellManager } from "./tools/shell.ts";
+// Every `tc` command, MCP server and worker starts from this file too (runSubcommand): it loads
+// only what it runs, so an agent's `tc read` doesn't wait for the engine and the server to load.
 
 async function runDaemon(): Promise<void> {
+  const [{ SessionEngine }, { DaemonRpcServer }, { readSettings }, { teacodeHome }, { BUILD_COMMIT }] = await Promise.all([
+    import("./engine/session-engine.ts"),
+    import("./server/rpc-server.ts"),
+    import("./storage/settings.ts"),
+    import("./models/native/common.ts"),
+    import("./mesh/device-identity.ts"),
+  ]);
   const engine = new SessionEngine();
-  const models = await engine.registry.detect();
   const server = new DaemonRpcServer(engine);
+  // Serve first: finding models asks every vendor CLI and takes seconds. Clients get them as
+  // they're found (`models.updated`), and a message sent meanwhile waits for them (registry.detect).
   const { url } = server.start();
 
   console.log(`[teacode-daemon] listening on ${url}${BUILD_COMMIT ? ` (build ${BUILD_COMMIT})` : ""}`);
   console.log(`[teacode-daemon] owner token: ${server.access.ownerTokenPath}`);
-  console.log(
-    `[teacode-daemon] detected ${models.length} model(s): ${
-      models.slice(0, 6).map((m) => `${m.agentAlias}:${m.provider}/${m.id}`).join(", ") || "none"
-    }`,
+  void engine.registry.detect().then(
+    (models) =>
+      console.log(
+        `[teacode-daemon] detected ${models.length} model(s): ${
+          models.slice(0, 6).map((m) => `${m.agentAlias}:${m.provider}/${m.id}`).join(", ") || "none"
+        }`,
+      ),
+    (err: unknown) => console.error(`[teacode-daemon] model detection failed: ${err instanceof Error ? err.message : err}`),
   );
 
   // "Available to my devices": serve on the tailnet from startup (set by the SSH installer).
@@ -46,5 +48,7 @@ async function runDaemon(): Promise<void> {
 
 if (import.meta.main) {
   // `teacode-daemon <subcommand> …` (the compiled binary is its own helper tools too).
-  if (!(await runSubcommand(process.argv))) await runDaemon();
+  // No arguments: the daemon. Anything else may be a subcommand.
+  const handled = process.argv.length > 2 && (await (await import("./subcommands.ts")).runSubcommand(process.argv));
+  if (!handled) await runDaemon();
 }

@@ -124,6 +124,7 @@ mod run_on;
 mod running_tasks;
 mod schedules;
 mod session_files;
+mod session_list;
 mod session_perf;
 mod session_removal;
 mod session_rename;
@@ -671,6 +672,8 @@ enum MenuAction {
     OpenToolTerminal(String),
     /// "Move to background" on a running tool's card (`tool.background`).
     BackgroundTool(String),
+    /// Copy a tool's whole command when only its start was loaded (session id, tool id).
+    CopyToolCommand(String, String),
     ClearTerminal(String),
     CloseTerminal(String),
     RunCodeBlock {
@@ -1641,6 +1644,7 @@ impl TeaCodeApp {
             let updated = this.update(cx, |app, cx| {
                 let mut changed = !batch.is_empty();
                 for msg in batch {
+                    let _span = crate::frame_stats::span("inbox");
                     app.handle_inbox(msg, cx);
                 }
                 if app.drain_browser_ipc(cx) {
@@ -2295,6 +2299,7 @@ impl TeaCodeApp {
             }
             RpcInbox::Connected => {
                 self.connected = true;
+                crate::frame_stats::milestone("connected");
                 presence::reset();
                 self.auth_error = None;
                 self.status_error = None;
@@ -2430,6 +2435,7 @@ impl TeaCodeApp {
                                 }
                             }
                             self.sessions = list;
+                            crate::frame_stats::milestone_next_frame("sessions shown");
                             self.session_status.forget_unlisted(&self.sessions);
                             if self.active_session_id.is_none() {
                                 if let Some(first) = self.sessions.iter().find(|s| !s.offline).or_else(|| self.sessions.first()).map(|s| s.id.clone()) {
@@ -2445,76 +2451,6 @@ impl TeaCodeApp {
                             self.sessions.retain(|s| s.id != id);
                             self.sessions.insert(0, summary);
                             self.select_session(id, cx);
-                        }
-                    }
-                    "session.get" | "session.resume" => {
-                        if let Ok(detail) = serde_json::from_value::<SessionDetail>(val) {
-                            let id = detail.id.clone();
-                            let live = self.live_sessions.entry(id.clone()).or_default();
-                            live.streaming_active = detail.active_turn;
-                            if !detail.active_turn {
-                                live.streaming_sections.clear();
-                                live.streaming_authors.clear();
-                                live.active_thinking.clear();
-                                live.active_turn_id = None;
-                                live.active_turn_started_at = None;
-                                live.active_turn_started_instant = None;
-                                live.active_turn_tokens = 0;
-                                live.active_turn_usage_percent = None;
-                                live.active_turn_usage_label = None;
-                            } else {
-                                live.streaming_sections
-                                    .retain(|(sid, _, _)| !detail.sections.iter().any(|s| &s.id == sid));
-                                if let Some(in_flight) = detail.turns.iter().rev().find(|t| t.finished_at.is_none()) {
-                                    let same_turn = live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
-                                    live.active_turn_id = Some(in_flight.id.clone());
-                                    live.active_turn_started_at = Some(in_flight.started_at.clone());
-                                    if !same_turn || live.active_turn_started_instant.is_none() {
-                                        let elapsed = elapsed_secs_since_rfc3339(&in_flight.started_at).unwrap_or(0);
-                                        live.active_turn_started_instant = Instant::now().checked_sub(Duration::from_secs(elapsed)).or_else(|| Some(Instant::now()));
-                                    }
-                                    if let Some(tokens) = in_flight.tokens_used {
-                                        live.active_turn_tokens = tokens;
-                                    }
-                                    if in_flight.usage_percent.is_some() {
-                                        live.active_turn_usage_percent = in_flight.usage_percent;
-                                        live.active_turn_usage_label = in_flight.usage_label.clone();
-                                    }
-                                }
-                            }
-                            for sub in &detail.subagents {
-                                if let Some(in_flight) = sub.turns.iter().rev().find(|t| t.finished_at.is_none()) {
-                                    let sub_key = Self::live_key(&id, Some(&sub.id));
-                                    let sub_live = self.live_sessions.entry(sub_key).or_default();
-                                    let same_turn = sub_live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
-                                    sub_live.streaming_active = true;
-                                    sub_live.active_turn_id = Some(in_flight.id.clone());
-                                    sub_live.active_turn_started_at = Some(in_flight.started_at.clone());
-                                    if !same_turn || sub_live.active_turn_started_instant.is_none() {
-                                        let elapsed = elapsed_secs_since_rfc3339(&in_flight.started_at).unwrap_or(0);
-                                        sub_live.active_turn_started_instant = Instant::now().checked_sub(Duration::from_secs(elapsed)).or_else(|| Some(Instant::now()));
-                                    }
-                                    if let Some(tokens) = in_flight.tokens_used {
-                                        sub_live.active_turn_tokens = tokens;
-                                    }
-                                    if in_flight.usage_percent.is_some() {
-                                        sub_live.active_turn_usage_percent = in_flight.usage_percent;
-                                        sub_live.active_turn_usage_label = in_flight.usage_label.clone();
-                                    }
-                                }
-                            }
-                            if self.is_active(&id) {
-                                self.last_cache_stats = detail.cache_stats.clone();
-                                self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
-                                self.chat_scroll.scroll_to_bottom();
-                            }
-                            self.settle_subagent_tabs(&detail);
-                            details_mut!(self).insert(id.clone(), detail);
-                            self.sync_session_docs(&id, cx);
-                            // Instance pills in the draft take their numbers from the subagent list.
-                            if self.is_active(&id) {
-                                self.relabel_composer_pills(cx);
-                            }
                         }
                     }
                     "terminal.open" | "terminal.open.tab" => {
@@ -2566,6 +2502,10 @@ impl TeaCodeApp {
                             self.term_scroll_for(tid).scroll_to_bottom();
                         }
                     }
+                    "tool.command" => match val.get("command").and_then(Value::as_str) {
+                        Some(command) => self.copy_with_toast(command.to_string(), "command", cx),
+                        None => self.toast("That command isn't in the session's log any more.", true, cx),
+                    },
                     "action.runScript" => self.toast("Script started", false, cx),
                     "action.recordScriptNote" => {}
                     other if other.starts_with("action.runScript.live:") => {
@@ -2646,7 +2586,79 @@ impl TeaCodeApp {
                     }
                 }
             },
+            RpcInbox::Session(detail) => self.apply_session_detail(*detail, cx),
             RpcInbox::Event(ev) => self.handle_daemon_event(ev, cx),
+        }
+    }
+
+    /// A session loaded (or reloaded) from the daemon.
+    fn apply_session_detail(&mut self, detail: SessionDetail, cx: &mut Context<Self>) {
+        let id = detail.id.clone();
+        let live = self.live_sessions.entry(id.clone()).or_default();
+        live.streaming_active = detail.active_turn;
+        if !detail.active_turn {
+            live.streaming_sections.clear();
+            live.streaming_authors.clear();
+            live.active_thinking.clear();
+            live.active_turn_id = None;
+            live.active_turn_started_at = None;
+            live.active_turn_started_instant = None;
+            live.active_turn_tokens = 0;
+            live.active_turn_usage_percent = None;
+            live.active_turn_usage_label = None;
+        } else {
+            live.streaming_sections
+                .retain(|(sid, _, _)| !detail.sections.iter().any(|s| &s.id == sid));
+            if let Some(in_flight) = detail.turns.iter().rev().find(|t| t.finished_at.is_none()) {
+                let same_turn = live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
+                live.active_turn_id = Some(in_flight.id.clone());
+                live.active_turn_started_at = Some(in_flight.started_at.clone());
+                if !same_turn || live.active_turn_started_instant.is_none() {
+                    let elapsed = elapsed_secs_since_rfc3339(&in_flight.started_at).unwrap_or(0);
+                    live.active_turn_started_instant = Instant::now().checked_sub(Duration::from_secs(elapsed)).or_else(|| Some(Instant::now()));
+                }
+                if let Some(tokens) = in_flight.tokens_used {
+                    live.active_turn_tokens = tokens;
+                }
+                if in_flight.usage_percent.is_some() {
+                    live.active_turn_usage_percent = in_flight.usage_percent;
+                    live.active_turn_usage_label = in_flight.usage_label.clone();
+                }
+            }
+        }
+        for sub in &detail.subagents {
+            if let Some(in_flight) = sub.turns.iter().rev().find(|t| t.finished_at.is_none()) {
+                let sub_key = Self::live_key(&id, Some(&sub.id));
+                let sub_live = self.live_sessions.entry(sub_key).or_default();
+                let same_turn = sub_live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
+                sub_live.streaming_active = true;
+                sub_live.active_turn_id = Some(in_flight.id.clone());
+                sub_live.active_turn_started_at = Some(in_flight.started_at.clone());
+                if !same_turn || sub_live.active_turn_started_instant.is_none() {
+                    let elapsed = elapsed_secs_since_rfc3339(&in_flight.started_at).unwrap_or(0);
+                    sub_live.active_turn_started_instant = Instant::now().checked_sub(Duration::from_secs(elapsed)).or_else(|| Some(Instant::now()));
+                }
+                if let Some(tokens) = in_flight.tokens_used {
+                    sub_live.active_turn_tokens = tokens;
+                }
+                if in_flight.usage_percent.is_some() {
+                    sub_live.active_turn_usage_percent = in_flight.usage_percent;
+                    sub_live.active_turn_usage_label = in_flight.usage_label.clone();
+                }
+            }
+        }
+        if self.is_active(&id) {
+            self.last_cache_stats = detail.cache_stats.clone();
+            crate::frame_stats::milestone_next_frame("conversation shown");
+            self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
+            self.chat_scroll.scroll_to_bottom();
+        }
+        self.settle_subagent_tabs(&detail);
+        details_mut!(self).insert(id.clone(), detail);
+        self.sync_session_docs(&id, cx);
+        // Instance pills in the draft take their numbers from the subagent list.
+        if self.is_active(&id) {
+            self.relabel_composer_pills(cx);
         }
     }
 
@@ -3365,9 +3377,10 @@ impl TeaCodeApp {
         // Come back to whichever pane had focus in that session.
         self.active_tab = Some(self.tilings.get(&id).map(|t| t.focus.clone()).unwrap_or(ActiveTab::Chat));
         self.selection.borrow_mut().clear();
-        if let Some(detail) = self.session_details.get(&id).cloned() {
-            self.last_cache_stats = detail.cache_stats.clone();
-            self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
+        let loaded = self.session_details.get(&id).map(|d| (d.cache_stats.clone(), d.cwd.clone(), d.pending_cwd.clone()));
+        if let Some((cache_stats, cwd, pending_cwd)) = loaded {
+            self.last_cache_stats = cache_stats;
+            self.sync_cwd_from_session(cwd.as_deref(), pending_cwd.as_deref(), cx);
             self.sync_session_docs(&id, cx);
         } else {
             self.last_cache_stats = None;
@@ -3379,7 +3392,7 @@ impl TeaCodeApp {
                 .unwrap_or_default();
             self.sync_cwd_from_session(summary_cwd.as_deref(), summary_pending.as_deref(), cx);
         }
-        self.client.call("session.get", "session.get", json!({ "id": id }));
+        self.client.call("session.get", "session.get", json!({ "id": id, "previews": true }));
         self.request_context_usage(&id);
         self.refresh_macros();
     }
@@ -4982,6 +4995,9 @@ impl TeaCodeApp {
                 if let Some(sid) = &self.active_session_id {
                     self.client.call("terminal.open.tab", "terminal.open", json!({ "sessionId": sid, "shellId": tool_id }));
                 }
+            }
+            MenuAction::CopyToolCommand(session_id, tool_id) => {
+                self.client.call("tool.command", "tool.command", json!({ "sessionId": session_id, "toolId": tool_id }));
             }
             MenuAction::BackgroundTool(tool_id) => {
                 if let Some(sid) = &self.active_session_id {
@@ -9336,11 +9352,13 @@ impl TeaCodeApp {
             || first_line.contains('|'))
     }
 
-    fn render_diff_preview(&self, diff: &str) -> AnyElement {
+    /// `total`: the whole diff's line count, when `diff` is only its start
+    /// (the daemon sends as many lines as are drawn here: PREVIEW_DIFF_LINES).
+    fn render_diff_preview(&self, diff: &str, total: Option<usize>) -> AnyElement {
         let max_lines = 12usize;
-        let all_lines: Vec<&str> = diff.lines().collect();
-        let truncated = all_lines.len() > max_lines;
-        let shown = &all_lines[..all_lines.len().min(max_lines)];
+        let shown: Vec<&str> = diff.lines().take(max_lines).collect();
+        let total = total.unwrap_or_else(|| diff.lines().count());
+        let truncated = total > shown.len();
 
         let mut box_el = div()
             .w_full()
@@ -9355,7 +9373,7 @@ impl TeaCodeApp {
             .flex_col()
             .gap(px(1.0));
 
-        for line in shown {
+        for line in &shown {
             let (bg, fg) = if line.starts_with("@@") {
                 (None, colors::ACCENT_BLUE())
             } else if line.starts_with('+') {
@@ -9390,7 +9408,7 @@ impl TeaCodeApp {
                     .pt(px(2.0))
                     .text_size(px(10.5))
                     .text_color(colors::TEXT_MUTED())
-                    .child(format!("… {} more diff lines (click to open)", all_lines.len() - max_lines)),
+                    .child(format!("… {} more diff lines (click to open)", total - shown.len())),
             );
         }
 
@@ -9532,6 +9550,7 @@ impl TeaCodeApp {
             if line.is_empty() { t.tool.clone() } else { line.to_string() }
         };
         let (menu_id, menu_cmd, menu_log) = (t.id.clone(), t.command.clone(), t.log_path.clone());
+        let (menu_cmd_cut, menu_session) = (t.command_cut, session_id.to_string());
         // A running command or subagent its agent waits on: whoever may drive can move it to the background.
         let menu_movable = t.status == ToolRunStatus::Running && t.can_background && self.can_drive_principal();
         // A memory save or delete: Undo on its line; struck through once undone.
@@ -9615,7 +9634,12 @@ impl TeaCodeApp {
                         MenuAction::OpenToolTerminal(menu_id.clone()),
                     ));
                     if let Some(c) = &menu_cmd {
-                        entries.push(icon_item(Icon::Copy, "Copy command", None, MenuAction::CopyText(c.clone(), "command")));
+                        let copy = if menu_cmd_cut {
+                            MenuAction::CopyToolCommand(menu_session.clone(), menu_id.clone())
+                        } else {
+                            MenuAction::CopyText(c.clone(), "command")
+                        };
+                        entries.push(icon_item(Icon::Copy, "Copy command", None, copy));
                     }
                     if let Some(l) = &menu_log {
                         entries.push(icon_item(Icon::Copy, "Copy log path", None, MenuAction::CopyText(l.clone(), "log path")));
@@ -9710,7 +9734,7 @@ impl TeaCodeApp {
             })
             .when_some(
                 t.diff.as_deref().filter(|d| !d.trim().is_empty()),
-                |d, diff| d.child(self.render_diff_preview(diff)),
+                |d, diff| d.child(self.render_diff_preview(diff, t.diff_lines)),
             )
             .when(!children.is_empty(), |d| {
                 let mut list = div()
@@ -9810,7 +9834,7 @@ impl TeaCodeApp {
                                 }),
                         );
                     if let Some(cdiff) = child.diff.as_deref().filter(|s| !s.trim().is_empty()) {
-                        sub = sub.child(self.render_diff_preview(cdiff));
+                        sub = sub.child(self.render_diff_preview(cdiff, child.diff_lines));
                     }
                     list = list.child(sub);
                 }
@@ -10184,6 +10208,7 @@ impl TeaCodeApp {
 
     /// The sidebar's contents: search, sessions and usage.
     fn render_sidebar_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _span = crate::frame_stats::span("sidebar build");
         self.selection.borrow_mut().begin_scope("sidebar");
         let active_id = self.active_session_id.clone();
         // A search lists matches only; the New session row returns with the list.
@@ -10206,7 +10231,7 @@ impl TeaCodeApp {
         }
         let show_device_filter = !filter_devices.is_empty();
         let active_filter = self.session_device_filter.as_deref();
-        let visible_sessions: Vec<SessionSummary> = self
+        let visible_sessions: Vec<&SessionSummary> = self
             .sessions
             .iter()
             .filter(|s| match active_filter {
@@ -10214,8 +10239,29 @@ impl TeaCodeApp {
                 Some("__local__") => s.device.is_none(),
                 Some(dev_id) => s.device.as_ref().is_some_and(|d| d.id == dev_id),
             })
-            .cloned()
             .collect();
+        // Only the rows near the viewport are drawn. The viewport is as of the last frame (none yet: the window's).
+        let list = crate::scroll::area("session-list").handle;
+        let list_h = f32::from(list.bounds().size.height);
+        let drawn_rows = session_list::near_viewport(
+            -f32::from(list.offset().y),
+            if list_h > 0.0 { list_h } else { self.viewport_h.get() },
+            visible_sessions.len(),
+        );
+        {
+            // Rows left out have been listed: they don't ease in when scrolled to.
+            let mut seen = self.entrance_seen.borrow_mut();
+            let now = Instant::now();
+            let mut key = String::new();
+            for (ix, s) in visible_sessions.iter().enumerate() {
+                key.clear();
+                key.push_str("sess:");
+                key.push_str(&s.id);
+                if !drawn_rows.contains(&ix) && !seen.contains_key(&key) {
+                    seen.insert(key.clone(), now);
+                }
+            }
+        }
 
         div()
             .relative()
@@ -10309,7 +10355,7 @@ impl TeaCodeApp {
                     .py(px(2.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(session_list::ROW_GAP))
                     .when(searching.is_none() && self.connected, |d| d.child(self.render_new_session_row(cx)))
                     // A sign-in failure is told once, by the banner over the composer.
                     .when(visible_sessions.is_empty() && (self.connected || self.auth_error.is_none()), |d| {
@@ -10317,7 +10363,11 @@ impl TeaCodeApp {
                             if self.connected { "No sessions" } else { "Connecting…" },
                         ))
                     })
-                    .children(visible_sessions.iter().map(|s| {
+                    .children(session_list::windowed(
+                        &visible_sessions,
+                        // A row being renamed stays, so its field keeps the keyboard.
+                        |ix, s| drawn_rows.contains(&ix) || self.session_rename.editing(&s.id, RenameSite::Sidebar),
+                        |s| {
                         let (sid, sid_del, sid_menu, sid_hover) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone());
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
@@ -10345,6 +10395,8 @@ impl TeaCodeApp {
                             .id(SharedString::from(format!("sess-{}", s.id)))
                             .group(group_name.clone())
                             .relative()
+                            .h(px(session_list::ROW_H))
+                            .flex_shrink_0()
                             .w_full()
                             .min_w_0()
                             .px(px(10.0))
@@ -10524,6 +10576,7 @@ impl TeaCodeApp {
                                     }))
                                     .child(icon(Icon::Trash, 13.0, colors::TEXT_MUTED())),
                             )
+                            .into_any_element()
                     })),
             )
             .child(
@@ -13701,6 +13754,7 @@ impl TeaCodeApp {
                 return old.clone();
             }
         }
+        let _span = crate::frame_stats::span("conv rebuild");
         let rows = self.build_conv_rows();
         let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
         let segs = self.plan_reply_groups(&rows, &keys);
@@ -13941,6 +13995,7 @@ impl TeaCodeApp {
     /// Renders row `ix` of conversation pane `tab` for the list, drawing it as
     /// that pane (see `with_conv_pane`).
     fn render_conv_row(&mut self, tab: &ActiveTab, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _span = crate::frame_stats::span("conv row build");
         let pane_key = self.conv_key(tab);
         let Some(model) = self.conv_models.borrow().get(&pane_key).cloned() else {
             return div().into_any_element();
@@ -13993,7 +14048,7 @@ impl TeaCodeApp {
                     .child(div().text_size(px(12.0)).text_color(colors::ACCENT_AMBER()).child("Previous run interrupted"))
                     .child(
                         toolbar_icon_button("resume-btn", Icon::PlayFill, Some("Resume".into())).on_click(cx.listener(move |this, _ev, _w, _cx| {
-                            this.client.call("session.resume", "session.resume", json!({ "id": sid_resume }));
+                            this.client.call("session.resume", "session.resume", json!({ "id": sid_resume, "previews": true }));
                         })),
                     )
                     .into_any_element()
@@ -14297,6 +14352,7 @@ impl TeaCodeApp {
 
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _span = crate::frame_stats::span("root build");
         self.viewport_h.set(f32::from(window.viewport_size().height));
         self.sync_presence(window);
         let frame_stats = crate::frame_stats::enabled();
@@ -16141,6 +16197,8 @@ mod tests {
             parent_tool_id: None,
             path: None,
             diff: None,
+            diff_lines: None,
+            command_cut: false,
             added_lines: None,
             removed_lines: None,
             line_range: None,

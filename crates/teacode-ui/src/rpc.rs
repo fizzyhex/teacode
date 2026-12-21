@@ -2,14 +2,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc as tokio_mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::protocol::{parse_daemon_event, AuthHelloResult, DaemonEvent, RPC_ERR_UNAUTHENTICATED};
+use crate::protocol::{parse_daemon_event, AuthHelloResult, DaemonEvent, SessionDetail, RPC_ERR_UNAUTHENTICATED};
 
 #[derive(Debug)]
 pub enum RpcInbox {
@@ -18,6 +22,9 @@ pub enum RpcInbox {
     Connected,
     Disconnected(String),
     Event(DaemonEvent),
+    /// `session.get` or `session.resume`, decoded here: a long session is
+    /// megabytes, and decoding it on the UI thread dropped frames.
+    Session(Box<SessionDetail>),
     Response {
         tag: String,
         result: Result<Value, String>,
@@ -120,6 +127,79 @@ fn client_hostname() -> String {
 /// App calls start at 1, so 0 never collides.
 const HELLO_ID: u64 = 0;
 
+/// How long after starting (or losing the connection) a local daemon is looked for eagerly:
+/// it is most likely just starting, and answers within a second.
+const EAGER_FOR: Duration = Duration::from_secs(30);
+const EAGER_RETRY: Duration = Duration::from_millis(50);
+const RETRY: Duration = Duration::from_secs(2);
+/// Windows takes ~2 s to report a refused loopback connection (it retries first): give up on it
+/// sooner. A listening daemon accepts at once, however busy it is.
+const EAGER_CONNECT: Duration = Duration::from_millis(200);
+
+/// The wait before the next attempt, `since` the client started or was last connected.
+fn retry_delay(loopback: bool, since: Duration) -> Duration {
+    if loopback && since < EAGER_FOR {
+        EAGER_RETRY
+    } else {
+        RETRY
+    }
+}
+
+/// tungstenite refuses frames over 16 MiB by default and drops the connection: a daemon that
+/// doesn't know `previews` sends the longest sessions whole.
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_message_size(Some(512 << 20)).max_frame_size(Some(512 << 20))
+}
+
+async fn connect(url: &str, eager: bool) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    if eager {
+        if let Some((host, port)) = crate::daemon_supervisor::host_port(url).filter(|_| !url.trim().starts_with("wss")) {
+            let timeout = || std::io::Error::new(std::io::ErrorKind::TimedOut, "the daemon isn't listening yet");
+            let tcp = tokio::time::timeout(EAGER_CONNECT, TcpStream::connect((host.as_str(), port))).await.map_err(|_| timeout())??;
+            tcp.set_nodelay(true)?;
+            let (ws, _) = tokio_tungstenite::client_async_with_config(url, MaybeTlsStream::Plain(tcp), Some(ws_config())).await?;
+            return Ok(ws);
+        }
+    }
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(ws_config()), true).await?;
+    Ok(ws)
+}
+
+/// What the daemon sends: an answer (`id`) or an event (`method: "event"`). Its payload is
+/// left as text until it's known what to decode it into.
+#[derive(serde::Deserialize)]
+struct Incoming<'a> {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+/// One message from the daemon as the app takes it, or None for what it doesn't know.
+fn decode(text: &str, pending_tags: &mut HashMap<u64, String>) -> Option<RpcInbox> {
+    let msg = serde_json::from_str::<Incoming>(text).ok()?;
+    if msg.method.as_deref() == Some("event") {
+        let params = serde_json::from_str::<Value>(msg.params?.get()).ok()?;
+        return parse_daemon_event(params).map(RpcInbox::Event);
+    }
+    let tag = pending_tags.remove(&msg.id?)?;
+    if let Some(err) = msg.error {
+        let why = err.get("message").and_then(|m| m.as_str()).unwrap_or("RPC error").to_string();
+        return Some(RpcInbox::Response { tag, result: Err(why) });
+    }
+    let raw = msg.result.map_or("null", RawValue::get);
+    if matches!(tag.as_str(), "session.get" | "session.resume") {
+        return serde_json::from_str::<SessionDetail>(raw).ok().map(|d| RpcInbox::Session(Box::new(d)));
+    }
+    Some(RpcInbox::Response { tag, result: Ok(serde_json::from_str(raw).unwrap_or(Value::Null)) })
+}
+
 impl DaemonClient {
     /// The window's connection: it executes browser and tab commands for agents.
     pub fn spawn(url: String) -> (Self, mpsc::Receiver<RpcInbox>) {
@@ -143,15 +223,25 @@ impl DaemonClient {
                 .expect("failed to build tokio runtime");
 
             rt.block_on(async move {
+                let loopback = is_loopback_url(&url);
+                let mut since = Instant::now();
+                // One report per outage: eager retries fail many times a second.
+                let mut reported: Option<String> = None;
                 loop {
+                    let retry = retry_delay(loopback, since.elapsed());
                     let Some(token) = resolve_token(&url) else {
-                        let _ = in_tx.send(RpcInbox::AuthFailed("No token found".into()));
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        // A daemon starting for the first time writes it in a moment.
+                        let why = "No token found".to_string();
+                        if (!loopback || since.elapsed() > RETRY) && reported.as_ref() != Some(&why) {
+                            let _ = in_tx.send(RpcInbox::AuthFailed(why.clone()));
+                            reported = Some(why);
+                        }
+                        tokio::time::sleep(retry).await;
                         continue;
                     };
 
-                    match tokio_tungstenite::connect_async(&url).await {
-                        Ok((ws_stream, _)) => {
+                    match connect(&url, retry == EAGER_RETRY).await {
+                        Ok(ws_stream) => {
                             let (mut write, mut read) = ws_stream.split();
 
                             let hello_payload = json!({
@@ -238,6 +328,7 @@ impl DaemonClient {
 
                             let _ = in_tx.send(RpcInbox::Authenticated(hello_res));
                             let _ = in_tx.send(RpcInbox::Connected);
+                            reported = None;
 
                             let mut pending_tags: HashMap<u64, String> = HashMap::new();
 
@@ -252,28 +343,8 @@ impl DaemonClient {
                                     incoming = read.next() => {
                                         match incoming {
                                             Some(Ok(Message::Text(text))) => {
-                                                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                                                    if val.get("method").and_then(|m| m.as_str()) == Some("event") {
-                                                        if let Some(params) = val.get("params") {
-                                                            if let Some(ev) = parse_daemon_event(params.clone()) {
-                                                                let _ = in_tx.send(RpcInbox::Event(ev));
-                                                            }
-                                                        }
-                                                    } else if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
-                                                        if let Some(tag) = pending_tags.remove(&id) {
-                                                            if let Some(err) = val.get("error") {
-                                                                let msg = err
-                                                                    .get("message")
-                                                                    .and_then(|m| m.as_str())
-                                                                    .unwrap_or("RPC error")
-                                                                    .to_string();
-                                                                let _ = in_tx.send(RpcInbox::Response { tag, result: Err(msg) });
-                                                            } else {
-                                                                let res = val.get("result").cloned().unwrap_or(Value::Null);
-                                                                let _ = in_tx.send(RpcInbox::Response { tag, result: Ok(res) });
-                                                            }
-                                                        }
-                                                    }
+                                                if let Some(msg) = decode(&text, &mut pending_tags) {
+                                                    let _ = in_tx.send(msg);
                                                 }
                                             }
                                             Some(Ok(Message::Close(_))) | None => break,
@@ -285,13 +356,18 @@ impl DaemonClient {
                             }
 
                             let _ = in_tx.send(RpcInbox::Disconnected("Connection closed".into()));
+                            since = Instant::now();
                         }
                         Err(e) => {
-                            let _ = in_tx.send(RpcInbox::Disconnected(e.to_string()));
+                            let why = e.to_string();
+                            if reported.as_ref() != Some(&why) {
+                                let _ = in_tx.send(RpcInbox::Disconnected(why.clone()));
+                                reported = Some(why);
+                            }
                         }
                     }
 
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(retry_delay(loopback, since.elapsed())).await;
                 }
             });
         });
@@ -326,6 +402,34 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_daemon_is_looked_for_eagerly_at_first() {
+        assert_eq!(retry_delay(true, Duration::ZERO), EAGER_RETRY);
+        assert_eq!(retry_delay(true, EAGER_FOR), RETRY);
+        assert_eq!(retry_delay(false, Duration::ZERO), RETRY);
+    }
+
+    #[test]
+    fn answers_and_events_decode() {
+        let mut tags = HashMap::from([(1, "models.list".to_string()), (2, "session.get".to_string()), (3, "x".to_string())]);
+        assert!(matches!(
+            decode(r#"{"jsonrpc":"2.0","id":1,"result":[1]}"#, &mut tags),
+            Some(RpcInbox::Response { tag, result: Ok(v) }) if tag == "models.list" && v == json!([1])
+        ));
+        // A session that's gone answers null: nothing to show.
+        assert!(decode(r#"{"jsonrpc":"2.0","id":2,"result":null}"#, &mut tags).is_none());
+        assert!(matches!(
+            decode(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-1,"message":"no"}}"#, &mut tags),
+            Some(RpcInbox::Response { result: Err(why), .. }) if why == "no"
+        ));
+        // Answered already, or never asked.
+        assert!(decode(r#"{"jsonrpc":"2.0","id":3,"result":1}"#, &mut tags).is_none());
+        assert!(matches!(
+            decode(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"session.deleted","sessionId":"s1"}}"#, &mut tags),
+            Some(RpcInbox::Event(_))
+        ));
+    }
 
     #[test]
     fn detects_loopback_urls() {

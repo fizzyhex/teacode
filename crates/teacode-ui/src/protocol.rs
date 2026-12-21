@@ -895,6 +895,12 @@ pub struct ToolRunInfo {
     pub path: Option<String>,
     #[serde(default)]
     pub diff: Option<String>,
+    /// Loaded with `previews`: `diff` holds only the start of a diff this many lines long.
+    #[serde(default)]
+    pub diff_lines: Option<usize>,
+    /// Loaded with `previews`: `command` holds only the start; `tool.command` has all of it.
+    #[serde(default)]
+    pub command_cut: bool,
     #[serde(default)]
     pub added_lines: Option<u32>,
     #[serde(default)]

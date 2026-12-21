@@ -1,4 +1,5 @@
 import { existsSync, statSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { assertVendorSpawnAllowed } from "../vendor-guard.ts";
@@ -71,12 +72,47 @@ export function whichBinary(name: string): string | null {
   return null;
 }
 
-/** Every copy of `name` on PATH (plus recent installer additions), in PATH order. */
-export function whichAll(name: string): string[] {
+/** File names in each PATH folder (lower-case on Windows); null for a folder that can't be listed. */
+type PathListing = { dir: string; names: Set<string> | null }[];
+
+let listing: { path: string; at: number; read: Promise<PathListing> } | undefined;
+
+/** An installer ran: the next lookup lists the folders again. */
+export function forgetPathListing(): void {
+  listing = undefined;
+}
+
+/**
+ * Lists every PATH folder once for a burst of lookups. Checking each name and extension in each
+ * folder took thousands of blocking file checks, and the daemon answers nobody during those.
+ */
+function listPath(): Promise<PathListing> {
   const dirs = [...(process.env.PATH ?? "").split(delimiter), ...extraPath].filter(Boolean);
+  const path = dirs.join(delimiter);
+  if (listing && listing.path === path && Date.now() - listing.at < 2_000) return listing.read;
+  const read = Promise.all(
+    dirs.map(async (dir) => {
+      try {
+        const names = await readdir(dir);
+        return { dir, names: new Set(IS_WINDOWS ? names.map((n) => n.toLowerCase()) : names) };
+      } catch (err) {
+        // Gone: nothing to find. Anything else (may be entered but not listed): look for each name.
+        const gone = ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
+        return { dir, names: gone ? new Set<string>() : null };
+      }
+    }),
+  );
+  listing = { path, at: Date.now(), read };
+  return read;
+}
+
+/** Every copy of `name` on PATH (plus recent installer additions), in PATH order. */
+export async function whichAll(name: string): Promise<string[]> {
+  const files = (IS_WINDOWS ? WINDOWS_EXTS : [""]).map((ext) => (IS_WINDOWS ? (name + ext).toLowerCase() : name + ext));
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const dir of dirs) {
+  for (const { dir, names } of await listPath()) {
+    if (names && !files.some((f) => names.has(f))) continue;
     const hit = findIn(dir, name);
     if (!hit) continue;
     const key = IS_WINDOWS ? hit.toLowerCase() : hit;

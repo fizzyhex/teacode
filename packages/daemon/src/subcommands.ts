@@ -1,12 +1,8 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SAFE_ID_RE } from "@teacode/protocol";
-import { AccessStore } from "./auth/access-store.ts";
 import { BUILD_COMMIT, DAEMON_VERSION, daemonIdentity, loadDeviceIdentity } from "./mesh/device-identity.ts";
 import { teacodeHome } from "./models/native/common.ts";
-import { RemoteStore } from "./remote/remote-store.ts";
-import { publicHost } from "./remote/remote-manager.ts";
-import { writeSettings } from "./storage/settings.ts";
 
 /**
  * `teacode-daemon <subcommand>`: what the compiled binary runs instead of
@@ -130,6 +126,7 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
     case "mint-device": {
       const name = (flag(rest, "--name") ?? "linked device").trim().slice(0, 64) || "linked device";
       const home = teacodeHome();
+      const { AccessStore } = await import("./auth/access-store.ts");
       const access = new AccessStore(home);
       // A re-install for the same device replaces its earlier record rather than adding one.
       const peerId = flag(rest, "--peer-id")?.trim();
@@ -147,11 +144,16 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
         console.error("usage: teacode-daemon available-to-devices on|off");
         process.exit(2);
       }
+      const { writeSettings } = await import("./storage/settings.ts");
       writeSettings(teacodeHome(), { availableToDevices: value === "on" });
       console.log(value);
       return true;
     }
     case "serve-url": {
+      const [{ RemoteStore }, { publicHost }] = await Promise.all([
+        import("./remote/remote-store.ts"),
+        import("./remote/remote-manager.ts"),
+      ]);
       const record = new RemoteStore(teacodeHome()).read().serve;
       if (!record) {
         process.exitCode = 1;

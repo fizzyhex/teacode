@@ -100,6 +100,7 @@ export const METHOD_RULES = {
   "subagent.close": drive("sessionId"),
   "tool.stop": drive("sessionId"),
   "tool.background": drive("sessionId"),
+  "tool.command": view("sessionId"),
   "section.pin": drive("sessionId"),
   "section.unpin": drive("sessionId"),
   "section.toggleCheckbox": drive("sessionId"),

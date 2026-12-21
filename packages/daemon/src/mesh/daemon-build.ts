@@ -84,6 +84,9 @@ export async function buildDaemonBinary(opts: BuildOptions): Promise<BuildResult
     `--target=${opts.target}`,
     "--minify-syntax",
     "--minify-whitespace",
+    // Parsed at build time: `tc` and the daemon start in about half the time.
+    "--bytecode",
+    "--format=esm",
     `--outfile=${binary}`,
     // @discordjs/voice's optional codecs and crypto: voice uses opusscript and node:crypto's AES-GCM.
     ...VOICE_OPTIONAL_DEPS.map((d) => `--external=${d}`),

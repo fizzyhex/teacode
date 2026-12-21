@@ -465,6 +465,8 @@ mod imp {
                             for_notify.push(ev);
                         }
                     }
+                    // The tray opens no sessions.
+                    RpcInbox::Session(_) => {}
                     RpcInbox::Response { tag, result } => match tag.as_str() {
                         "tray.settings.get" | "tray.settings.set" => match result {
                             Ok(val) => {

@@ -979,7 +979,7 @@ export class MeshService {
     const key = `${conn.connId}\0${requestId}`;
     if (this.streams.has(key)) throw new MeshRpcError(GENERIC, "That request is already running.");
     let models = this.hooks.registry.list();
-    if (models.length === 0) models = await this.hooks.registry.detect();
+    if (models.length === 0 || this.hooks.registry.detecting) models = await this.hooks.registry.detect();
     const model = models.find(
       (m) => m.provider === wire.model.provider && m.id === wire.model.id && m.transport !== "remote" && !m.placeholder,
     );

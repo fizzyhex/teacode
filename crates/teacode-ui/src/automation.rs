@@ -33,6 +33,8 @@
 //!   sheet devices|mcp|approvals (opens that sheet)
 //!   profile <provider>/<model> [x y]  (opens that model's profile card, anchored at x,y)
 //!   browser <url> [ephemeral] (opens and focuses a browser tab, as the tab menu does)
+//!   waitfor <milestone> [ms]  (until a startup milestone is reached, see frame_stats.rs)
+//!   perf <label> / perfend    (measure the frames in between, see frame_stats.rs)
 //!   quit
 
 use std::time::Duration;
@@ -67,6 +69,23 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
         let num = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
         match cmd {
             "wait" => sleep(cx, num(0) as u64).await,
+            "waitfor" => {
+                // `waitfor <milestone words…> [ms]` (needs TEACODE_FRAME_STATS=1).
+                let (name, limit) = match rest.rsplit_once(' ').and_then(|(n, l)| Some((n, l.parse::<u64>().ok()?))) {
+                    Some((name, limit)) => (name, limit),
+                    None => (rest, 30_000),
+                };
+                let started = std::time::Instant::now();
+                while !crate::frame_stats::reached(name.trim()) {
+                    if started.elapsed() > Duration::from_millis(limit) {
+                        eprintln!("[automation] line {}: `{name}` not reached in {limit} ms", lineno + 1);
+                        break;
+                    }
+                    sleep(cx, 5).await;
+                }
+            }
+            "perf" => crate::frame_stats::begin_section(rest.trim()),
+            "perfend" => crate::frame_stats::end_section(),
             "tick" => {
                 let wparam = button_flag(held);
                 for _ in 0..(num(0) as u64 / 16).max(1) {

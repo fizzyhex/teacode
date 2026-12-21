@@ -110,6 +110,12 @@ describe("compiled daemon: bundled module init", () => {
     }
     const seen = new Set<string>();
     const stack = lines.map((l) => /^(init_\w+)\(\);/.exec(l)?.[1]).filter((x): x is string => Boolean(x));
+    // The entry loads the daemon with import()s that runDaemon awaits before it makes the engine:
+    // what those init is initialised before anything is served too.
+    const daemon = src.slice(src.indexOf("async function runDaemon"));
+    const loads = [...daemon.slice(0, daemon.indexOf("new SessionEngine")).matchAll(/\b(init_\w+)\(\)/g)].map((m) => m[1]!);
+    expect(loads).toContain("init_session_engine");
+    stack.push(...loads);
     while (stack.length) {
       const x = stack.pop()!;
       if (seen.has(x)) continue;

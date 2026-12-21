@@ -90,6 +90,43 @@ pub fn probe_health(host: &str, port: u16, timeout: Duration) -> Health {
     Health::Down
 }
 
+/// Whether anything on this machine listens on TCP `port`, from the system's own table
+/// (None: not known).
+#[cfg(target_os = "windows")]
+fn listening(port: u16) -> Option<bool> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    /// The table is a u32 row count, then the rows (both row types are made of u32s and bytes, aligned to 4).
+    fn ports<Row: Copy>(family: u32, port_of: fn(&Row) -> u32) -> Option<Vec<u16>> {
+        let mut size = 0u32;
+        // The table can grow between asking for its size and reading it.
+        for _ in 0..4 {
+            let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+            let table = (size > 0).then(|| buf.as_mut_ptr().cast());
+            let err = unsafe { GetExtendedTcpTable(table, &mut size, false, family, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            if err == 0 && !buf.is_empty() {
+                let rows = (buf[0] as usize).min((buf.len() - 1) * 4 / std::mem::size_of::<Row>());
+                let first = unsafe { buf.as_ptr().add(1) }.cast::<Row>();
+                // The port is in the low 16 bits, in network byte order.
+                return Some((0..rows).map(|i| u16::from_be(port_of(unsafe { &*first.add(i) }) as u16)).collect());
+            }
+            size += 1024;
+        }
+        None
+    }
+    let v4 = ports::<MIB_TCPROW_OWNER_PID>(AF_INET.0 as u32, |r| r.dwLocalPort)?;
+    let v6 = ports::<MIB_TCP6ROW_OWNER_PID>(AF_INET6.0 as u32, |r| r.dwLocalPort)?;
+    Some(v4.contains(&port) || v6.contains(&port))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn listening(_port: u16) -> Option<bool> {
+    None
+}
+
 fn classify_health_response(raw: &str) -> Health {
     let status_ok = raw
         .lines()
@@ -238,7 +275,8 @@ pub struct DaemonSupervisor {
 }
 
 impl DaemonSupervisor {
-    fn none() -> Self {
+    /// Owns no daemon: one was already running, or it isn't known yet.
+    pub fn none() -> Self {
         Self::none_with_issue(None)
     }
 
@@ -259,7 +297,10 @@ impl DaemonSupervisor {
         let Some((host, port)) = host_port(url) else {
             return Self::none();
         };
-        match probe_health(&host, port, PROBE_TIMEOUT) {
+        // Windows spends the whole timeout on a refused loopback connection: when nothing
+        // listens on the port, there's nobody to ask.
+        let health = if listening(port) == Some(false) { Health::Down } else { probe_health(&host, port, PROBE_TIMEOUT) };
+        match health {
             Health::Teacode => return Self::none(),
             Health::Other => {
                 let msg = format!(
@@ -378,6 +419,9 @@ mod job {
     /// A job object that kills its processes when its last handle closes (including on crash).
     pub struct Job(HANDLE);
 
+    // A kernel handle works from any thread; the supervisor is made on one of its own.
+    unsafe impl Send for Job {}
+
     impl Job {
         pub fn kill_on_close() -> Option<Self> {
             unsafe {
@@ -442,6 +486,22 @@ mod tests {
         assert_eq!(classify_health_response(other), Health::Other);
         let not_found = "HTTP/1.1 404 Not Found\r\n\r\nteacode-daemon";
         assert_eq!(classify_health_response(not_found), Health::Other);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_system_knows_which_ports_are_listened_on() {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(listening(v4.local_addr().unwrap().port()), Some(true));
+        if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
+            assert_eq!(listening(v6.local_addr().unwrap().port()), Some(true));
+        }
+        // Parallel tests can grab a port that was just closed, so a few tries.
+        let free = (0..5).any(|_| {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            listening(port) == Some(false)
+        });
+        assert!(free);
     }
 
     #[test]

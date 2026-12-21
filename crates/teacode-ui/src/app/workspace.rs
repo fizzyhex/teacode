@@ -710,6 +710,7 @@ impl TeaCodeApp {
     // -----------------------------------------------------------------------
 
     pub(super) fn render_workspace(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let _span = crate::frame_stats::span("workspace build");
         self.selection.borrow_mut().begin_scope(WORKSPACE_SCOPE);
         let sid = self.session_key();
         let Some(tiling) = self.tilings.get(&sid) else {

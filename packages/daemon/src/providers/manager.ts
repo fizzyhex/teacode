@@ -36,6 +36,7 @@ import {
   compareVersions,
   expandHome,
   findInFolders,
+  forgetPathListing,
   nodeVersion,
   readVersion,
   refreshSystemPath,
@@ -203,7 +204,7 @@ export class ProviderManager {
   }
 
   /** Every copy of the CLI: PATH first (in order), then vendor folders. */
-  private candidates(spec: ProviderSpec): string[] {
+  private async candidates(spec: ProviderSpec): Promise<string[]> {
     const out: string[] = [];
     const seen = new Set<string>();
     const add = (p: string | null) => {
@@ -213,14 +214,14 @@ export class ProviderManager {
       seen.add(key);
       out.push(p);
     };
-    for (const name of spec.binaries) for (const hit of whichAll(name)) add(hit);
+    for (const name of spec.binaries) for (const hit of await whichAll(name)) add(hit);
     for (const folder of spec.searchPaths ?? []) add(findInFolders(spec.binaries, [expandHome(folder)]));
     return out;
   }
 
   /** The copy to drive: the newest one, so an update never loses to a stale copy earlier on PATH. */
   private async locate(spec: ProviderSpec): Promise<{ path: string; version?: string } | null> {
-    const paths = this.candidates(spec);
+    const paths = await this.candidates(spec);
     if (paths.length === 0) return null;
     if (paths.length === 1) return { path: paths[0]!, version: await readVersion(paths[0]!, spec.versionArgs) };
     const found = await Promise.all(paths.map(async (path) => ({ path, version: await readVersion(path, spec.versionArgs) })));
@@ -431,6 +432,7 @@ export class ProviderManager {
         this.emitProvider(state);
         // Stop any agent bound to an older binary before detection relaunches it.
         this.agents.get(id)?.stop();
+        forgetPathListing();
         await this.detect(id);
         // detect() mutates state.status; re-read it rather than trusting narrowing.
         if ((state.status as ProviderStatus) === "not_installed") {
@@ -445,6 +447,7 @@ export class ProviderManager {
         progress.finishedAt = new Date().toISOString();
         state.status = "checking";
         this.emitProvider(state);
+        forgetPathListing();
         await this.detect(id);
       } finally {
         state.installAbort = undefined;

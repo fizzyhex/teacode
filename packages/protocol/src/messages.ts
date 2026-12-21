@@ -625,6 +625,10 @@ export const ToolRunInfoSchema = z.object({
   parentToolId: z.string().optional(),
   path: z.string().optional(),
   diff: z.string().optional(),
+  /** `session.get` with `previews`: `diff` holds only the start of a diff this many lines long. */
+  diffLines: z.number().optional(),
+  /** `session.get` with `previews`: `command` holds only the start (`tool.command` has all of it). */
+  commandCut: z.boolean().optional(),
   addedLines: z.number().optional(),
   removedLines: z.number().optional(),
   lineRange: z.string().optional(),
@@ -2135,12 +2139,16 @@ export const RpcMethods = {
   }),
   "session.get": z.object({
     id: SessionRefSchema,
+    /** Cut long tool diffs and commands to what a tool card draws (see `ToolRunInfo.diffLines`, `commandCut`). */
+    previews: z.boolean().optional(),
   }),
   "session.delete": z.object({
     id: SessionRefSchema,
   }),
   "session.resume": z.object({
     id: SessionRefSchema,
+    /** As for `session.get`. */
+    previews: z.boolean().optional(),
   }),
   "session.subscribe": z.object({
     id: SessionRefSchema,
@@ -2205,6 +2213,11 @@ export const RpcMethods = {
    * it ends. Result: { moved } (false: it can't be moved, or already ended).
    */
   "tool.background": z.object({
+    sessionId: SessionRefSchema,
+    toolId: z.string().min(1),
+  }),
+  /** A tool's whole command, when `session.get` sent its start (`ToolRunInfo.commandCut`). Result: { command: string | null }. */
+  "tool.command": z.object({
     sessionId: SessionRefSchema,
     toolId: z.string().min(1),
   }),
@@ -2800,6 +2813,7 @@ export const SESSION_REF_PARAMS = {
   "subagent.close": "sessionId",
   "tool.stop": "sessionId",
   "tool.background": "sessionId",
+  "tool.command": "sessionId",
   "message.sendNow": "sessionId",
   "message.edit": "sessionId",
   "message.retract": "sessionId",

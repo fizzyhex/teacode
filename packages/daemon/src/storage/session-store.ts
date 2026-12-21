@@ -493,6 +493,26 @@ async function copyTree(from: string, to: string, skip: (name: string, isDir: bo
   }
 }
 
+/** Files read at once when a whole session, or every session's meta, is loaded. */
+const READ_CONCURRENCY = 32;
+
+/** `fn` over `items`, at most `READ_CONCURRENCY` at a time; results keep the items' order. */
+async function mapReads<T, R>(items: readonly T[], fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, items.length) }, worker));
+  return out;
+}
+
+/** Reads the session's log, or a subagent's. */
+type LogReader = (subagentId?: string) => Promise<SessionLogEntry[]>;
+
 export class SessionStore {
   readonly paths: StoragePaths;
   private readonly lastCheckboxWrites = new Map<string, string>();
@@ -797,17 +817,25 @@ export class SessionStore {
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
-  async listSubagentDetails(sessionId: string, allSections: ChatSection[]): Promise<SubagentDetail[]> {
+  async listSubagentDetails(
+    sessionId: string,
+    allSections: ChatSection[],
+    readLog: LogReader = (subagentId) => this.readLog(sessionId, subagentId),
+  ): Promise<SubagentDetail[]> {
     const dir = getSessionChatDir(this.paths, sessionId);
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     const out: SubagentDetail[] = [];
+    const subs = await mapReads(
+      entries.filter((ent) => ent.isDirectory() && ent.name.startsWith("sub-")).map((ent) => ent.name.slice(4)),
+      async (subagentId) => {
+        const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
+        return subMeta && subMeta.kind !== "btw" ? { subagentId, subMeta, subLog: await readLog(subagentId) } : null;
+      },
+    );
 
-    for (const ent of entries) {
-      if (!ent.isDirectory() || !ent.name.startsWith("sub-")) continue;
-      const subagentId = ent.name.slice(4);
-      const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
-      if (!subMeta || subMeta.kind === "btw") continue;
-      const subLog = await this.readLog(sessionId, subagentId);
+    for (const sub of subs) {
+      if (!sub) continue;
+      const { subagentId, subMeta, subLog } = sub;
       const subTools = this.reconstructTools(subLog);
       const subTurns = this.reconstructTurns(subLog, subagentId);
       const subMessages = transcriptMessages(subLog);
@@ -957,10 +985,8 @@ export class SessionStore {
     const summaries: SessionSummary[] = [];
     const q = query?.trim().toLowerCase();
 
-    for (const dir of dirs) {
-      // Other things live beside sessions (the UI's open-docs.json, skills-config.json…).
-      if (!isSafeId(dir)) continue;
-      const meta = await this.loadMeta(dir);
+    // Other things live beside sessions (the UI's open-docs.json, skills-config.json…).
+    for (const meta of await mapReads(dirs.filter(isSafeId), (dir) => this.loadMeta(dir))) {
       // Prose lab runs belong to the lab page alone.
       if (!meta || meta.lab) continue;
       if (q && !meta.title.toLowerCase().includes(q) && !meta.id.toLowerCase().includes(q) && !(meta.cwd?.toLowerCase().includes(q))) {
@@ -1009,10 +1035,17 @@ export class SessionStore {
   ): Promise<SessionDetail | null> {
     const meta = await this.loadMeta(sessionId);
     if (!meta) return null;
-    const allSections = await this.listSections(sessionId, meta.pinnedSections);
+    // The sections, the subagents and the session itself all come from the logs: each is read once.
+    const logs = new Map<string | undefined, Promise<SessionLogEntry[]>>();
+    const readLog: LogReader = (subagentId) => {
+      let log = logs.get(subagentId);
+      if (!log) logs.set(subagentId, (log = this.readLog(sessionId, subagentId)));
+      return log;
+    };
+    const allSections = await this.listSections(sessionId, meta.pinnedSections, readLog);
     const hiddenSections = new Set(meta.hiddenSections ?? []);
-    const subagents = await this.listSubagentDetails(sessionId, allSections);
-    const entries = await this.readLog(sessionId);
+    const subagents = await this.listSubagentDetails(sessionId, allSections, readLog);
+    const entries = await readLog();
     const sections = withStepReplies(
       allSections.filter((s) => !s.subagentId),
       legacyStepReplies(entries),
@@ -1413,25 +1446,33 @@ export class SessionStore {
     };
   }
 
-  async listSections(sessionId: string, pinnedPaths: string[] = []): Promise<ChatSection[]> {
+  async listSections(
+    sessionId: string,
+    pinnedPaths: string[] = [],
+    readLog: LogReader = (subagentId) => this.readLog(sessionId, subagentId),
+  ): Promise<ChatSection[]> {
     const dir = getSessionChatDir(this.paths, sessionId);
     const sections: ChatSection[] = [];
     const pinnedSet = new Set(pinnedPaths);
 
-    const readDirSections = async (targetDir: string, subagentId?: string) => {
-      const entries = await readdir(targetDir, { withFileTypes: true }).catch(() => []);
-      const authors = sectionAuthorsFrom(await this.readLog(sessionId, subagentId));
-      for (const ent of entries) {
-        const fullPath = join(targetDir, ent.name);
-        if (ent.isDirectory() && ent.name.startsWith("sub-") && !subagentId) {
-          await readDirSections(fullPath, ent.name.slice(4));
-        } else if (ent.isFile() && ent.name.endsWith(".md") && !isAskFileName(ent.name)) {
-          const content = await readFile(fullPath, "utf8").catch(() => "");
-          const info = await stat(fullPath).catch(() => null);
+    const readDirSections = async (targetDir: string, subagentId?: string): Promise<void> => {
+      const [entries, log] = await Promise.all([
+        readdir(targetDir, { withFileTypes: true }).catch(() => []),
+        readLog(subagentId),
+      ]);
+      const authors = sectionAuthorsFrom(log);
+      const files = entries.filter((ent) => ent.isFile() && ent.name.endsWith(".md") && !isAskFileName(ent.name));
+      sections.push(
+        ...(await mapReads(files, async (ent): Promise<ChatSection> => {
+          const fullPath = join(targetDir, ent.name);
+          const [content, info] = await Promise.all([
+            readFile(fullPath, "utf8").catch(() => ""),
+            stat(fullPath).catch(() => null),
+          ]);
           const displayPath = toDisplayPath(this.paths, fullPath);
           const id = basename(ent.name, ".md");
           const author = authors.get(id);
-          sections.push({
+          return {
             id,
             path: fullPath,
             displayPath,
@@ -1441,8 +1482,12 @@ export class SessionStore {
             subagentId,
             createdAt: info ? info.birthtime.toISOString() : new Date().toISOString(),
             updatedAt: info ? info.mtime.toISOString() : new Date().toISOString(),
-          });
-        }
+          };
+        })),
+      );
+      if (subagentId) return;
+      for (const ent of entries) {
+        if (ent.isDirectory() && ent.name.startsWith("sub-")) await readDirSections(join(targetDir, ent.name), ent.name.slice(4));
       }
     };
 

@@ -312,13 +312,32 @@ export class ModelRegistry {
    * need to be installed or signed in to.
    */
   async detect(refresh = false): Promise<ModelInfo[]> {
-    // Rows from linked devices don't count as having detected this machine's models. Once
+    // The daemon serves clients while its first detection runs: callers share that one, and
+    // wait for it, so a message sent meanwhile never picks from half a list.
+    if (this.firstDetect) return this.firstDetect;
+    // Rows from linked devices don't count as having detected this machine's models, nor do the
+    // setup placeholders that are there from the start. Once
     // detected, a listing answers from the cache even when it found nothing: servers that
     // didn't answer are re-probed with backoff in the background (refreshStaleOpenAICompat).
-    if ((this.detectedOnce || this.all.some((m) => m.transport !== "remote")) && !refresh) {
+    if ((this.detectedOnce || this.all.some((m) => m.transport !== "remote" && !m.placeholder)) && !refresh) {
       this.refreshStaleOpenAICompat();
       return this.all;
     }
+    if (this.detectedOnce) return this.runDetect(refresh);
+    this.firstDetect = this.runDetect(refresh).finally(() => {
+      this.firstDetect = null;
+    });
+    return this.firstDetect;
+  }
+
+  private firstDetect: Promise<ModelInfo[]> | null = null;
+
+  /** The first detection is still running: `list()` may be missing models. */
+  get detecting(): boolean {
+    return this.firstDetect !== null;
+  }
+
+  private async runDetect(refresh: boolean): Promise<ModelInfo[]> {
     const nativeReady = this.providers
       ? refresh
         ? this.providers.detectAll()
@@ -335,6 +354,12 @@ export class ModelRegistry {
       found.push(...piModels.map((m) => this.openAICompat?.decorate(m) ?? m));
     } catch {
       // Continue even if pi-ai discovery fails
+    }
+    // Vendor CLIs take seconds to answer: clients see these models meanwhile (and each CLI's as it answers).
+    if (!this.detectedOnce && found.length > 0) {
+      this.concrete = [...found];
+      this.rebuild();
+      this.emit({ type: "models.updated", models: this.all });
     }
 
     // 2. Native Gemini detection via official `agy acp`

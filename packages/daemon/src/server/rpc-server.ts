@@ -114,6 +114,7 @@ import {
   type SessionFileTranscript,
 } from "./web.ts";
 import { statTranscriptFiles } from "./file-stat.ts";
+import { previewDetail } from "./detail-preview.ts";
 import { TipService, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
 import { autostartDetector, claudeUpdateDetector, missingGitDetector } from "../tips/detectors.ts";
 import { updateDetector } from "../tips/update-check.ts";
@@ -1700,14 +1701,16 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       case "session.get": {
         const detail = await this.engine.getSession(params.id as string);
-        return isGuest && detail ? guestSessionView(detail) : detail;
+        if (!detail) return detail;
+        const shown = params.previews ? previewDetail(detail) : detail;
+        return isGuest ? guestSessionView(shown) : shown;
       }
       case "session.delete":
         await this.engine.deleteSession(params.id as string);
         await this.remote.onSessionDeleted(params.id as string);
         return { ok: true };
       case "session.resume":
-        return this.engine.resumeSession(params.id as string);
+        return this.engine.resumeSession(params.id as string).then((d) => (d && params.previews ? previewDetail(d) : d));
       case "session.subscribe":
         ws.data.subscribedSessions.add(params.id as string);
         return { ok: true };
@@ -1756,6 +1759,11 @@ export class DaemonRpcServer implements UiCommandRouter {
         );
       case "tool.background":
         return this.engine.backgroundTool(params.sessionId as string, params.toolId as string);
+      case "tool.command": {
+        const detail = await this.engine.getSession(params.sessionId as string);
+        const tools = detail ? [...detail.tools, ...detail.subagents.flatMap((s) => s.tools)] : [];
+        return { command: tools.find((t) => t.id === params.toolId)?.command ?? null };
+      }
       case "section.pin":
         await this.engine.pinSection(params.sessionId as string, params.sectionPath as string);
         return { ok: true };
