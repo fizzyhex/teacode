@@ -49,7 +49,16 @@ below 8 GiB and stops Nano below 4.
 ## Answers
 
 `../quality.ts`, 20 questions: 19 right (Qwen4 on the same machine: 20). It made up a name for a dog nobody could know.
-A second request sent during a first one waited and was answered.
+A second request sent during a first one waited and was answered, at Seppia and through teacode.
+
+## Changing models in teacode
+
+Picking Nano while Qwen4 runs takes about 75 s until Nano is up; picking Qwen4 takes about 300 s, nearly all of it Qwen4
+loading. Qwen4 after such a change: chat 280.6, coding 301.1, editing 638.7 (`../results/qwen4-after.json`). It
+measured about 141 earlier the same day (`qwen4-before.json`); we didn't find out why.
+
+teacode's daemon can only stop a server with its own rights. One started over SSH runs as administrator, so teacode says
+it couldn't stop it; stop that one over SSH.
 
 ## What had to be changed
 
