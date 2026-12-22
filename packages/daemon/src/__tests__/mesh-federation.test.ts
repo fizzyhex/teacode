@@ -124,6 +124,8 @@ async function makeDaemon(
     peers?: FakeNode[];
     /** A live MCP hub (scratch home, user and codex folders), instead of the inert test default. */
     mcp?: boolean;
+    /** The models of its own (default: MODEL). */
+    models?: ModelInfo[];
     /** Where this daemon's lazy session folders go (default: the shared scratch root). */
     sessionsRoot?: string;
     /** The name it reports for itself (its OS host name); default `name`, which is also its tailnet name. */
@@ -153,7 +155,7 @@ async function makeDaemon(
   );
   const { adapter, requests, mediaSeen } = makeAdapter(`hello from ${name}`);
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
-  registry.registerModels([MODEL]);
+  registry.registerModels(opts.models ?? [MODEL]);
   const engine = withEnv(
     opts.mcp
       ? {
@@ -759,6 +761,25 @@ describe("remote models", () => {
     // Reopened later (another client, a restart), the turn still says why it failed.
     const detail = await a.owner.call<SessionDetail>("session.get", { id: s.id });
     expect(detail.turns.at(-1)?.error).toContain("instrumentCache");
+  });
+
+  test("a linked device's model with adapters: the strength chosen here reaches that device's server", async () => {
+    const [a, b] = await linkedPair({ models: [{ ...MODEL, adapters: [{ name: "Open", label: "Open" }] }] });
+    await waitFor(() => a.registry.list().some((m) => m.provider === `remote:${b.id}:mock`));
+    const row = a.registry.list().find((m) => m.provider === `remote:${b.id}:mock`)!;
+    expect(row.adapters).toEqual([{ name: "Open", label: "Open" }]);
+    const s = await a.owner.call<SessionSummary>("session.create", { cwd: a.root });
+    const turn = async (text: string) => {
+      a.owner.events.length = 0;
+      await a.owner.call("chat.send", { sessionId: s.id, text, mentions: [{ agent: "Claude", provider: row.provider, model: "claude-test" }] });
+      await a.owner.waitForEvent((e) => e.type === "turn.finished" && e.sessionId === s.id, 10_000);
+    };
+    await a.owner.call("session.subscribe", { id: s.id });
+    await turn("one");
+    await a.owner.call("session.setAdapters", { sessionId: s.id, provider: row.provider, model: "claude-test", adapters: { Open: 0.5 } });
+    await turn("two");
+    // The beta side turns them into its server's ids (off when none is said).
+    expect(b.requests.map((r) => r.adapters)).toEqual([undefined, { Open: 0.5 }]);
   });
 
   test("model.stream: chunks go to the caller only, media arrive as files, cancel stops it", async () => {
