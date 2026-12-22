@@ -933,6 +933,21 @@ describe("llama.cpp-style servers (/props)", () => {
     expect(JSON.stringify((await sentBody(registry, model, seen, "low")).body)).toContain('"reasoning_effort":"low"');
   });
 
+  test("Seppia served directly: image input, the window and prompt reuse come from its own row", async () => {
+    const seppia: PropsServer = {
+      row: { owned_by: "seppia", state: "ready", max_model_len: 32_768, input_modalities: ["text", "image"] },
+    };
+    const { registry, model, seen } = await registryFor("nemochonk-nano-uncensored", seppia, { reasoningEfforts: ["high", "low", "max"] });
+    expect(model).toMatchObject({ contextWindow: 32_768, supportsPromptCache: true, supportsReasoning: true, defaultReasoning: "high" });
+    expect(model.inputModalities).toContain("image");
+    expect(model.adapters).toBeUndefined();
+    const { body } = await sentBody(registry, model, seen, "xhigh");
+    expect(JSON.stringify(body)).toContain('"reasoning_effort":"max"');
+    expect(body).not.toHaveProperty("lora");
+    const text = await registryFor("text-only", { row: { owned_by: "seppia", max_model_len: 32_768, input_modalities: ["text"] } });
+    expect(text.model.inputModalities).not.toContain("image");
+  });
+
   test("adapterFromPath", () => {
     expect(adapterFromPath("/m/Some-95B-A7B-Terse_Style-lora.gguf")).toEqual({ name: "Some-95B-A7B-Terse_Style-lora", label: "Terse Style" });
     expect(adapterFromPath("style.gguf")).toEqual({ name: "style", label: "style" });

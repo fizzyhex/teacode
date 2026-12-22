@@ -39,8 +39,16 @@ const { values: args } = parseArgs({
     /** Adapter strengths to run every case at; "" leaves the request's `lora` out. */
     adapters: { type: "string", default: "" },
     effort: { type: "string" },
+    /** Sampling; left out, the server's own defaults apply. */
+    temperature: { type: "string" },
+    "top-p": { type: "string" },
+    "min-p": { type: "string" },
+    /** A Seppia log file: its `[seppia:perf]` line of each request goes into the results. */
+    "server-log": { type: "string" },
     /** Only these cases: chat, coding, edit, image, long. */
     cases: { type: "string", default: "chat,coding,edit,image,long" },
+    /** Send each prompt a second time and log that as "<case>-cached". */
+    cached: { type: "boolean", default: false },
     /** How many requests at once; every count runs the chosen cases. */
     concurrency: { type: "string", default: "1" },
     out: { type: "string" },
@@ -67,6 +75,10 @@ interface Result {
   serverPromptTps: number | null;
   wallPromptTps: number;
   firstTokenMs: number;
+  /** Until the answer itself starts, after any reasoning; null when the reply ended before it. */
+  firstAnswerMs: number | null;
+  /** Seppia's own line about the request (`spill_hit`, `accept`, `decode_graph`, …). */
+  perf?: Record<string, string>;
   draftTokens: number | null;
   draftAccepted: number | null;
   loraHeader: string | null;
@@ -98,12 +110,16 @@ async function ask(name: string, messages: Message[], adapter: number | null, li
       max_tokens: limit,
       // teacode sends the effort to the chat template; other servers read the plain field.
       ...(args.effort ? { reasoning_effort: args.effort, chat_template_kwargs: { reasoning_effort: args.effort } } : {}),
+      ...(args.temperature ? { temperature: Number(args.temperature) } : {}),
+      ...(args["top-p"] ? { top_p: Number(args["top-p"]) } : {}),
+      ...(args["min-p"] ? { min_p: Number(args["min-p"]) } : {}),
       ...(adapter === null ? {} : { lora: adapter > 0 ? [{ id: 0, scale: adapter }] : [] }),
     }),
   });
   if (!res.ok || !res.body) throw new Error(`${name}: HTTP ${res.status} ${(await res.text()).slice(0, 500)}`);
   let first = 0;
   let last = 0;
+  let firstAnswer = 0;
   let usage: any;
   let timings: any;
   let finish: string | null = null;
@@ -125,6 +141,7 @@ async function ask(name: string, messages: Message[], adapter: number | null, li
       if (said || thought) {
         last = performance.now();
         first ||= last;
+        if (said) firstAnswer ||= last;
         arrived.push({ at: last, chars: thought.length + said.length });
         answer += said;
       }
@@ -148,6 +165,7 @@ async function ask(name: string, messages: Message[], adapter: number | null, li
     serverPromptTps: timings?.prompt_per_second ?? null,
     wallPromptTps: ((promptTokens - cachedTokens) * 1000) / firstTokenMs,
     firstTokenMs,
+    firstAnswerMs: firstAnswer ? firstAnswer - started : null,
     draftTokens: timings?.draft_n ?? null,
     draftAccepted: timings?.draft_n_accepted ?? null,
     loraHeader: res.headers.get("x-ninfer-lora"),
@@ -155,6 +173,18 @@ async function ask(name: string, messages: Message[], adapter: number | null, li
     answer: answer.trim(),
     arrived,
   };
+}
+
+/** The `key=value` pairs of the newest `[seppia:perf]` line written after `from` (bytes). */
+async function perfAfter(from: number): Promise<Record<string, string> | undefined> {
+  if (!args["server-log"]) return undefined;
+  // The line follows the reply's end by a moment.
+  for (let i = 0; i < 20; i++) {
+    const line = (await Bun.file(args["server-log"]).slice(from).text()).split(/\r?\n/).findLast((l) => l.includes("[seppia:perf] decode_graph="));
+    if (line) return Object.fromEntries([...line.matchAll(/(\w+)=(\S+)/g)].map((m) => [m[1]!, m[2]!]));
+    await Bun.sleep(100);
+  }
+  return undefined;
 }
 
 // --- machine --------------------------------------------------------------------------
@@ -256,6 +286,11 @@ const CHAT: Array<[string, string, string]> = [
     "Because the Earth turns 15 degrees an hour. A navigator could find local noon from the Sun, and the difference between local noon and the time at a known place, such as Greenwich, gives the longitude. An error of four minutes is a whole degree: about 111 kilometres at the equator.",
     "I'd like to tell this to a class of fourteen-year-olds. Write the whole story: the disasters, the prize, the lunar distance method against Harrison's clocks, how the clocks beat temperature and the ship's motion, and what replaced them. Include two calculations they can do themselves, worked through.",
   ],
+  [
+    "We're a small bakery and our flour supplier just raised prices by 18 percent. Do we pass it on?",
+    "Look at the share first. Flour is often only a tenth of a loaf's cost, so 18 percent on flour is under 2 percent on the loaf. Labour, rent and energy weigh far more. A small, plainly explained rise once a year usually upsets regulars less than several quiet ones.",
+    "Then help me do this properly. Write a full plan: how to work out what each product really costs, which ones to reprice and by how much, what to say to regulars and to the two cafés we deliver to, what to ask the supplier, and which numbers to check each week afterwards.",
+  ],
 ];
 const CODING: Array<[string, string, string]> = [
   [
@@ -278,6 +313,11 @@ const CODING: Array<[string, string, string]> = [
     "Then a script can work from the folders alone. Read meta.json leniently, since older sessions lack newer fields, and never write to a session that is running.",
     "Write the Python script: it finds sessions older than a given age, groups them by project, reports sizes, and with --apply moves them into monthly archives with a manifest and checksums. argparse, type hints, dry run by default, and pytest tests using tmp_path.",
   ],
+  [
+    "Our clients reconnect a lot on bad networks and then miss events. How would you fix that?",
+    "Give every event a number per session. A client says the last number it saw, and the server sends what came after from a bounded buffer, or a fresh snapshot when the gap is too old.",
+    "Implement both halves in TypeScript: a `ReplayBuffer` for the server with a limit in events and bytes, and a client that reconnects with backoff and jitter, asks for the gap, drops duplicates and applies snapshots. No dependencies, doc comments, and bun:test tests with a fake socket and clock.",
+  ],
 ];
 const LONG = [
   "Summarise what this code is responsible for and list its main public methods.",
@@ -294,7 +334,7 @@ function messagesFor(name: string, i: number): Message[] {
   const pick = (list: string[]) => list[i % list.length]!;
   const system: Message = { role: "system", content: fresh() + (name === "chat" ? "You are a helpful assistant. Answer fully and concretely." : AGENT) };
   if (name === "chat" || name === "coding") {
-    const [asked, said, next] = (name === "chat" ? CHAT : CODING)[i % 4]!;
+    const [asked, said, next] = (name === "chat" ? CHAT : CODING)[i % 5]!;
     const file = name === "coding" && contextText ? `<file path="src/engine.ts">\n${contextText.slice(i * 4000, i * 4000 + 5400)}\n</file>\n\n` : "";
     return [system, { role: "user", content: file + asked }, { role: "assistant", content: said }, { role: "user", content: next }];
   }
@@ -319,6 +359,15 @@ function messagesFor(name: string, i: number): Message[] {
   // Source code is about 3.6 characters a token; the results say what it came to.
   const text = contextText!.repeat(Math.ceil((size * 3.6) / contextText!.length)).slice(0, Math.floor(size * 3.6));
   return [system, { role: "user", content: `<file path="src/engine.ts">\n${text}\n</file>\n\n${pick(LONG)}` }];
+}
+
+const sent = new Map<string, Message[]>();
+/** A case's prompt; a "-cached" case sends the one its plain case sent, word for word. */
+function promptFor(name: string, i: number): Message[] {
+  if (name.endsWith("-cached")) return sent.get(`${name.slice(0, -"-cached".length)} ${i}`)!;
+  const messages = messagesFor(name, i);
+  sent.set(`${name} ${i}`, messages);
+  return messages;
 }
 
 const model = args.model ?? ((await (await fetch(`${base}/models`)).json()) as any).data[0].id;
@@ -382,25 +431,29 @@ const batches: Array<{ case: string; adapter: number | null; concurrency: number
 const single: string[] = [];
 const several: string[] = [];
 for (const adapter of scales) {
-  await ask("warm-up", messagesFor("chat", 3), adapter, 128);
-  await ask("warm-up", messagesFor("coding", 3), adapter, 128);
+  // Neither is one of the measured prompts, whose experts would already be on the GPU.
+  for (const text of ["Tell me how lighthouses worked before electricity.", "Write a binary search in Go, with a test."]) {
+    await ask("warm-up", [{ role: "system", content: `${fresh()}${AGENT}` }, { role: "user", content: text }], adapter, 192);
+  }
   for (const count of counts) {
-    for (const name of names) {
+    for (const name of args.cached ? names.flatMap((n) => [n, `${n}-cached`]) : names) {
       const got: Result[] = [];
       const sums: Array<{ together: number; withPrompts: number }> = [];
       for (let i = 0; i < runs; i++) {
-        const prompts = Array.from({ length: count }, (_, k) => messagesFor(name, i * count + k));
+        const prompts = Array.from({ length: count }, (_, k) => promptFor(name, i * count + k));
+        const logFrom = args["server-log"] ? Bun.file(args["server-log"]).size : 0;
         const started = performance.now();
         const answers = await watched(() => Promise.all(prompts.map((messages) => ask(name, messages, adapter))));
         const sum = combined(started, answers);
+        const perf = count === 1 ? await perfAfter(logFrom) : undefined;
         sums.push(sum);
         batches.push({ case: name, adapter, concurrency: count, ...sum });
         for (const { arrived: _arrived, ...r } of answers) {
-          const result: Result = { ...r, concurrency: count, batch: i };
+          const result: Result = { ...r, concurrency: count, batch: i, ...(perf ? { perf } : {}) };
           got.push(result);
           results.push(result);
           console.error(
-            `  ${name} x${count} adapter=${adapter ?? "-"} #${i + 1}: ${r.outputTokens} tokens, server ${r.serverTps?.toFixed(1) ?? "-"} / wall ${r.wallTps.toFixed(1)} tok/s, first token ${(r.firstTokenMs / 1000).toFixed(2)} s, prompt ${r.promptTokens} (${r.cachedTokens} cached)${r.draftTokens ? `, drafts ${r.draftAccepted}/${r.draftTokens}` : ""}${r.loraHeader !== null ? `, lora "${r.loraHeader}"` : ""}`,
+            `  ${name} x${count} adapter=${adapter ?? "-"} #${i + 1}: ${r.outputTokens} tokens, server ${r.serverTps?.toFixed(1) ?? "-"} / wall ${r.wallTps.toFixed(1)} tok/s, first token ${(r.firstTokenMs / 1000).toFixed(2)} s, answer ${r.firstAnswerMs === null ? "–" : (r.firstAnswerMs / 1000).toFixed(2)} s, prompt ${r.promptTokens} (${r.cachedTokens} cached)${r.draftTokens ? `, drafts ${r.draftAccepted}/${r.draftTokens}` : ""}${r.loraHeader !== null ? `, lora "${r.loraHeader}"` : ""}${perf ? `, hit ${perf.spill_hit}, accept ${perf.accept}, graph ${perf.decode_graph}` : ""}`,
           );
         }
         if (count > 1) console.error(`  = together ${sum.together.toFixed(1)}, with prompts ${sum.withPrompts.toFixed(1)} tok/s`);
@@ -412,10 +465,13 @@ for (const adapter of scales) {
       const drafts = drafted ? `${((100 * kept) / drafted).toFixed(0)}% of ${drafted}` : "–";
       const speed = server.length ? range(server) : "–";
       const wall = range(got.map((r) => r.wallTps));
+      const answered = got.map((r) => r.firstAnswerMs).filter((x) => x !== null);
+      const visible = answered.length ? `${range(answered.map((x) => x / 1000), 2)}${answered.length < got.length ? `, ${got.length - answered.length} never` : ""}` : "–";
+      const hits = got.map((r) => Number.parseFloat(r.perf?.spill_hit ?? "")).filter((x) => !Number.isNaN(x));
       const first = range(got.map((r) => r.firstTokenMs / 1000), 2);
       if (count === 1) {
         single.push(
-          `| ${name} | ${adapter ?? "–"} | ${median(got.map((r) => r.promptTokens))} | ${median(got.map((r) => r.outputTokens))} | ${speed} | ${wall} | ${drafts} | ${first} | ${prompt.length ? median(prompt).toFixed(0) : "–"} |`,
+          `| ${name} | ${adapter ?? "–"} | ${median(got.map((r) => r.promptTokens))} | ${median(got.map((r) => r.outputTokens))} | ${speed} | ${wall} | ${drafts} | ${first} | ${visible} | ${prompt.length ? median(prompt).toFixed(0) : "–"} | ${hits.length ? range(hits) : "–"} |`,
         );
       } else {
         several.push(
@@ -428,8 +484,8 @@ for (const adapter of scales) {
 if (single.length) {
   console.log(
     [
-      "| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | prompt tok/s |",
-      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
       ...single,
     ].join("\n"),
   );
@@ -447,4 +503,4 @@ if (several.length) {
 const high = peak as Machine | null;
 const mem = (m: Machine | null) => (m ? `GPU ${m.gpuUsedMiB} of ${m.gpuTotalMiB} MiB, RAM ${m.ramUsedGiB.toFixed(1)} of ${m.ramTotalGiB.toFixed(1)} GiB` : "no nvidia-smi");
 console.log(`\nBefore: ${mem(idle)}. Highest while running: ${mem(high)}${high ? `, ${high.gpuWatts} W, ${high.gpuClockMHz} MHz` : ""}.`);
-if (args.out) await Bun.write(args.out, `${JSON.stringify({ label: args.label, model, at: new Date().toISOString(), runs, maxTokens, effort: args.effort ?? null, before: idle, peak, batches, results }, null, 1)}\n`);
+if (args.out) await Bun.write(args.out, `${JSON.stringify({ label: args.label, model, at: new Date().toISOString(), runs, maxTokens, effort: args.effort ?? null, temperature: args.temperature ?? null, topP: args["top-p"] ?? null, minP: args["min-p"] ?? null, before: idle, peak, batches, results }, null, 1)}\n`);

@@ -422,10 +422,10 @@ async function serverAdapters(source: OpenAICompatSource, opts: ProbeOptions): P
   return out;
 }
 
-/** OpenRouter-style `architecture.input_modalities` of a `/v1/models` row (OpenRouter, Strata). */
+/** A `/v1/models` row's `input_modalities`: its own (Seppia) or under `architecture` (OpenRouter, Strata). */
 function rowTakesImages(row: Record<string, unknown>): boolean {
   const arch = row.architecture as { input_modalities?: unknown } | undefined;
-  return Array.isArray(arch?.input_modalities) && arch.input_modalities.includes("image");
+  return [row.input_modalities, arch?.input_modalities].some((m) => Array.isArray(m) && m.includes("image"));
 }
 
 /** pi-ai's view of a model's levels: which exist (the values are only names; ollama-chat sends `think`). */
@@ -628,7 +628,8 @@ export async function listServerModels(
       let input: ("text" | "image")[] = rowTakesImages(row) ? ["text", "image"] : ["text"];
       let reasoning: LocalReasoning | undefined;
       let templateThinking: TemplateThinking | undefined;
-      let promptCache = false;
+      // Seppia has no /props; its row says whose it is, and it keeps the last prompts' state.
+      let promptCache = row.owned_by === "seppia";
       let contextBasis: ContextBasis | undefined;
       let trainedContext: number | undefined;
       let adapters: LoadedAdapter[] = [];
