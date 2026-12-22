@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, SessionDetail } from "@teacode/protocol";
+import type { ChatSection, CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, SessionDetail } from "@teacode/protocol";
 import { SessionStore, markTipSent, tipSentInWindow } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
@@ -485,6 +485,49 @@ describe("/clear (default): the conversation starts over, archived", () => {
     await engine.sendMessage({ sessionId: s.id, text: "@CC what fruit?" });
     expect(vendor.turns[1]).toMatchObject({ conversation: "conv-2", fresh: true });
     expect(vendor.turns[1]!.prompt).not.toContain("PINEAPPLE");
+    await engine.shutdown();
+  }, 30_000);
+
+  // The file watcher announces a reply's last write a moment later, which can be after the clear.
+  test("a late notice of a cleared reply's file doesn't bring it back", async () => {
+    const { engine, events } = setup(new FakeAdapter(), model({}));
+    const s = await engine.createSession({ cwd: root });
+    await engine.sendMessage({ sessionId: s.id, text: "@Fake remember PINEAPPLE" });
+    const old = (await engine.getSession(s.id))!.sections[0]!;
+    const cleared = await clearWhenIdle(engine, s.id);
+
+    const internals = engine as unknown as {
+      emit(e: DaemonEvent): void;
+      watcher: { onSectionChanged(sessionId: string, section: ChatSection): void };
+    };
+    // One that lands while the session is read, after its files were.
+    const read = store.getSessionDetail.bind(store);
+    let landing: ChatSection[] = [];
+    store.getSessionDetail = async (...args) => {
+      const detail = await read(...args);
+      for (const section of landing) internals.emit({ type: "section.updated", sessionId: s.id, section });
+      return detail;
+    };
+    const fresh: ChatSection = { ...old, id: "fresh-reply", content: "new" };
+    landing = [old, fresh];
+    expect((await engine.getSession(s.id))!.sections.map((x) => x.id)).toEqual(["fresh-reply"]);
+    landing = [];
+
+    // And one the watcher announces to the apps that have the session open.
+    const announced = async () => {
+      events.length = 0;
+      internals.watcher.onSectionChanged(s.id, old);
+      internals.watcher.onSectionChanged(s.id, fresh);
+      const ids = () => events.flatMap((e) => (e.type === "section.updated" ? [e.section.id] : []));
+      for (let i = 0; i < 200 && !ids().includes("fresh-reply"); i++) await Bun.sleep(10);
+      await Bun.sleep(100);
+      return ids().sort();
+    };
+    expect(await announced()).toEqual(["fresh-reply"]);
+
+    // Undone, the reply is part of the conversation again.
+    await engine.restoreContext(s.id, cleared.archiveId!);
+    expect(await announced()).toEqual([old.id, "fresh-reply"].sort());
     await engine.shutdown();
   }, 30_000);
 

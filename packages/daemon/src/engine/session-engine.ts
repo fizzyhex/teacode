@@ -703,6 +703,8 @@ export class SessionEngine {
           const author = await this.store
             .sectionAuthor(sessionId, current.id, current.subagentId)
             .catch(() => undefined);
+          // The notice of a reply's last write can come after a `/clear`: it mustn't bring the reply back.
+          if (await this.store.isSectionHidden(sessionId, current.id, current.subagentId).catch(() => false)) return;
           this.emit({
             type: "section.updated",
             sessionId,
@@ -2036,7 +2038,8 @@ export class SessionEngine {
         const sections = sectionsOf(detail, section.subagentId);
         const there = sections?.find((s) => s.id === section.id);
         if (there) there.content = section.content;
-        else sections?.push(section);
+        // Not in what was read: it landed after that, or a `/clear` took it out.
+        else if (sections && !(await this.store.isSectionHidden(id, section.id, section.subagentId))) sections.push(section);
       }
       if (opts.openReplies) this.liveReplies.addTo(detail);
       return detail;

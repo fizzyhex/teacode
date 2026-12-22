@@ -1516,6 +1516,12 @@ export class SessionStore {
     return sections;
   }
 
+  /** Whether a `/clear` took this section out of the transcript (its file stays, so it can still change). */
+  async isSectionHidden(sessionId: string, sectionId: string, subagentId?: string): Promise<boolean> {
+    const meta = subagentId ? await this.loadSubagentMeta(sessionId, subagentId) : await this.loadMeta(sessionId);
+    return meta?.hiddenSections?.includes(sectionId) ?? false;
+  }
+
   /** The stored author of one section, if any (see `section_author` log entries). */
   async sectionAuthor(sessionId: string, sectionId: string, subagentId?: string): Promise<SectionAuthor | undefined> {
     return sectionAuthorsFrom(await this.readLog(sessionId, subagentId)).get(sectionId);
