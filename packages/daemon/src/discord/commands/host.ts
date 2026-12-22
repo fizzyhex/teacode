@@ -86,6 +86,8 @@ export interface CommandHost {
   guestModels(): ModelInfo[];
   /** The owner's list of models for guests (`provider/id`, in order). */
   setGuestModels(keys: string[]): void;
+  /** The daemon's default model (`provider/id`): it answers in every session nobody picked a model in. */
+  setDefaultModel(key: string): void;
   /** Whether the owner's 🪙 on a message gives its author one prompt (`/teacode coins`). */
   coinPasses(): boolean;
   setCoinPasses(on: boolean): void;

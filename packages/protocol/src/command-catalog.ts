@@ -307,7 +307,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
           },
           {
             name: "default",
-            description: "The model friends get unless they pick another",
+            description: "The model everyone gets, you and friends, unless another is picked",
             level: "owner",
             options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "model" }],
           },

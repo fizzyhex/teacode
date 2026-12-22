@@ -346,7 +346,9 @@ describe("/teacode models", () => {
     expect(await note(models("add", { model: "mock/deep-test" }))).toBe("-# Deep Test is already in the list.");
     expect(await note(models("add", { model: "mock/nope" }))).toBe("-# No model called mock/nope.");
 
-    expect(await note(models("default", { model: "mock/deep-test" }))).toBe("-# Deep Test is the default now");
+    expect(await note(models("default", { model: "mock/deep-test" }))).toBe("-# Deep Test is the default now, for you and friends");
+    // The owner's own sessions too, wherever no model was picked.
+    expect(h.engine.registry.resolveMention(undefined)?.model.id).toBe("deep-test");
     expect(keys()).toEqual(["mock/deep-test", "mock/claude-test"]);
     const listed = await note(models("list"));
     expect(listed.split("\n")).toEqual(["-# Deep Test (default)", "-# Claude Test"]);

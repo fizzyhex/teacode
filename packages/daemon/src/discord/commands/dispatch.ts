@@ -938,7 +938,7 @@ export class DiscordCommands {
     }
   }
 
-  /** `/teacode models`: the models friends may use. They are edited as the list in effect now (the daemon's default, until set). */
+  /** `/teacode models`: the models friends may use, and everyone's default. They are edited as the list in effect now (the daemon's default, until set). */
   private async guestModels(r: Responder, p: ParsedOptions): Promise<void> {
     const engine = this.host.engine;
     const current = this.host.guestModels();
@@ -966,8 +966,10 @@ export class DiscordCommands {
         return void (await r.note(rest.length === 0 && now[0] ? `-# removed ${name}. ${escapeText(modelName(now[0]))} is all that's left.` : `-# removed ${name}.`));
       }
       case "default":
+        // Everyone's: the owner's sessions with no model picked, and friends', whose list it leads.
+        this.host.setDefaultModel(modelKey(model));
         save([model, ...current.filter((m) => modelKey(m) !== modelKey(model))]);
-        return void (await r.note(`-# ${name} is the default now`));
+        return void (await r.note(`-# ${name} is the default now, for you and friends`));
     }
   }
 

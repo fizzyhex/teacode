@@ -437,6 +437,13 @@ export class DiscordService {
     return this.status();
   }
 
+  /** `/teacode models default`: the daemon's default model, as `models.setDefault` sets it. */
+  setDefaultModel(key: string): void {
+    // Save first: a default that can't be kept shouldn't show.
+    writeSettings(this.opts.home, { defaultModel: key });
+    this.engine?.registry.setDefaultModel(key);
+  }
+
   /** Whether the owner's 🪙 on a message gives its author one prompt. */
   coinPasses(): boolean {
     return readSettings(this.opts.home).discord?.coinPasses === true;
@@ -1315,6 +1322,7 @@ export class DiscordService {
         revokeGrant: (cwd, host, port) => this.sandbox()?.revokeGrant?.(cwd, host, port) ?? false,
       },
       setGuestModels: (keys) => void this.setGuestModels(keys),
+      setDefaultModel: (key) => this.setDefaultModel(key),
       coinPasses: () => this.coinPasses(),
       setCoinPasses: (on) => this.setCoinPasses(on),
       answerOnly: (given) =>
