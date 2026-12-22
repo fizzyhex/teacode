@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "teacode-ui"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "embed-resource",
