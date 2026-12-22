@@ -9684,6 +9684,33 @@ button.mesh-node {
   background: var(--bg-void);
 }
 
+/* Shade behind a draft, so its text stands clear of the scenery. It comes up while the composer has
+   focus or text in it. 100px tall as drawn; HomeScene stretches it to the draft. */
+.home-shade {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 100px;
+  transform-origin: 0 0;
+  opacity: 0;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--bg-void) 6%, transparent) 12%,
+    color-mix(in srgb, var(--bg-void) 24%, transparent) 28%,
+    color-mix(in srgb, var(--bg-void) 52%, transparent) 46%,
+    color-mix(in srgb, var(--bg-void) 78%, transparent) 63%,
+    color-mix(in srgb, var(--bg-void) 94%, transparent) 80%,
+    var(--bg-void)
+  );
+  transition:
+    opacity 480ms ease,
+    transform 420ms var(--ease-out);
+}
+
+.session-pane-home:has(.composer-input:focus, .composer-input:not(:placeholder-shown)) .home-shade {
+  opacity: 1;
+}
+
 .home-words {
   position: absolute;
   top: 0;

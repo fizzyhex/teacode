@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { greetingFor, greetingText } from "../lib/greeting.ts";
-import { DOT, NATURAL_SKYLINE, drawScene, wordsAt, type DrawnScene } from "../lib/scene.ts";
+import { DOT, NATURAL_SKYLINE, drawScene, shadeOver, wordsAt, type DrawnScene } from "../lib/scene.ts";
 import { minute, scene } from "../state/theme.ts";
 
 /** Bare ground between the skyline and the composer. */
@@ -28,11 +28,13 @@ interface Shot {
 /**
  * A new session's backdrop: the landscape of the hour, the time and a greeting. It fills the pane
  * behind everything else, and its land stands on the composer: as that grows, or the keyboard
- * lifts it, the land rises with it. It fades once the conversation starts.
+ * lifts it, the land rises with it. While a message is being written a shade comes up behind the
+ * composer, taller for a longer draft. It all fades once the conversation starts.
  */
 export function HomeScene({ on, sessionId, hint }: { on: boolean; sessionId: string; hint?: string }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const wordsRef = useRef<HTMLDivElement | null>(null);
+  const shadeRef = useRef<HTMLDivElement | null>(null);
   const shots = useRef<Shot[]>([]);
   /** Kept a moment longer than `on`, to fade. */
   const [present, setPresent] = useState(on);
@@ -68,6 +70,7 @@ export function HomeScene({ on, sessionId, hint }: { on: boolean; sessionId: str
         height: Math.round(box.height),
         skyline: dock ? Math.round(dock.getBoundingClientRect().top - box.top) - GROUND : Math.round(box.height * OPEN_SKYLINE),
         top: header ? header.getBoundingClientRect().bottom - box.top : 0,
+        composer: composer?.offsetHeight ?? 0,
         words: composer?.clientWidth ?? Math.min(box.width, 640),
       };
     };
@@ -87,9 +90,14 @@ export function HomeScene({ on, sessionId, hint }: { on: boolean; sessionId: str
         put(drawn.land, land);
         floor.style.top = `${Math.floor(land + drawn.land.height * DOT * k) - 1}px`;
       }
+      const sky = m.skyline - m.top;
+      const shade = shadeRef.current;
+      if (shade) {
+        const { above, below } = shadeOver(m.composer, sky);
+        shade.style.transform = `translateY(${m.skyline - above}px) scaleY(${(above + below) / 100})`;
+      }
       const words = wordsRef.current;
       if (words) {
-        const sky = m.skyline - m.top;
         words.style.transform = `translateY(${Math.round(m.top + sky * wordsAt(now, m.width, m.height))}px) translateY(-50%)`;
         words.classList.toggle("is-crowded", sky < LEAST_SKY);
       }
@@ -167,6 +175,7 @@ export function HomeScene({ on, sessionId, hint }: { on: boolean; sessionId: str
   return (
     <div ref={ref} class={arrived ? "home-scene is-on" : "home-scene"}>
       <div class="home-shots" aria-hidden="true" />
+      <div ref={shadeRef} class="home-shade" aria-hidden="true" />
       <div ref={wordsRef} class="home-words">
         <div class="home-words-inner" key={`${sessionId} ${text}`}>
           <p class="home-clock">
