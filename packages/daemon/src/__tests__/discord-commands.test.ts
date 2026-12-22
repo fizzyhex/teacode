@@ -10,6 +10,7 @@ import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
+import { parseAdapters } from "../discord/commands/models.ts";
 import { applicationCommands } from "../discord/commands/register.ts";
 import { startFakeDiscord, type FakeDiscord, type RestCall } from "./support/fake-discord.ts";
 import { sleep, TestClient } from "./support/rpc-client.ts";
@@ -36,6 +37,8 @@ const DEEP: ModelInfo = {
   supportsReasoning: true,
   defaultReasoning: "medium",
 };
+/** A model whose server scales an adapter per request. */
+const NANO: ModelInfo = { ...MODEL, id: "nano-test", displayName: "Nano Test", agentAlias: "Nano", adapters: [{ name: "Nano-Open", label: "Open" }] };
 
 const OWNER = { id: "1", username: "owner", global_name: "Owner Person", avatar: null };
 const GUEST = { id: "2", username: "guest", global_name: "Guest", avatar: null };
@@ -687,6 +690,63 @@ describe("leaving a fork", () => {
   });
 });
 
+describe("a model's adapter", () => {
+  const model = (options: Record<string, string>) => firstCallback(command("session", options, { sub: "model" }));
+
+  test("goes on with the model switch, stays with the session's model, and into a new session", async () => {
+    await configured();
+    engine.registry.registerModels([NANO]);
+    await mention();
+    const shared = await only("#general");
+    const set = async (id: string) => (await engine.store.loadMeta(id))?.adapters;
+
+    // Off until someone turns it on.
+    expect((await model({ model: "mock/nano-test" })).data.content).toBe("-# Switched to Nano Test");
+    await mention({ content: `<@${BOT.id}> one` });
+    expect(adapter.calls.at(-1)!.adapters).toBeUndefined();
+
+    expect((await model({ model: "mock/nano-test", adapter: "0.5" })).data.content).toBe("-# Switched to Nano Test with Open 0.5");
+    await mention({ content: `<@${BOT.id}> two` });
+    expect(adapter.calls.at(-1)!.adapters).toEqual({ "Nano-Open": 0.5 });
+
+    // Away and back without a word on it: as it was.
+    expect((await model({ model: "mock/deep-test" })).data.content).toBe("-# Switched to Deep Test");
+    expect((await model({ model: "mock/nano-test" })).data.content).toBe("-# Switched to Nano Test with Open 0.5");
+
+    await firstCallback(command("session", {}, { sub: "new" }));
+    const fresh = store().scope("C1")!.sessionId;
+    expect(fresh).not.toBe(shared.id);
+    expect(await set(fresh)).toEqual({ "mock/nano-test": { "Nano-Open": 0.5 } });
+
+    expect((await model({ model: "mock/nano-test", adapter: "off" })).data.content).toBe("-# Switched to Nano Test");
+    expect(await set(fresh)).toBeUndefined();
+  });
+
+  test("a strength out of range, or a model without one, changes nothing", async () => {
+    await configured();
+    engine.registry.registerModels([NANO]);
+    await mention();
+    const shared = await only("#general");
+    expect((await model({ model: "mock/nano-test", adapter: "1.5" })).data.content).toBe("-# An adapter is off, or a strength from 0 to 1.");
+    expect((await model({ model: "mock/deep-test", adapter: "1" })).data.content).toBe("-# Deep Test has no adapter.");
+    expect(store().defaultMention(shared.id)).toBeNull();
+    expect((await engine.store.loadMeta(shared.id))?.adapters).toBeUndefined();
+  });
+
+  test("the option's words", () => {
+    const two: ModelInfo = { ...NANO, adapters: [{ name: "Nano-Open", label: "Open" }, { name: "Nano-Terse", label: "Terse" }] };
+    expect(parseAdapters(NANO, undefined, "on")).toEqual({ "Nano-Open": 1 });
+    expect(parseAdapters(NANO, undefined, "0,25")).toEqual({ "Nano-Open": 0.25 });
+    expect(parseAdapters(NANO, undefined, "open .75")).toEqual({ "Nano-Open": 0.75 });
+    expect(parseAdapters(NANO, undefined, "0x1")).toBeString();
+    expect(parseAdapters(NANO, undefined, "")).toBeString();
+    expect(parseAdapters(two, { "Nano-Open": 0.5 }, "Terse 1")).toEqual({ "Nano-Open": 0.5, "Nano-Terse": 1 });
+    expect(parseAdapters(two, { "Nano-Open": 0.5 }, "Open off")).toEqual({ "Nano-Open": 0 });
+    expect(parseAdapters(two, { "Nano-Open": 0.5 }, "off")).toEqual({});
+    expect(parseAdapters(two, undefined, "0.5")).toBe("Say which adapter: Open, Terse.");
+  });
+});
+
 describe("/session", () => {
   test("model, rename, stop, clear and new act on the session you talk to", async () => {
     await configured();
@@ -836,6 +896,11 @@ describe("autocomplete", () => {
     expect((await choices(ask("prompt", "model", { model: "" }))).map((c) => c.value)).toEqual(["mock/claude-test", "mock/deep-test"]);
     expect((await choices(ask("prompt", "effort", { model: "mock/deep-test", effort: "h" }))).map((c) => c.value)).toEqual(["high"]);
     expect(await choices(ask("prompt", "effort", { model: "mock/claude-test", effort: "" }))).toEqual([]);
+
+    engine.registry.registerModels([NANO]);
+    expect((await choices(ask("session", "adapter", { model: "mock/nano-test", adapter: "" }, { sub: "model" }))).map((c) => c.value)).toEqual(["Open off", "Open 0.25", "Open 0.5", "Open 0.75", "Open 1"]);
+    expect((await choices(ask("session", "adapter", { model: "mock/nano-test", adapter: "0.6" }, { sub: "model" }))).map((c) => c.value)).toEqual(["Open 0.6"]);
+    expect(await choices(ask("session", "adapter", { model: "mock/deep-test", adapter: "" }, { sub: "model" }))).toEqual([]);
 
     expect((await choices(ask("prompt", "folder", { folder: "" }))).map((c) => c.value)).toEqual([work]);
     const typed = await choices(ask("prompt", "folder", { folder: join(root, "work", "tea") }));

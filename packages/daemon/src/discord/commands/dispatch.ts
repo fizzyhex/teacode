@@ -57,7 +57,8 @@ import { autocomplete } from "./autocomplete.ts";
 import { routedSession, scopeKindOf, type CommandHost, type Place, type SubmitOptions } from "./host.ts";
 import type { InteractionOutlet } from "../outlet.ts";
 import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
-import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText } from "./models.ts";
+import { adapterText, sessionAdapters } from "../../engine/adapters.ts";
+import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText, parseAdapters } from "./models.ts";
 import { registerCommands } from "./register.ts";
 import { SandboxCommands } from "./sandbox.ts";
 import { ShareCommands } from "./share.ts";
@@ -840,9 +841,19 @@ export class DiscordCommands {
         const { sessionId } = (await target(true))!;
         const unsandboxable = sandboxModelRefusal(model);
         if (unsandboxable && (await this.host.isSandboxed(sessionId))) return void (await r.note(`-# ${escapeText(unsandboxable)}`));
+        // Without the option the model keeps the adapters the session has set for it.
+        let scales = sessionAdapters((await engine.store.loadMeta(sessionId).catch(() => null))?.adapters, model);
+        const adapter = str(p, "adapter");
+        if (adapter) {
+          const parsed = parseAdapters(model, scales, adapter);
+          if (typeof parsed === "string") return void (await r.note(`-# ${escapeText(parsed)}`));
+          await engine.setSessionAdapters(sessionId, model, parsed);
+          scales = parsed;
+        }
         const mention = mentionFor(model, effort as ReasoningLevel | undefined);
         store.setDefaultMention(sessionId, mention);
-        const shown = `${modelName(model)}${effort && mention.reasoning ? ` (${mention.reasoning})` : ""}`;
+        const on = adapterText(model, scales);
+        const shown = `${modelName(model)}${effort && mention.reasoning ? ` (${mention.reasoning})` : ""}${on ? ` with ${on}` : ""}`;
         // Everyone here should know who answers now: a silent note in the channel.
         const icon = providerGlyph(this.host.emoji(), model.provider);
         await r.reply({ content: `-# Switched to ${icon}${escapeText(shown)}`, flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });

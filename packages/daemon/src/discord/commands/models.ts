@@ -1,9 +1,10 @@
 // Models in commands: picking one from what the user typed or chose, the mention
 // that sends to it (as the PWA's model chip does), and the session's current one.
 
-import { pillLabel, type Mention, type ModelInfo, type ReasoningLevel } from "@teacode/protocol";
+import { pillLabel, type AdapterScales, type Mention, type ModelInfo, type ReasoningLevel } from "@teacode/protocol";
 import { EFFORT_LEVELS } from "@teacode/protocol/command-catalog";
 import type { SessionEngine } from "../../engine/session-engine.ts";
+import { sessionAdapters } from "../../engine/adapters.ts";
 import type { DiscordStore } from "../store.ts";
 import { canRunSandboxed } from "../../sandbox/models.ts";
 
@@ -27,7 +28,8 @@ export async function sessionSandboxed(engine: SessionEngine, sessionId: string 
  * A new session in the same place (`/session new`, `/personal`, a thread's "new
  * session") keeps the model `/session model` picked there: the choice belongs to
  * the conversation, not to one session. Not when the new session is sandboxed and
- * the model can't work there (it falls back to the default instead).
+ * the model can't work there (it falls back to the default instead). The model's
+ * adapters come along as they were set.
  */
 export async function carryModel(engine: SessionEngine, store: DiscordStore, from: string | null | undefined, to: string): Promise<void> {
   const mention = from ? store.defaultMention(from) : null;
@@ -35,6 +37,31 @@ export async function carryModel(engine: SessionEngine, store: DiscordStore, fro
   const model = engine.registry.resolveMention(mention)?.model;
   if (model && !canRunSandboxed(model) && (await sessionSandboxed(engine, to))) return;
   store.setDefaultMention(to, mention);
+  if (!model?.adapters?.length) return;
+  const scales = sessionAdapters((await engine.store.loadMeta(from!).catch(() => null))?.adapters, model);
+  if (scales) await engine.setSessionAdapters(to, model, scales).catch(() => {});
+}
+
+/** The strengths offered for an adapter as it is typed; any other from 0 to 1 is taken too. */
+export const ADAPTER_STEPS = [0, 0.25, 0.5, 0.75, 1] as const;
+
+/**
+ * What `/session model`'s `adapter` option asks for: "off", "on", a strength from 0 to 1, or
+ * either after an adapter's name ("OpenUncensored 0.5"), for a model that has several. The rest
+ * of the model's adapters stay as `now` has them. A string: what's wrong, for the user.
+ */
+export function parseAdapters(model: ModelInfo, now: AdapterScales | undefined, input: string): AdapterScales | string {
+  const adapters = model.adapters ?? [];
+  if (adapters.length === 0) return `${modelName(model)} has no adapter.`;
+  const [, name = "", value = ""] = /^(.*?)\s*(\S+)$/.exec(input.trim()) ?? [];
+  const scale = /^off$/i.test(value) ? 0 : /^on$/i.test(value) ? 1 : /^(\d+([.,]\d*)?|[.,]\d+)$/.test(value) ? Number(value.replace(",", ".")) : NaN;
+  if (!(scale >= 0 && scale <= 1)) return "An adapter is off, or a strength from 0 to 1.";
+  if (!name && scale === 0) return {};
+  const q = name.toLowerCase();
+  const picked = q ? adapters.filter((a) => a.label.toLowerCase() === q || a.name.toLowerCase() === q) : adapters;
+  if (picked.length === 0) return `${modelName(model)} has no adapter called ${name}.`;
+  if (picked.length > 1) return `Say which adapter: ${adapters.map((a) => a.label).join(", ")}.`;
+  return { ...now, [picked[0]!.name]: scale };
 }
 
 /** An option value for a model: `provider/id`. */

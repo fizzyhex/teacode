@@ -11,7 +11,7 @@ import type { AutocompleteSource } from "@teacode/protocol/command-catalog";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordStore } from "../store.ts";
 import { OWN_VOICE } from "../voice/clones.ts";
-import { chatModels, currentModel, effortLevels, findModel, inModels, modelKey, modelName, sessionSandboxed } from "./models.ts";
+import { ADAPTER_STEPS, chatModels, currentModel, effortLevels, findModel, inModels, modelKey, modelName, sessionSandboxed } from "./models.ts";
 
 /** Discord shows at most 25, with names and values of at most 100 characters. */
 const MAX_CHOICES = 25;
@@ -53,6 +53,8 @@ export async function autocomplete(
       return modelChoices(ctx, query, ctx.guestModels);
     case "effort":
       return effortChoices(ctx, query);
+    case "adapter":
+      return adapterChoices(ctx, query);
     case "folder":
       return ctx.isOwner ? folderChoices(ctx.engine, query) : [];
     case "session":
@@ -109,6 +111,20 @@ function effortChoices(ctx: AutocompleteContext, query: string): APIApplicationC
   return effortLevels(model)
     .filter((l) => l.startsWith(q))
     .map((l) => ({ name: l, value: l }));
+}
+
+/** The chosen model's adapters off and at a few strengths; a strength being typed is offered as it is. */
+function adapterChoices(ctx: AutocompleteContext, query: string): APIApplicationCommandOptionChoice[] {
+  const picked = ctx.values.get("model");
+  const model = typeof picked === "string" ? findModel(ctx.models ?? chatModels(ctx.engine), picked) : undefined;
+  const q = query.trim().toLowerCase();
+  const typed = Number(q.replace(",", "."));
+  const steps: number[] = q && typed >= 0 && typed <= 1 ? [typed] : [...ADAPTER_STEPS];
+  return (model?.adapters ?? [])
+    .flatMap((a) => steps.map((s) => `${a.label} ${s === 0 ? "off" : s}`))
+    .filter((c) => c.length <= MAX_CHARS && (steps.length === 1 || c.toLowerCase().includes(q)))
+    .slice(0, MAX_CHOICES)
+    .map((c) => ({ name: c, value: c }));
 }
 
 /**

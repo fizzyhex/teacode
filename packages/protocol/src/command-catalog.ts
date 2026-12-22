@@ -22,6 +22,8 @@ export type AutocompleteSource =
   /** The models friends may use now (`/teacode models remove`). */
   | "guest-model"
   | "effort"
+  /** How strongly the chosen model's adapter applies, or off. */
+  | "adapter"
   | "folder"
   /** Saved voice clones (`/voice switch`, `/voice delete`). */
   | "voice-clone"
@@ -211,6 +213,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
         options: [
           { name: "model", description: "The model", type: "string", required: true, autocomplete: "model" },
           { name: "effort", description: "Reasoning effort", type: "string", autocomplete: "effort" },
+          { name: "adapter", description: "For a model with an adapter: off, or its strength from 0 to 1", type: "string", autocomplete: "adapter" },
         ],
       },
       {
