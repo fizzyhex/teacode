@@ -9,6 +9,10 @@ Windows 11 with a desktop on the same card. Replies up to 1024 tokens (768 for s
 effort high, the server's default sampling. Speeds are tokens per second while writing, from the server's timings and
 checked against the clock. `../bench.ts` made them; the JSON files hold every run.
 
+**These speeds are probably too low.** NInfer was started without a window, and we found out later, on Seppia, that
+Windows then puts a process in efficiency mode: all of its CPU threads share the eight slow cores. Lifting that took
+Seppia from 5 to 65 tokens a second. We didn't check it on NInfer, so don't use this table to compare the two servers.
+
 ## One request
 
 | Run | What changed | Chat | Coding | Drafts kept (chat / coding) | Lowest free RAM |

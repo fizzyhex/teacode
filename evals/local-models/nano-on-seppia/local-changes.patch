@@ -1,0 +1,109 @@
+diff --git a/src/gpu/memory_plan.cpp b/src/gpu/memory_plan.cpp
+index df74654..a948279 100644
+--- a/src/gpu/memory_plan.cpp
++++ b/src/gpu/memory_plan.cpp
+@@ -1,3 +1,4 @@
++#include "core/os.h"
+ #include "core/parse.h"
+ #include "seppia/memory_plan.h"
+ #include "seppia/vram.h"
+@@ -920,8 +921,15 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
+         vram::sat_add(fp.static_dense_bytes,
+                       vram::sat_add(eff_lm_head_bytes, fp.pruned_unembed_bytes)),
+         vram::sat_add(fp.lora_bytes, req.has_drafter ? fp.drafter_bytes : 0));
++    // Local patch: VRAM the plan leaves to what it doesn't count (on WDDM a loaded engine has about
++    // 0.6 GiB less than planned, so the floor isn't kept and no checkpoint slot fits).
++    const std::size_t extra_headroom = [] {
++        const std::string mib = env::str("SEPPIA_PLAN_HEADROOM_MB");
++        return mib.empty() ? std::size_t{0}
++                           : static_cast<std::size_t>(std::strtoull(mib.c_str(), nullptr, 10)) << 20;
++    }();
+     const std::size_t scratch_and_graph = vram::sat_add(
+-        vram::sat_add(fp.decode_scratch_bytes, fp.prefill_peak_bytes),
++        vram::sat_add(vram::sat_add(fp.decode_scratch_bytes, fp.prefill_peak_bytes), extra_headroom),
+         vram::sat_add(fp.graph_overhead_bytes,
+                       vram::sat_add(fp.bytes_per_slot_state,
+                                     fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0)));
+diff --git a/src/models/common/spill/forward.cpp b/src/models/common/spill/forward.cpp
+index b02410d..11a6f4c 100644
+--- a/src/models/common/spill/forward.cpp
++++ b/src/models/common/spill/forward.cpp
+@@ -602,6 +602,60 @@ struct SpillMoe::Impl {
+         return total;
+     }
+ 
++    // Local patch: experts mapped from a file are pageable, and the driver copies those on one thread,
++    // which also takes every page fault. With SEPPIA_STAGE_THREADS=N they go through a pinned ring,
++    // filled by N threads.
++    static constexpr std::size_t k_bulk_stage_bytes = std::size_t{64} << 20;
++    static constexpr int k_bulk_stage_slots = 3;
++    std::array<cuda::PinnedHost, k_bulk_stage_slots> bulk_stage_host;
++    std::array<cuda::Event, k_bulk_stage_slots> bulk_stage_ev;
++    std::array<bool, k_bulk_stage_slots> bulk_stage_used{};
++    int bulk_stage_cursor = 0;
++    int bulk_stage_threads = -1;
++
++    bool bulk_stage_ready() {
++        if (bulk_stage_threads < 0) {
++            bulk_stage_threads = std::clamp(std::atoi(env::str("SEPPIA_STAGE_THREADS").c_str()), 0, 32);
++            for (int i = 0; bulk_stage_threads > 0 && i < k_bulk_stage_slots; ++i) {
++                auto pin = cuda::try_pin(k_bulk_stage_bytes);
++                if (!pin.has_value()) {
++                    for (auto& p : bulk_stage_host) p.reset();
++                    bulk_stage_threads = 0;
++                    break;
++                }
++                bulk_stage_host[static_cast<std::size_t>(i)] = std::move(*pin);
++                bulk_stage_ev[static_cast<std::size_t>(i)] = cuda::Event::create();
++            }
++        }
++        return bulk_stage_threads > 0;
++    }
++
++    void copy_pageable_to_device(std::byte* dst, const std::byte* src, std::size_t bytes) {
++        for (std::size_t at = 0; at < bytes; at += k_bulk_stage_bytes) {
++            const std::size_t n = std::min(k_bulk_stage_bytes, bytes - at);
++            const auto slot = static_cast<std::size_t>(bulk_stage_cursor);
++            bulk_stage_cursor = (bulk_stage_cursor + 1) % k_bulk_stage_slots;
++            if (bulk_stage_used[slot]) cuda::sync_stage(bulk_stage_ev[slot]);
++            std::byte* const stage = bulk_stage_host[slot].data();
++            const std::size_t parts =
++                std::clamp<std::size_t>(n >> 20, 1, static_cast<std::size_t>(bulk_stage_threads));
++            const auto part = [&](std::size_t i) noexcept {
++                const std::size_t beg = (n * i / parts) & ~std::size_t{4095};
++                const std::size_t end = i + 1 == parts ? n : (n * (i + 1) / parts) & ~std::size_t{4095};
++                std::memcpy(stage + beg, src + at + beg, end - beg);
++            };
++            {
++                std::vector<std::jthread> helpers;
++                helpers.reserve(parts - 1);
++                for (std::size_t i = 1; i < parts; ++i) helpers.emplace_back([&part, i] { part(i); });
++                part(0);
++            }
++            CUDA_CHECK(cudaMemcpyAsync(dst + at, stage, n, cudaMemcpyHostToDevice, copy_stream.get()));
++            bulk_stage_ev[slot].record(copy_stream.get());
++            bulk_stage_used[slot] = true;
++        }
++    }
++
+     void prefetch_prefill_bank(int bank, int layer_idx) {
+         const LayerRuntime& lr = layers[static_cast<std::size_t>(layer_idx)];
+         const auto& off = prefill.off_experts[static_cast<std::size_t>(layer_idx)];
+@@ -612,7 +666,17 @@ struct SpillMoe::Impl {
+         auto* dst_w2 = static_cast<std::byte*>(prefill.bank_w2_ptr(bank));
+         const auto* src_w13 = static_cast<const std::byte*>(lr.desc.host_experts.w13);
+         const auto* src_w2 = static_cast<const std::byte*>(lr.desc.host_experts.w2);
++        const bool use_bulk_stage = lr.desc.is_host_unpinned && bulk_stage_ready();
+         for_each_contiguous_run(off, [&](const ContiguousRun& run) {
++            if (use_bulk_stage) {
++                copy_pageable_to_device(dst_w13 + run.dst_offset * lr.desc.w13_stride_bytes,
++                                        src_w13 + run.src_offset * lr.desc.w13_stride_bytes,
++                                        run.count * lr.desc.w13_stride_bytes);
++                copy_pageable_to_device(dst_w2 + run.dst_offset * lr.desc.w2_stride_bytes,
++                                        src_w2 + run.src_offset * lr.desc.w2_stride_bytes,
++                                        run.count * lr.desc.w2_stride_bytes);
++                return;
++            }
+             CUDA_CHECK(cudaMemcpyAsync(dst_w13 + run.dst_offset * lr.desc.w13_stride_bytes,
+                                        src_w13 + run.src_offset * lr.desc.w13_stride_bytes,
+                                        run.count * lr.desc.w13_stride_bytes, cudaMemcpyHostToDevice,
