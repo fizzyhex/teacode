@@ -41,24 +41,23 @@ function AdapterRow({ label, scale, onScale }: { label: string; scale: number; o
         <span class="adapter-value">{shown > 0 ? shown.toFixed(2) : "Off"}</span>
         <Switch on={on} label={label} onToggle={() => onScale(on ? 0 : last)} />
       </div>
-      {on && (
-        <input
-          type="range"
-          class="adapter-range"
-          min={0}
-          max={1}
-          step={0.05}
-          value={shown}
-          style={{ "--at": `${shown * 100}%` }}
-          aria-label={`${label} strength`}
-          onInput={(e) => setDrag(Number(e.currentTarget.value))}
-          onChange={(e) => {
-            const to = Number(e.currentTarget.value);
-            if (to === scale) setDrag(null);
-            else onScale(to);
-          }}
-        />
-      )}
+      {/* It keeps its place while off (the sheet grows upwards: the switch would move from under the finger). */}
+      <input
+        type="range"
+        class={shown > 0 ? "adapter-range" : "adapter-range adapter-range-off"}
+        min={0}
+        max={1}
+        step={0.05}
+        value={shown}
+        style={{ "--at": `${shown * 100}%` }}
+        aria-label={`${label} strength`}
+        onInput={(e) => setDrag(Number(e.currentTarget.value))}
+        onChange={(e) => {
+          const to = Number(e.currentTarget.value);
+          if (to === scale) setDrag(null);
+          else onScale(to);
+        }}
+      />
     </div>
   );
 }

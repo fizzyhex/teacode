@@ -270,7 +270,7 @@ impl TeaCodeApp {
                     )
                 })
                 // An adapter is on: a small dot by the model's name (the tooltip says which).
-                .when(adapters.is_some(), |d| d.child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(colors::ACCENT_LEAF())))
+                .when(adapters.is_some(), |d| d.child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(colors::ACCENT_PURPLE())))
                 .when_some(effort, |d, e| {
                     d.child(div().flex_shrink_0().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(e))
                 })

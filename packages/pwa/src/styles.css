@@ -4821,6 +4821,10 @@ button:disabled {
   touch-action: pan-y;
 }
 
+.adapter-range-off {
+  opacity: 0.45;
+}
+
 .adapter-range::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 2px;

@@ -294,8 +294,9 @@ export class ServerLauncher {
       if (this.now() >= until) throw new Error(`${endpoint.name} didn't answer within ${START_TIMEOUT_MS / 60_000} minutes of starting.${tail(output)}`);
       await this.sleep(POLL_MS);
     }
-    this.setState(endpoint.id, null);
+    // Listed anew first: until then its rows are the remembered ones, which would read as stopped.
     await Promise.resolve(this.deps.onServers?.([endpoint.id, ...rivals.map((r) => r.id)])).catch(() => {});
+    this.setState(endpoint.id, null);
   }
 }
 

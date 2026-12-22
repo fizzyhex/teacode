@@ -128,14 +128,17 @@ impl TeaCodeApp {
             .gap(px(8.0))
             .h(px(24.0))
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(colors::TEXT_SECONDARY()).child(a.label.clone()))
-            .child(div().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(if on { format!("{shown:.2}") } else { "Off".into() }))
+            .child(div().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(if shown > 0.0 { format!("{shown:.2}") } else { "Off".into() }))
             .child(toggle_switch(id.clone(), on, true, None, {
                 let (m, name) = (m.clone(), a.name.clone());
                 move |_ev, _w, cx| {
                     let _ = entity.update(cx, |this, cx| this.set_adapter(&m, &name, if on { 0.0 } else { 1.0 }, cx));
                 }
             }));
-        div().flex().flex_col().child(head).when(on, |d| d.child(self.render_scale_slider(id, m, &a.name, shown, cx))).into_any_element()
+        // The slider keeps its place while off (the popover grows upwards: the switch would move
+        // from under the pointer); dragging it turns the adapter on.
+        let slider = self.render_scale_slider(id, m, &a.name, shown, cx);
+        div().flex().flex_col().child(head).child(div().when(shown <= 0.0, |d| d.opacity(0.45)).child(slider)).into_any_element()
     }
 
     fn render_scale_slider(&self, id: SharedString, m: &ModelInfo, name: &str, at: f64, cx: &mut Context<Self>) -> AnyElement {
@@ -151,7 +154,7 @@ impl TeaCodeApp {
             .cursor_pointer()
             .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().size_full())
             .child(line(colors::BORDER_STRONG()).left_0().right_0())
-            .child(line(colors::ACCENT_LEAF()).left_0().w(relative(at as f32)))
+            .child(line(colors::ACCENT_PURPLE()).left_0().w(relative(at as f32)))
             .child(
                 // The thumb's run is the track less its own width.
                 div().absolute().top(px(3.0)).left_0().right(px(THUMB)).h(px(THUMB)).child(
