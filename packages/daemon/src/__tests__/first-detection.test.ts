@@ -114,16 +114,21 @@ describe("models are detected while the daemon serves", () => {
       expect(((await updated) as { models: ModelInfo[] }).models.map((m) => m.id)).toContain("slow-model");
 
       const whole = `echo ${"x".repeat(5_000)}`;
+      const wholeDiff = Array.from({ length: 40 }, (_, i) => `+line ${i}`).join("\n");
       const real = engine.getSession.bind(engine);
       engine.getSession = async (id: string) => {
         const detail = await real(id);
-        return detail && { ...detail, tools: [{ id: "t1", command: whole } as never] };
+        return detail && { ...detail, tools: [{ id: "t1", command: whole, diff: wholeDiff } as never] };
       };
       const shown = await rpc("session.get", { id: session.id, previews: true });
       expect(shown.tools[0]).toMatchObject({ commandCut: true, command: whole.slice(0, 1_000) });
       expect((await rpc("session.get", { id: session.id })).tools[0].command).toBe(whole);
       expect(await rpc("tool.command", { sessionId: session.id, toolId: "t1" })).toEqual({ command: whole });
       expect(await rpc("tool.command", { sessionId: session.id, toolId: "nope" })).toEqual({ command: null });
+      // With its diff, when asked for (a phone opening the row).
+      expect(shown.tools[0]).toMatchObject({ diffCut: true, diffLines: 40 });
+      expect(await rpc("tool.command", { sessionId: session.id, toolId: "t1", diff: true })).toEqual({ command: whole, diff: wholeDiff });
+      expect(await rpc("tool.command", { sessionId: session.id, toolId: "nope", diff: true })).toEqual({ command: null, diff: null });
     } finally {
       ws.close();
       await server.stop();

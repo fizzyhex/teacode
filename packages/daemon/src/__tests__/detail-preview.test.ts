@@ -25,11 +25,15 @@ describe("previewDetail", () => {
       const shown = preview({ diff: lines(100).join("\n") + end });
       expect(shown.diff).toBe(lines(PREVIEW_DIFF_LINES).join("\n"));
       expect(shown.diffLines).toBe(100);
+      expect(shown.diffCut).toBe(true);
     }
   });
 
   test("long diff lines are cut", () => {
-    expect(preview({ diff: `+${"x".repeat(10_000)}\n+y` }).diff).toBe(`+${"x".repeat(399)}\n+y`);
+    const shown = preview({ diff: `+${"x".repeat(10_000)}\n+y` });
+    expect(shown.diff).toBe(`+${"x".repeat(399)}\n+y`);
+    // No line is missing, but it still isn't all of it.
+    expect([shown.diffLines, shown.diffCut]).toEqual([undefined, true]);
   });
 
   test("a long command keeps its start, never half of an emoji, and says it was cut", () => {

@@ -14,7 +14,7 @@ import { RunOnSheet } from "./components/RunOnSheet.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
 import {
-  activeSession,
+  activeSessionId,
   announcement,
   connectionStatus,
   guestEnded,
@@ -102,7 +102,7 @@ export function App() {
     if (r.kind === "prose-lab") return <ProseLab />;
 
     // Owner: responsive split on desktop, single-pane navigation on phone
-    const hasOpenSession = r.kind === "session" || Boolean(activeSession.value);
+    const hasOpenSession = r.kind === "session" || activeSessionId.value !== null;
     return (
       <div class={hasOpenSession ? "shell shell-owner shell-has-session" : "shell shell-owner"}>
         <SessionsList compact />

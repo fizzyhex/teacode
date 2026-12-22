@@ -45,7 +45,7 @@ export function applyContextEvent(event: DaemonEvent): void {
  */
 async function reloadClearedSession(sessionId: string, subagentId?: string): Promise<void> {
   try {
-    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
+    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId, previews: true });
     if (activeSession.value?.id !== sessionId) return;
     batch(() => {
       activeSession.value = detail;

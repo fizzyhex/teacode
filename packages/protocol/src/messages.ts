@@ -731,6 +731,8 @@ export const ToolRunInfoSchema = z.object({
   diff: z.string().optional(),
   /** `session.get` with `previews`: `diff` holds only the start of a diff this many lines long. */
   diffLines: z.number().optional(),
+  /** `session.get` with `previews`: `diff` is not all of it (later lines, or the ends of long ones, are left out). */
+  diffCut: z.boolean().optional(),
   /** `session.get` with `previews`: `command` holds only the start (`tool.command` has all of it). */
   commandCut: z.boolean().optional(),
   addedLines: z.number().optional(),
@@ -2322,10 +2324,14 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     toolId: z.string().min(1),
   }),
-  /** A tool's whole command, when `session.get` sent its start (`ToolRunInfo.commandCut`). Result: { command: string | null }. */
+  /**
+   * A tool's whole command, when `session.get` sent its start (`ToolRunInfo.commandCut`), and with `diff` its whole
+   * diff too (`ToolRunInfo.diffCut`). Result: { command: string | null, diff?: string | null }.
+   */
   "tool.command": z.object({
     sessionId: SessionRefSchema,
     toolId: z.string().min(1),
+    diff: z.boolean().optional(),
   }),
   "section.pin": z.object({
     sessionId: SessionRefSchema,

@@ -6593,6 +6593,11 @@ button.tc-chip:active {
 
 .session-list-item {
   position: relative;
+  /* Hundreds of rows: those off screen are neither laid out nor painted. Not
+     clipped at the very edge, where a focus ring sits. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 69px;
+  overflow-clip-margin: 4px;
 }
 
 .session-status-cluster {

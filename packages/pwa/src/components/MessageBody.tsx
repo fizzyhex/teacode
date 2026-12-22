@@ -17,8 +17,9 @@ import { fileChipMenu, imageMenu, pillMenu, textMenu, userMessageMenu, type Link
 import { openFileView } from "../lib/viewer.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
 import {
-  activeSession,
+  activeSessionId,
   activeSubagentId,
+  activeSubagents,
   canChat,
   canDrive,
   isOwner,
@@ -674,7 +675,7 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
 type PartRenderer = (p: UserPart | Extract<PillPart, { kind: "pill" }> | UserSlot, key: number) => ComponentChild;
 
 function subagentsOf(sessionId: string) {
-  return activeSession.value?.id === sessionId ? activeSession.value.subagents : undefined;
+  return activeSessionId.value === sessionId ? activeSubagents.value : undefined;
 }
 
 /** How each chip of a sent message looks and what it does (the same in a plain message and a markdown one). */

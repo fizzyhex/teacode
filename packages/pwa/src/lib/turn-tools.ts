@@ -66,6 +66,33 @@ export function foldsAway(t: FoldToolInfo): boolean {
   return !(t.mediaPath?.trim() || t.imagePath?.trim());
 }
 
+/** Finds the first of `ended` whose span holds a time, without going through hundreds of turns for each tool. */
+function spanFinder(ended: readonly FoldTurnInfo[]): (at: string) => FoldTurnInfo | undefined {
+  const byStart = ended.map((turn, index) => ({ turn, index }));
+  byStart.sort((a, b) => (a.turn.startedAt < b.turn.startedAt ? -1 : a.turn.startedAt > b.turn.startedAt ? 1 : a.index - b.index));
+  // The latest end up to each: where it is before a time, no earlier turn holds that time.
+  const latestEnd: string[] = [];
+  for (const { turn } of byStart) {
+    const before = latestEnd[latestEnd.length - 1];
+    latestEnd.push(before !== undefined && before > turn.finishedAt! ? before : turn.finishedAt!);
+  }
+  return (at) => {
+    let lo = 0;
+    let hi = byStart.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (byStart[mid]!.turn.startedAt <= at) lo = mid + 1;
+      else hi = mid;
+    }
+    let found: (typeof byStart)[number] | undefined;
+    for (let i = lo - 1; i >= 0 && latestEnd[i]! >= at; i--) {
+      const s = byStart[i]!;
+      if (at <= s.turn.finishedAt! && (!found || s.index < found.index)) found = s;
+    }
+    return found?.turn;
+  };
+}
+
 /**
  * Folds the tool rows of every ended turn in `items` whose id `expanded`
  * doesn't accept. A tool belongs to the ended turn whose span holds its
@@ -92,11 +119,12 @@ export function planTurnTools(
   }
   const plan: TurnToolsPlan = { hidden: new Set(), turns: new Map(), turnOf: new Map() };
   for (const t of ended) plan.turns.set(t.id, { count: 0, expanded: expanded(t.id) });
+  const turnAt = spanFinder(ended);
   for (const it of items) {
     if (it.kind !== "tool") continue;
     const tool = it.data as FoldToolInfo;
     const at = tool.startedAt;
-    const turn = ended.find((t) => t.startedAt <= at && at <= t.finishedAt!);
+    const turn = turnAt(at);
     if (!turn || !foldsAway(tool) || keptParents.has(tool.id)) continue;
     const fold = plan.turns.get(turn.id)!;
     if (!(tool.parentToolId && toolIds.has(tool.parentToolId))) fold.count += 1;

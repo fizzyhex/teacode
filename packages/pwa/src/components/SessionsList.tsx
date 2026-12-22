@@ -1,3 +1,4 @@
+import type { VNode } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { sessionRowMenu } from "../lib/context-menus.ts";
 import { formatRelativeTime, sessionRowFolder } from "../lib/format.ts";
@@ -5,8 +6,11 @@ import { cancelLongPresses } from "../lib/long-press.ts";
 import { keepMenuOpen } from "../lib/pills.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
 import { deriveSessionStatus } from "../lib/session-status.ts";
+import type { SessionSummary } from "../lib/protocol.ts";
+import { KeptRows } from "../lib/kept-rows.ts";
+import { FIRST_SESSIONS, STEP_SESSIONS } from "../lib/session-rows.ts";
 import {
-  activeSession,
+  activeSessionId,
   canEditSession,
   createSession,
   deferredDeletes,
@@ -23,6 +27,7 @@ import {
   openDevicesSheet,
   openMcpSheet,
   openRunOnSheet,
+  openingSessionId,
   permissions,
   sessions,
   sessionsLoading,
@@ -39,6 +44,17 @@ import { SwipeRows } from "./swipe-rows.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { useDismiss } from "./useDismiss.ts";
 
+/** What a row shows besides the session itself. */
+interface RowState {
+  isSelected: boolean;
+  unread: boolean;
+  acknowledged: boolean;
+  editable: boolean;
+  isOpen: boolean;
+  isEditing: boolean;
+  ago: string;
+}
+
 export function SessionsList({ compact = false }: { compact?: boolean }) {
   const [query, setQuery] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<string | null>(null);
@@ -46,7 +62,8 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
   const filterRef = useRef<HTMLDivElement | null>(null);
   useDismiss(filterRef, filterOpen, () => setFilterOpen(false));
   const [forgetArmed, forgetTap] = useConfirmTap(signOut);
-  const currentId = activeSession.value?.id;
+  // The one asked for is marked at once, before its detail is here.
+  const currentId = openingSessionId.value ?? activeSessionId.value;
   const modelList = models.value;
   const permList = permissions.value;
 
@@ -110,7 +127,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         models: models.value,
         permissions: permissions.value,
         unread: isSessionUnread(s),
-        isSelected: s.id === activeSession.value?.id,
+        isSelected: s.id === activeSessionId.value,
         acknowledged: isSessionAcknowledged(s),
       });
       return {
@@ -167,6 +184,30 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         (s) => s.title.toLowerCase().includes(q) || (s.cwd ?? "").toLowerCase().includes(q),
       )
     : byDevice;
+
+  // Hundreds of sessions: a screenful at first, the rest in small steps right after.
+  const [drawn, setDrawn] = useState(FIRST_SESSIONS);
+  const waiting = filtered.length > drawn;
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setTimeout(() => setDrawn((n) => n + STEP_SESSIONS), 16);
+    return () => clearTimeout(t);
+  }, [waiting, drawn]);
+
+  const rows = useRef(new KeptRows<VNode>());
+  const row = (s: SessionSummary) => {
+    const isSelected = s.id === currentId;
+    const unread = isSessionUnread(s);
+    const acknowledged = isSessionAcknowledged(s);
+    const editable = canEditSession(s);
+    const isOpen = editable && openId === s.id;
+    const isEditing = editable && editingId === s.id;
+    const ago = formatRelativeTime(s.updatedAt);
+    // Everything a row shows. The same again: the row as it was, which Preact skips whole.
+    return rows.current.row(s.id, [s, isSelected, unread, acknowledged, editable, isOpen, isEditing, ago, modelList, permList], () =>
+      renderRow(s, { isSelected, unread, acknowledged, editable, isOpen, isEditing, ago }),
+    );
+  };
 
   return (
     <aside class={compact ? "sessions-pane sessions-pane-sidebar" : "sessions-pane"}>
@@ -299,146 +340,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                   )}
                 </li>
               )}
-              {filtered.map((s) => {
-                const isSelected = s.id === currentId;
-                const isOffline = Boolean(s.offline);
-                const cwdShort = sessionRowFolder(s);
-                const status = deriveSessionStatus(s, {
-                  models: modelList,
-                  permissions: permList,
-                  unread: isSessionUnread(s),
-                  isSelected,
-                  acknowledged: isSessionAcknowledged(s),
-                });
-                const editable = canEditSession(s);
-                const isOpen = editable && openId === s.id;
-                const isEditing = editable && editingId === s.id;
-                const title = s.title || "Untitled session";
-                const rowCls = [
-                  "session-row",
-                  editable ? "swipe-surface" : "",
-                  isSelected ? "session-row-active" : "",
-                  isOffline ? "session-row-offline" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ");
-                const row = isEditing ? (
-                  <div class={`${rowCls} session-row-editing`}>
-                    <div class="session-row-top">
-                      <RenameField
-                        initial={s.title}
-                        onDone={(next) => {
-                          setEditingId(null);
-                          if (next !== null) void renameSession(s.id, next);
-                        }}
-                      />
-                    </div>
-                    <div class="session-row-meta">
-                      <span class="session-cwd">
-                        {s.device ? <Icon name="link" class="icon-xs" /> : cwdShort && <Icon name="folder" class="icon-xs" />}
-                        <span>{cwdShort || "No folder"}</span>
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                    <button
-                      type="button"
-                      class={rowCls}
-                      aria-current={isSelected ? "page" : undefined}
-                      data-session-id={s.id}
-                      title={status.tooltip || undefined}
-                      onClick={() => {
-                        if (isOffline) {
-                          showToast("This device is offline");
-                          return;
-                        }
-                        navigateToHash(formatSessionHash(s.id));
-                      }}
-                    >
-                      <div class="session-row-top">
-                        <span class="session-row-title">{title}</span>
-                        <span class="session-row-time">
-                          {isOffline ? `offline · ${formatRelativeTime(s.updatedAt)}` : formatRelativeTime(s.updatedAt)}
-                        </span>
-                      </div>
-
-                      <div class="session-row-meta">
-                        <span class="session-cwd" title={s.device ? `On ${s.device.name}` : undefined}>
-                          {/* A session on a linked device shows the link glyph where the folder glyph goes. */}
-                          {s.device ? (
-                            <Icon name="link" class="icon-xs" />
-                          ) : (
-                            cwdShort && <Icon name="folder" class="icon-xs" />
-                          )}
-                          <span>{cwdShort || "No folder"}</span>
-                        </span>
-                        {!isOffline && <SessionStatusCluster status={status} />}
-                      </div>
-                    </button>
-                );
-                if (!editable) {
-                  return (
-                    <li key={s.id} class="session-list-item">
-                      {row}
-                    </li>
-                  );
-                }
-                return (
-                  <li
-                    key={s.id}
-                    class="session-list-item swipe-item"
-                    data-swipe-id={s.id}
-                    data-swipe-off={isEditing ? "" : undefined}
-                  >
-                    <div class="swipe-clip">
-                      {/* Behind the row; hidden from the keyboard and screen readers until open. */}
-                      <div class="swipe-actions" aria-hidden={isOpen ? undefined : "true"}>
-                        <button
-                          type="button"
-                          class="swipe-action swipe-action-rename"
-                          data-swipe-action="rename"
-                          tabIndex={isOpen ? 0 : -1}
-                          aria-label={`Rename ${title}`}
-                        >
-                          <span class="swipe-action-label">
-                            <Icon name="pencil-simple" class="swipe-action-icon" />
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          class="swipe-action swipe-action-delete"
-                          data-swipe-action="delete"
-                          tabIndex={isOpen ? 0 : -1}
-                          aria-label={`Delete ${title}`}
-                        >
-                          <span class="swipe-action-label">
-                            <Icon name="trash" class="swipe-action-icon" />
-                          </span>
-                        </button>
-                      </div>
-                      {row}
-                    </div>
-                    {!isEditing && (
-                      <button
-                        type="button"
-                        class="session-row-more"
-                        data-swipe-more=""
-                        aria-label={`Actions for ${title}`}
-                        aria-expanded={isOpen}
-                        title="Rename or delete"
-                        onClick={(e) => {
-                          const li = (e.currentTarget as HTMLElement).closest<HTMLElement>("li");
-                          if (!li) return;
-                          if (!isOpen) focusActionsRef.current = s.id;
-                          swipeRef.current?.toggle(li);
-                        }}
-                      >
-                        <Icon name="dots-three" class="icon-sm" />
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
+              {(waiting ? filtered.slice(0, drawn) : filtered).map(row)}
             </ul>
             {!q && filtered.length === 0 && (
               <div class="empty-state">
@@ -461,6 +363,146 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
       </footer>
     </aside>
   );
+
+  function renderRow(
+    s: SessionSummary,
+    { isSelected, unread, acknowledged, editable, isOpen, isEditing, ago }: RowState,
+  ): VNode {
+    const isOffline = Boolean(s.offline);
+    const cwdShort = sessionRowFolder(s);
+    const status = deriveSessionStatus(s, {
+      models: modelList,
+      permissions: permList,
+      unread,
+      isSelected,
+      acknowledged,
+    });
+    const title = s.title || "Untitled session";
+    const rowCls = [
+      "session-row",
+      editable ? "swipe-surface" : "",
+      isSelected ? "session-row-active" : "",
+      isOffline ? "session-row-offline" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const row = isEditing ? (
+      <div class={`${rowCls} session-row-editing`}>
+        <div class="session-row-top">
+          <RenameField
+            initial={s.title}
+            onDone={(next) => {
+              setEditingId(null);
+              if (next !== null) void renameSession(s.id, next);
+            }}
+          />
+        </div>
+        <div class="session-row-meta">
+          <span class="session-cwd">
+            {s.device ? <Icon name="link" class="icon-xs" /> : cwdShort && <Icon name="folder" class="icon-xs" />}
+            <span>{cwdShort || "No folder"}</span>
+          </span>
+        </div>
+      </div>
+    ) : (
+        <button
+          type="button"
+          class={rowCls}
+          aria-current={isSelected ? "page" : undefined}
+          data-session-id={s.id}
+          title={status.tooltip || undefined}
+          onClick={() => {
+            if (isOffline) {
+              showToast("This device is offline");
+              return;
+            }
+            navigateToHash(formatSessionHash(s.id));
+          }}
+        >
+          <div class="session-row-top">
+            <span class="session-row-title">{title}</span>
+            <span class="session-row-time">
+              {isOffline ? `offline · ${ago}` : ago}
+            </span>
+          </div>
+
+          <div class="session-row-meta">
+            <span class="session-cwd" title={s.device ? `On ${s.device.name}` : undefined}>
+              {/* A session on a linked device shows the link glyph where the folder glyph goes. */}
+              {s.device ? (
+                <Icon name="link" class="icon-xs" />
+              ) : (
+                cwdShort && <Icon name="folder" class="icon-xs" />
+              )}
+              <span>{cwdShort || "No folder"}</span>
+            </span>
+            {!isOffline && <SessionStatusCluster status={status} />}
+          </div>
+        </button>
+    );
+    if (!editable) {
+      return (
+        <li key={s.id} class="session-list-item">
+          {row}
+        </li>
+      );
+    }
+    return (
+      <li
+        key={s.id}
+        class="session-list-item swipe-item"
+        data-swipe-id={s.id}
+        data-swipe-off={isEditing ? "" : undefined}
+      >
+        <div class="swipe-clip">
+          {/* Behind the row; hidden from the keyboard and screen readers until open. */}
+          <div class="swipe-actions" aria-hidden={isOpen ? undefined : "true"}>
+            <button
+              type="button"
+              class="swipe-action swipe-action-rename"
+              data-swipe-action="rename"
+              tabIndex={isOpen ? 0 : -1}
+              aria-label={`Rename ${title}`}
+            >
+              <span class="swipe-action-label">
+                <Icon name="pencil-simple" class="swipe-action-icon" />
+              </span>
+            </button>
+            <button
+              type="button"
+              class="swipe-action swipe-action-delete"
+              data-swipe-action="delete"
+              tabIndex={isOpen ? 0 : -1}
+              aria-label={`Delete ${title}`}
+            >
+              <span class="swipe-action-label">
+                <Icon name="trash" class="swipe-action-icon" />
+              </span>
+            </button>
+          </div>
+          {row}
+        </div>
+        {!isEditing && (
+          <button
+            type="button"
+            class="session-row-more"
+            data-swipe-more=""
+            aria-label={`Actions for ${title}`}
+            aria-expanded={isOpen}
+            title="Rename or delete"
+            onClick={(e) => {
+              const li = (e.currentTarget as HTMLElement).closest<HTMLElement>("li");
+              if (!li) return;
+              if (!isOpen) focusActionsRef.current = s.id;
+              swipeRef.current?.toggle(li);
+            }}
+          >
+            <Icon name="dots-three" class="icon-sm" />
+          </button>
+        )}
+      </li>
+    );
+  }
 }
 
 /**

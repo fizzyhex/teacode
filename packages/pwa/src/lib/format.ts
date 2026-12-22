@@ -40,6 +40,13 @@ export function formatClockTime(iso: string): string {
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+/** Made once: `toLocaleDateString` builds a formatter on every call, which a list of hundreds of sessions feels. */
+let dayFormat: Intl.DateTimeFormat | null = null;
+function dayOf(ts: number): string {
+  dayFormat ??= new Intl.DateTimeFormat([], { month: "short", day: "numeric" });
+  return dayFormat.format(ts);
+}
+
 export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
   const ts = new Date(iso).getTime();
   if (Number.isNaN(ts)) return "";
@@ -51,7 +58,7 @@ export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.round(diffHr / 24);
   if (diffDay < 7) return `${diffDay}d ago`;
-  return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });
+  return dayOf(ts);
 }
 
 export function formatScheduleTrigger(

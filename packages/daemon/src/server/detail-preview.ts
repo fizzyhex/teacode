@@ -34,7 +34,10 @@ function previewTool(tool: ToolRunInfo): ToolRunInfo {
       cut = true;
     }
     if (lines.some((l) => l.length > PREVIEW_LINE_CHARS)) cut = true;
-    if (cut) next.diff = lines.map((l) => head(l, PREVIEW_LINE_CHARS)).join("\n");
+    if (cut) {
+      next.diff = lines.map((l) => head(l, PREVIEW_LINE_CHARS)).join("\n");
+      next.diffCut = true;
+    }
   }
   if (command && command.length > PREVIEW_COMMAND_CHARS) {
     next.command = head(command, PREVIEW_COMMAND_CHARS);
@@ -47,7 +50,7 @@ function previewTool(tool: ToolRunInfo): ToolRunInfo {
 /**
  * `detail` with long diffs and commands cut to what tool cards draw: a long
  * session with subagents goes from ~20 MB (over some websocket clients' frame
- * limit) to a few. `tool.command` has the whole command, for copying.
+ * limit) to a few. `tool.command` has the whole command, for copying, and the whole diff.
  */
 export function previewDetail(detail: SessionDetail): SessionDetail {
   return {

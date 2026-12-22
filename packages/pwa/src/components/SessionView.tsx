@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { subagentTabMenu, transcriptMenu } from "../lib/context-menus.ts";
 import { followSuspended, lineHoldActive, resumeFollow } from "../lib/line-hold.ts";
 import { isHome } from "../lib/empty-session.ts";
 import { navigateToHash } from "../lib/routing.ts";
+import { placeKey, readingPlace } from "../lib/transcript-window.ts";
 import {
   activeSession,
   activeSubagentId,
@@ -50,11 +51,23 @@ export function SessionView() {
     asks.length +
     sections.reduce((acc, s) => acc + s.content.length, 0);
 
-  // A new session or subagent view follows the bottom again.
-  useEffect(() => resumeFollow(), [subId, session?.id]);
+  const atBottomRef = useRef(atBottom);
+  atBottomRef.current = atBottom;
+
+  // Another session or subagent opens at its end, following it, or where the reader left it.
+  const view = session ? placeKey(session.id, subId) : null;
+  useLayoutEffect(() => {
+    resumeFollow();
+    const el = scrollRef.current;
+    if (!el || !view) return;
+    const place = readingPlace(view);
+    el.scrollTop = place ? place.scrollTop : el.scrollHeight;
+    atBottomRef.current = !place;
+    setAtBottom(!place);
+  }, [view]);
 
   useEffect(() => {
-    if (!atBottom || lineHoldActive() || followSuspended()) return;
+    if (!atBottomRef.current || lineHoldActive() || followSuspended()) return;
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
@@ -63,8 +76,6 @@ export function SessionView() {
 
   // Stay pinned to the latest message when the transcript grows or the pane
   // resizes without new content (pictures and code loading, rotation, the keyboard).
-  const atBottomRef = useRef(atBottom);
-  atBottomRef.current = atBottom;
   const hasSession = Boolean(session);
   useEffect(() => {
     const el = scrollRef.current;
@@ -223,6 +234,7 @@ export function SessionView() {
       <div class="transcript-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div class="transcript-inner">
           <Transcript
+            key={view}
             sessionId={session.id}
             home={home}
             messages={messages}

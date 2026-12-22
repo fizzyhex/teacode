@@ -1767,7 +1767,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "tool.command": {
         const detail = await this.engine.getSession(params.sessionId as string);
         const tools = detail ? [...detail.tools, ...detail.subagents.flatMap((s) => s.tools)] : [];
-        return { command: tools.find((t) => t.id === params.toolId)?.command ?? null };
+        const tool = tools.find((t) => t.id === params.toolId);
+        return { command: tool?.command ?? null, ...(params.diff ? { diff: tool?.diff ?? null } : {}) };
       }
       case "section.pin":
         await this.engine.pinSection(params.sessionId as string, params.sectionPath as string);

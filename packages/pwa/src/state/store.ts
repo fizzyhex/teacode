@@ -17,6 +17,9 @@ import { isEmptySession } from "../lib/empty-session.ts";
 import { endpointEntries, renameEndpoint, withoutEndpoint } from "../lib/endpoints.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
+import { SessionCache, emptyDetail, keepSame, withSummary } from "../lib/session-cache.ts";
+import { clearToolTexts } from "../lib/tool-text.ts";
+import { clearReadingPlaces } from "../lib/transcript-window.ts";
 import {
   DEMO_ACTIVE_SESSION,
   DEMO_IDENTITY,
@@ -61,6 +64,7 @@ import type {
   ScheduleTrigger,
   SessionDetail,
   SessionSummary,
+  SubagentDetail,
 } from "../lib/protocol.ts";
 import {
   disableWebPush,
@@ -174,6 +178,15 @@ export const guestEnded = signal<{ title: string; reason: string | null; rejoinT
 export const sessions = signal<SessionSummary[]>([]);
 export const sessionsLoading = signal<boolean>(false);
 export const activeSession = signal<SessionDetail | null>(null);
+/**
+ * The open session's id. Its detail changes with every word an agent writes;
+ * whatever only needs to know which session it is (the whole list) reads this.
+ */
+export const activeSessionId = computed<string | null>(() => activeSession.value?.id ?? null);
+/** The open session's subagents: what a message needs to name one, without following every word written. */
+export const activeSubagents = computed<SubagentDetail[] | undefined>(() => activeSession.value?.subagents);
+/** The session asked for while its detail is on its way: the list marks it at once. */
+export const openingSessionId = signal<string | null>(null);
 export const sessionLoading = signal<boolean>(false);
 export const activeSubagentId = signal<string | null>(null);
 export const sessionViewedAt = signal<Record<string, string>>(
@@ -201,7 +214,7 @@ export function markSessionViewed(sessionId: string, timestamp?: string): void {
 }
 
 export function isSessionUnread(summary: SessionSummary): boolean {
-  if (activeSession.value?.id === summary.id) return false;
+  if (activeSessionId.value === summary.id) return false;
   if (unreadSessionIds.value[summary.id]) return true;
   const viewed = sessionViewedAt.value[summary.id];
   return Boolean(viewed && summary.updatedAt > viewed);
@@ -209,7 +222,7 @@ export function isSessionUnread(summary: SessionSummary): boolean {
 
 /** The user has had the session open since its last update (so has seen its error). */
 export function isSessionAcknowledged(summary: SessionSummary): boolean {
-  if (activeSession.value?.id === summary.id) return true;
+  if (activeSessionId.value === summary.id) return true;
   if (unreadSessionIds.value[summary.id]) return false;
   const viewed = sessionViewedAt.value[summary.id];
   return Boolean(viewed && viewed >= summary.updatedAt);
@@ -236,9 +249,22 @@ const createdHere = new Set<string>();
 const composerContent = new Map<string, boolean>();
 /** The session the user is in, from the moment it is asked for (its detail may still be loading). */
 let openedSessionId: string | null = null;
+/** Sessions the user was just in, shown at once on the way back. */
+const sessionCache = new SessionCache();
 /** Empty sessions being deleted: kept out of the list until the daemon has them gone. */
 const pendingDeletes = new Set<string>();
 let subscribedSessionId: string | null = null;
+/** How long the session being left stays on screen while the next one loads, before "Loading session…". */
+const LEAVE_AFTER_MS = 250;
+
+/** Drop everything kept about sessions on this page (signing out, access gone). */
+function forgetSessions(): void {
+  sessionCache.clear();
+  clearReadingPlaces();
+  clearToolTexts();
+  openedSessionId = null;
+  openingSessionId.value = null;
+}
 let connectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 let probingReachability = false;
 let networkListenersBound = false;
@@ -440,6 +466,7 @@ export const rpc = new DaemonRpcClient({
   },
   onAuthFailure(reason: string) {
     clearConnectGraceTimer();
+    forgetSessions();
     // A guest whose link stopped working lands on the "invite has ended" card, not on pairing.
     const guest = storedAuth.value?.mode === "guest" && route.value.kind !== "invite";
     if (guest) {
@@ -491,11 +518,13 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   void loadPeers();
   void loadSettings();
   void loadTips();
-  await loadSessions();
+  const listed = loadSessions();
+  // A session opened by its link (a notification) doesn't wait for the list, which linked devices may hold up.
   const r = route.value;
   if (r.kind === "session") {
     await openSession(r.sessionId);
   }
+  await listed;
 }
 
 /**
@@ -506,8 +535,11 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
 function onSessionDeleted(id: string): void {
   // A share-link guest's access ends with its session; access.revoked says so.
   if (principal.value?.kind === "guest") return;
-  const wasOpen = openedSessionId === id || activeSession.value?.id === id;
+  // On screen, but the user has already asked for another: that one is still coming, so stay with it.
+  const leaving = openedSessionId !== null && openedSessionId !== id;
+  const wasOpen = openedSessionId === id || (!leaving && activeSession.value?.id === id);
   createdHere.delete(id);
+  sessionCache.drop(id);
   composerContent.delete(id);
   drafts.clear(id);
   if (unreadSessionIds.value[id]) {
@@ -538,6 +570,7 @@ function onSessionDeleted(id: string): void {
   if (!wasOpen) return;
   // Go home, replacing the entry so Back doesn't return to a session that is gone.
   closeActiveSession();
+  sessionCache.drop(id);
   navigateToHash("#", true);
   route.value = { kind: "home" };
   showToast("That session was deleted.");
@@ -567,6 +600,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
     clearMediaCache();
     clearSessionFileCache();
     clearInstallHandoff();
+    forgetSessions();
     batch(() => {
       if (wasGuest) guestEnded.value = { title, reason: msg, rejoinToken: null };
       storedAuth.value = null;
@@ -939,7 +973,7 @@ export function signOut(): void {
   clearSessionFileCache();
   clearInstallHandoff();
   subscribedSessionId = null;
-  openedSessionId = null;
+  forgetSessions();
   resetSubagentTabs();
   batch(() => {
     guestEnded.value = leaving;
@@ -973,7 +1007,7 @@ export async function loadSessions(query?: string): Promise<void> {
       "session.list",
       query ? { query, includePeers: true } : { includePeers: true },
     );
-    sessions.value = Array.isArray(list) ? list.filter((s) => !pendingDeletes.has(s.id)) : [];
+    sessions.value = Array.isArray(list) ? keepSame(sessions.value, list.filter((s) => !pendingDeletes.has(s.id))) : [];
   } catch (err) {
     showToast(err instanceof Error ? err.message : "Could not load sessions.");
   } finally {
@@ -1001,6 +1035,8 @@ export async function createSession(opts?: string | { title?: string; cwd?: stri
     const created = await rpc.call<SessionSummary>("session.create", params);
     if (created?.id) {
       createdHere.add(created.id);
+      // Nothing is in it yet: it opens without waiting for the daemon to say so.
+      sessionCache.put(emptyDetail(created));
       navigateToHash(formatSessionHash(created.id));
     }
   } catch (err) {
@@ -1036,6 +1072,7 @@ export function deleteSessionWithUndo(id: string): void {
   flushDeferredDeletes();
   bindFlushOnHide();
   pendingDeletes.add(id);
+  sessionCache.drop(id);
   deferredDeletes.value = new Set([...deferredDeletes.value, id]);
   if (openedSessionId === id || activeSession.value?.id === id) {
     // Never discarded as empty on the way out: this delete is the one that goes.
@@ -1862,12 +1899,19 @@ function discardIfEmpty(id: string): void {
   createdHere.delete(id);
   composerContent.delete(id);
   drafts.clear(id);
+  sessionCache.drop(id);
   pendingDeletes.add(id);
   sessions.value = sessions.value.filter((s) => s.id !== id);
   rpc
     .call("session.delete", { id })
     .catch(() => {})
     .finally(() => pendingDeletes.delete(id));
+}
+
+/** Keep the session being left, as it is on screen now. */
+function keepLeft(nextId: string | null): void {
+  const left = activeSession.value;
+  if (left && left.id !== nextId && !pendingDeletes.has(left.id)) sessionCache.put(left);
 }
 
 export async function openSession(sessionId: string): Promise<void> {
@@ -1877,22 +1921,42 @@ export async function openSession(sessionId: string): Promise<void> {
   }
   if (openedSessionId && openedSessionId !== sessionId) discardIfEmpty(openedSessionId);
   openedSessionId = sessionId;
+  keepLeft(sessionId);
 
-  sessionLoading.value = true;
-  activeSubagentId.value = null;
+  // Seen recently: as it was then, with what the list knows of it now, until the fresh detail lands.
+  const kept = activeSession.value?.id === sessionId ? null : sessionCache.get(sessionId);
+  batch(() => {
+    sessionLoading.value = true;
+    openingSessionId.value = sessionId;
+    activeSubagentId.value = null;
+    if (!kept) return;
+    activeSession.value = withSummary(kept, sessions.value.find((s) => s.id === sessionId));
+    contextUsage.value = null;
+    compactionInProgress.value = null;
+    macros.value = [];
+  });
   if (isDemoMesh()) {
     const demo = demoSessionDetail(sessionId);
-    if (demo) {
-      activeSession.value = demo;
-      markSessionViewed(sessionId, demo.updatedAt);
-    }
-    sessionLoading.value = false;
+    batch(() => {
+      if (demo) activeSession.value = demo;
+      sessionLoading.value = false;
+      openingSessionId.value = null;
+    });
+    if (demo) markSessionViewed(sessionId, demo.updatedAt);
     return;
   }
+  // The user may have moved on while the daemon answered: the last one asked for wins.
+  const current = () => openedSessionId === sessionId;
+  // The one being left doesn't stay under the new one's name for long.
+  const leave = setTimeout(() => {
+    if (current() && activeSession.value && activeSession.value.id !== sessionId) activeSession.value = null;
+  }, LEAVE_AFTER_MS);
   try {
-    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
+    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId, previews: true });
+    if (!current()) return;
     batch(() => {
       activeSession.value = detail;
+      openingSessionId.value = null;
       contextUsage.value = null;
       compactionInProgress.value = null;
     });
@@ -1903,17 +1967,28 @@ export async function openSession(sessionId: string): Promise<void> {
     // drop cards that may have been answered while we weren't listening.
     permissions.value = permissions.value.filter((p) => p.sessionId !== sessionId);
     await rpc.call("session.subscribe", { id: sessionId });
-    subscribedSessionId = sessionId;
+    if (current()) subscribedSessionId = sessionId;
+    else if (subscribedSessionId !== sessionId) rpc.call("session.unsubscribe", { id: sessionId }).catch(() => {});
   } catch (err) {
-    showToast(err instanceof Error ? err.message : "Could not open session.");
+    if (!current()) return;
+    const why = err instanceof Error ? err.message : "Could not open session.";
+    // What is on screen came from before: say so, rather than let it pass for current.
+    showToast(kept && activeSession.value?.id === sessionId ? `Could not refresh this session, so it may be out of date. ${why}` : why);
   } finally {
-    sessionLoading.value = false;
+    clearTimeout(leave);
+    if (current()) {
+      sessionLoading.value = false;
+      openingSessionId.value = null;
+    }
   }
 }
 
 export function closeActiveSession(): void {
   if (openedSessionId) discardIfEmpty(openedSessionId);
+  keepLeft(null);
   openedSessionId = null;
+  openingSessionId.value = null;
+  sessionLoading.value = false;
   if (subscribedSessionId) {
     rpc.call("session.unsubscribe", { id: subscribedSessionId }).catch(() => {});
     subscribedSessionId = null;

@@ -19,6 +19,7 @@ import {
 } from "../lib/running-tasks.ts";
 import { activeSession, activeSubagentId, canChat, canDrive, rpc, showToast } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { drawTranscriptItem } from "./Transcript.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { useDismiss } from "./useDismiss.ts";
 
@@ -61,10 +62,17 @@ async function stopNode(node: TaskNode): Promise<void> {
 }
 
 /** Once the tab has rendered: bring an element of its transcript into view. */
-function reveal(id: string, then?: (el: HTMLElement) => void): void {
+function reveal(id: string, then?: (el: HTMLElement) => void, retry = true): void {
   setTimeout(() => {
     const el = document.getElementById(id);
-    if (!el) return;
+    if (!el) {
+      // Further back than the transcript is drawn: draw from there, then look once more.
+      if (retry) {
+        drawTranscriptItem(id.replace(/^(?:tool|ask)-/, ""));
+        reveal(id, then, false);
+      }
+      return;
+    }
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     then?.(el);
   }, 60);
