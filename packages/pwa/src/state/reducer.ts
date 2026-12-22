@@ -75,6 +75,13 @@ export function trackStreamingSections(writing: ReadonlySet<string>, event: Daem
   }
 }
 
+/** The replies still being written once `detail` is shown: of its session, the ones it says are. */
+export function streamingAfter(writing: ReadonlySet<string>, detail: SessionDetail): ReadonlySet<string> {
+  const others = [...writing].filter((k) => !k.startsWith(`${detail.id}/`));
+  const open = [detail, ...detail.subagents].flatMap((d) => d.sections.filter((s) => s.streaming).map((s) => `${detail.id}/${s.id}`));
+  return new Set([...others, ...open]);
+}
+
 function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
   if (idx === -1) return [...list, item];

@@ -2,7 +2,7 @@
 // transcript's in-progress divider) for the open session.
 import { batch, signal } from "@preact/signals";
 import type { CompactionInfo, ContextUsage, DaemonEvent, SessionDetail } from "../lib/protocol.ts";
-import { activeSession, activeSubagentId, rpc, showToast } from "./store.ts";
+import { activeSession, activeSubagentId, fetchSession, rpc, showSession, showToast } from "./store.ts";
 
 export { clearKeepArg, formatTokens, ringTone } from "../lib/context-usage.ts";
 
@@ -45,10 +45,10 @@ export function applyContextEvent(event: DaemonEvent): void {
  */
 async function reloadClearedSession(sessionId: string, subagentId?: string): Promise<void> {
   try {
-    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId, previews: true });
+    const detail = await fetchSession(sessionId);
     if (activeSession.value?.id !== sessionId) return;
     batch(() => {
-      activeSession.value = detail;
+      showSession(detail);
       const sub = activeSubagentId.value;
       if (!subagentId && sub && !detail.subagents.some((s) => s.id === sub)) activeSubagentId.value = null;
     });

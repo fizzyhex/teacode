@@ -94,7 +94,7 @@ import {
   saveStoredAuth,
   type StoredAuth,
 } from "../lib/storage.ts";
-import { applyDaemonEvent, trackStreamingSections, turnKey, type StreamingThinking } from "./reducer.ts";
+import { applyDaemonEvent, streamingAfter, trackStreamingSections, turnKey, type StreamingThinking } from "./reducer.ts";
 import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage } from "./context.ts";
 import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
 import { applyApprovalsEvent, approvalsSheetOpen } from "./approvals.ts";
@@ -584,6 +584,8 @@ function handleDaemonEvent(event: DaemonEvent): void {
     onSessionDeleted(event.sessionId);
     return;
   }
+  // The detail being fetched has these words in it; what is shown until then may have missed some before them.
+  if (event.type === "section.delta" && event.sessionId === openingSessionId.value) return;
   // Slash catalogs and prompt suggestions (state/composer.ts).
   if (applyComposerEvent(event)) return;
   if (applyApprovalsEvent(event)) return;
@@ -1914,6 +1916,19 @@ function keepLeft(nextId: string | null): void {
   if (left && left.id !== nextId && !pendingDeletes.has(left.id)) sessionCache.put(left);
 }
 
+/** A session as it is now, with what its replies being written say so far. */
+export async function fetchSession(sessionId: string): Promise<SessionDetail> {
+  return rpc.call<SessionDetail>("session.get", { id: sessionId, previews: true, openReplies: true });
+}
+
+/** Show a detail just fetched; the replies it holds half-written are the ones being written. */
+export function showSession(detail: SessionDetail): void {
+  batch(() => {
+    activeSession.value = detail;
+    streamingSections.value = streamingAfter(streamingSections.value, detail);
+  });
+}
+
 export async function openSession(sessionId: string): Promise<void> {
   if (subscribedSessionId && subscribedSessionId !== sessionId) {
     rpc.call("session.unsubscribe", { id: subscribedSessionId }).catch(() => {});
@@ -1952,10 +1967,14 @@ export async function openSession(sessionId: string): Promise<void> {
     if (current() && activeSession.value && activeSession.value.id !== sessionId) activeSession.value = null;
   }, LEAVE_AFTER_MS);
   try {
-    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId, previews: true });
+    // Asked for first, so nothing said after the detail was put together is missed.
+    subscribedSessionId = sessionId;
+    const subscribed = rpc.call("session.subscribe", { id: sessionId });
+    subscribed.catch(() => {});
+    const detail = await fetchSession(sessionId);
     if (!current()) return;
     batch(() => {
-      activeSession.value = detail;
+      showSession(detail);
       openingSessionId.value = null;
       contextUsage.value = null;
       compactionInProgress.value = null;
@@ -1963,12 +1982,10 @@ export async function openSession(sessionId: string): Promise<void> {
     void loadContextUsage(sessionId);
     markSessionViewed(sessionId, detail.updatedAt);
     if (canChat.value) void loadMacros(sessionId);
-    // Subscribing replays every approval still waiting in this session, so
-    // drop cards that may have been answered while we weren't listening.
+    // Every approval still waiting in this session is sent again right after its
+    // detail, so drop cards that may have been answered while we weren't listening.
     permissions.value = permissions.value.filter((p) => p.sessionId !== sessionId);
-    await rpc.call("session.subscribe", { id: sessionId });
-    if (current()) subscribedSessionId = sessionId;
-    else if (subscribedSessionId !== sessionId) rpc.call("session.unsubscribe", { id: sessionId }).catch(() => {});
+    await subscribed;
   } catch (err) {
     if (!current()) return;
     const why = err instanceof Error ? err.message : "Could not open session.";

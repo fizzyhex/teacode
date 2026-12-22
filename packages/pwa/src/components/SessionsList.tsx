@@ -34,6 +34,7 @@ import {
   showToast,
   signOut,
 } from "../state/store.ts";
+import { minute } from "../state/theme.ts";
 import { ConnectionCup } from "./ConnectionCup.tsx";
 import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
@@ -194,6 +195,8 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
     return () => clearTimeout(t);
   }, [waiting, drawn]);
 
+  // "5m ago" moves on by itself: each minute the rows whose time reads differently are drawn again.
+  void minute.value;
   const rows = useRef(new KeptRows<VNode>());
   const row = (s: SessionSummary) => {
     const isSelected = s.id === currentId;

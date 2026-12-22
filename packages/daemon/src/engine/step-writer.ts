@@ -94,7 +94,7 @@ export class StepWriter {
       this.open = { target, text: "", createdAt: new Date().toISOString() };
     }
     this.open.text += delta;
-    this.deps.openSections.update(this.open.target, this.open.text);
+    this.deps.openSections.update({ ...this.open, author: this.deps.author });
     this.deps.emit({
       type: "section.delta",
       sessionId,

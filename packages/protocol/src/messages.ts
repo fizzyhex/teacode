@@ -550,6 +550,8 @@ export const ChatSectionSchema = z.object({
   subagentId: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
+  /** Still being written: `content` is what there is so far (`session.get` with `openReplies` only). */
+  streaming: z.boolean().optional(),
 });
 export type ChatSection = z.infer<typeof ChatSectionSchema>;
 
@@ -2249,6 +2251,8 @@ export const RpcMethods = {
     id: SessionRefSchema,
     /** Cut long tool diffs and commands to what a tool card draws (see `ToolRunInfo.diffLines`, `commandCut`). */
     previews: z.boolean().optional(),
+    /** Also give the replies being written now, as far as they are (`ChatSection.streaming`): the `section.delta`s that follow continue them. */
+    openReplies: z.boolean().optional(),
   }),
   "session.delete": z.object({
     id: SessionRefSchema,

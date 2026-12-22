@@ -36,6 +36,7 @@ import {
   type ReviewerConfig,
   type RpcMethodName,
   type RpcResponse,
+  type SessionDetail,
   type ScheduleTrigger,
   type SessionAgentSummary,
   appIconId,
@@ -1285,6 +1286,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       await this.requireAuthorship(ws, method, params, decision.ownItemsOnly);
       const result = await this.dispatchRpc(ws, method, params);
+      // Words written since the detail was put together were sent before it: they belong in it.
+      if (method === "session.get" && params.openReplies && result) this.engine.liveReplies.addTo(result as SessionDetail);
       this.send(ws, { jsonrpc: "2.0", id: req.id, result } satisfies RpcResponse);
       if (method === "session.subscribe" || method === "session.get") {
         this.replayPendingPermissions(ws, params.id as string);
@@ -1704,7 +1707,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         return params.includePeers ? [...list, ...(await this.mesh.listPeerSessions(params.query as string | undefined))] : list;
       }
       case "session.get": {
-        const detail = await this.engine.getSession(params.id as string);
+        const detail = await this.engine.getSession(params.id as string, { openReplies: params.openReplies as boolean | undefined });
         if (!detail) return detail;
         const shown = params.previews ? previewDetail(detail) : detail;
         return isGuest ? guestSessionView(shown) : shown;

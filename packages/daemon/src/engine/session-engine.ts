@@ -152,7 +152,7 @@ import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { maxTurnSteps, stepLimitMarker } from "./turn-steps.ts";
 import { TurnPerfMeter } from "./turn-perf.ts";
-import { OpenSections } from "./open-sections.ts";
+import { LiveReplies, OpenSections, sectionsOf } from "./open-sections.ts";
 import { StepWriter, type ExternalToolRun } from "./step-writer.ts";
 import { labelStepReplies } from "../storage/step-replies.ts";
 import { displayNameForModelId } from "../models/openai-compat.ts";
@@ -505,6 +505,8 @@ export class SessionEngine {
   private readonly vendorCarried = new Map<string, { sessionId: string; subagentId?: string; sessionKey: string; run: ExternalToolRun }>();
   /** Vendor agents' own subagents, by the vendor's id for them. */
   private readonly vendorAgents = new Map<string, VendorAgentState>();
+  /** Replies being written now, for a client that opens a session mid-reply (see getSession). */
+  readonly liveReplies = new LiveReplies();
   /** Vendor events are handled one at a time, in the order they came. */
   private vendorEventChain: Promise<void> = Promise.resolve();
   /** `tc switch --background`: models to answer the latest message too, in order, by session. */
@@ -2007,7 +2009,35 @@ export class SessionEngine {
     });
   }
 
-  async getSession(id: string): Promise<SessionDetail | null> {
+  /**
+   * A session as it is on disk and in memory. `openReplies` adds the replies
+   * being written right now, for a client that appends the `section.delta`s
+   * that follow to them (the desktop doesn't: it draws a reply it finds here
+   * as finished). Others get replies once they have landed.
+   */
+  async getSession(id: string, opts: { openReplies?: boolean } = {}): Promise<SessionDetail | null> {
+    // A reply that lands while the files are read may be missing from both what was read and what is still open.
+    const landed: ChatSection[] = [];
+    const off = this.onEvent((e) => {
+      if (e.type === "section.updated" && e.sessionId === id) landed.push(e.section);
+    });
+    try {
+      const detail = await this.readSession(id);
+      if (!detail) return null;
+      for (const section of landed) {
+        const sections = sectionsOf(detail, section.subagentId);
+        const there = sections?.find((s) => s.id === section.id);
+        if (there) there.content = section.content;
+        else sections?.push(section);
+      }
+      if (opts.openReplies) this.liveReplies.addTo(detail);
+      return detail;
+    } finally {
+      off();
+    }
+  }
+
+  private async readSession(id: string): Promise<SessionDetail | null> {
     this.watcher.watchSession(id);
     const detail = await this.store.getSessionDetail(
       id,
@@ -4401,11 +4431,11 @@ export class SessionEngine {
     let lastStepRanTools = false;
     let unseenUrlNudged = false;
     let wrapUpNudged = false;
-    /** Replies streamed but not yet written; the turn's end writes what is left. */
-    const openSections = new OpenSections();
     const replyAuthor = sectionAuthorOf(resolved);
     /** Speeds, tokens and tool calls for the model profile's Performance section. */
     const perfMeter = new TurnPerfMeter({ measureSpeed: !nativeAgent });
+    /** Replies streamed but not yet written; the turn's end writes what is left. */
+    const openSections = this.liveReplies.begin(sessionId, opts.subagentId);
 
     try {
       for (let iter = 0; ; iter++) {
@@ -4513,6 +4543,7 @@ export class SessionEngine {
             preallocated: { id: string; path: string; displayPath: string };
             rawArgs: string;
             emittedLen: number;
+            createdAt: string;
           }
         >();
 
@@ -4582,7 +4613,7 @@ export class SessionEngine {
                 sessionId,
                 opts.subagentId,
               );
-              liveWriteState.set(chunk.id, { preallocated, rawArgs: "", emittedLen: 0 });
+              liveWriteState.set(chunk.id, { preallocated, rawArgs: "", emittedLen: 0, createdAt: new Date().toISOString() });
             }
           } else if (chunk.type === "tool_call_delta") {
             const state = liveWriteState.get(chunk.id);
@@ -4592,7 +4623,7 @@ export class SessionEngine {
               if (parsed && typeof parsed.content === "string" && parsed.content.length > state.emittedLen) {
                 const delta = parsed.content.slice(state.emittedLen);
                 state.emittedLen = parsed.content.length;
-                openSections.update(state.preallocated, parsed.content);
+                openSections.update({ target: state.preallocated, text: parsed.content, author: replyAuthor, createdAt: state.createdAt });
                 this.emit({
                   type: "section.delta",
                   sessionId,
@@ -4601,6 +4632,7 @@ export class SessionEngine {
                   delta,
                   author: replyAuthor,
                   subagentId: opts.subagentId,
+                  createdAt: state.createdAt,
                 });
               }
             }
@@ -5020,12 +5052,7 @@ export class SessionEngine {
       this.turnTools.delete(turnKey);
       this.stepWriters.delete(turnKey);
       // A reply cut off by a stop or an error keeps what was already shown.
-      for (const { target, text } of openSections.take()) {
-        const section = await this.store
-          .writeSection(sessionId, text, { author: replyAuthor, subagentId: opts.subagentId, preallocated: target })
-          .catch(() => null);
-        if (section) this.emit({ type: "section.updated", sessionId, section });
-      }
+      await this.settleReplies(sessionId, openSections);
       // Interrupted to deliver a message: not a stop, and not an error either.
       const interrupted = this.interrupting.delete(turnKey);
       if (interrupted) turnError = undefined;
@@ -5758,7 +5785,7 @@ export class SessionEngine {
       this.activeSubagents.set(sessionId, subs);
     }
     subs.add(subagentId);
-    const openSections = new OpenSections();
+    const openSections = this.liveReplies.begin(sessionId, subagentId);
     const agent: VendorAgentState = {
       agentId: event.agentId,
       sessionId,
@@ -5833,6 +5860,15 @@ export class SessionEngine {
     void this.emitSessionUpdated(agent.sessionId);
   }
 
+  /** A turn ended: replies it left open are written as far as they got, and nothing of it is live any more. */
+  private async settleReplies(sessionId: string, open: OpenSections): Promise<void> {
+    await open.settleAll(async ({ target, text, author }) => {
+      const section = await this.store.writeSection(sessionId, text, { author, subagentId: open.subagentId, preallocated: target });
+      this.emit({ type: "section.updated", sessionId, section });
+    });
+    this.liveReplies.end(sessionId, open);
+  }
+
   /** A vendor subagent ended (or was stopped): its turn, status and tab, once. */
   private async finishVendorAgent(
     agent: VendorAgentState,
@@ -5843,10 +5879,7 @@ export class SessionEngine {
     agent.finished = true;
     const { sessionId, subagentId } = agent;
     await agent.writer.closeText().catch(() => {});
-    for (const { target, text } of agent.openSections.take()) {
-      const section = await this.store.writeSection(sessionId, text, { author: sectionAuthorOf({ model: agent.model, reasoning: agent.model.defaultReasoning }), subagentId, preallocated: target }).catch(() => null);
-      if (section) this.emit({ type: "section.updated", sessionId, section });
-    }
+    await this.settleReplies(sessionId, agent.openSections);
     const last = agent.writer.last;
     const modelFull = `${agent.model.provider}/${agent.modelName ?? agent.model.id}`;
     if (agent.writer.written.length > 0) {

@@ -1,14 +1,17 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import type { SessionDetail, SessionSummary } from "../src/lib/protocol.ts";
 import { emptyDetail } from "../src/lib/session-cache.ts";
-import { activeSession, closeActiveSession, openSession, openingSessionId, principal, rpc, sessionLoading, sessions, signOut, toastMessage } from "../src/state/store.ts";
+import { activeSession, closeActiveSession, openSession, openingSessionId, principal, rpc, sessionLoading, sessions, signOut, streamingSections, toastMessage } from "../src/state/store.ts";
 
 // Switching between sessions (state/store.ts openSession), with the daemon's answers held back by hand.
 
 interface Asked { method: string; id: string; answer: (v: unknown) => void; fail: (e: Error) => void }
 const asked: Asked[] = [];
+/** The calls that open, follow and leave sessions, in the order they were sent. */
+const sent: string[] = [];
 const realCall = rpc.call;
 rpc.call = ((method: string, params: Record<string, unknown> = {}) => {
+  if (/^session\.(get|subscribe|unsubscribe)$/.test(method)) sent.push(`${method.slice(8)} ${String(params.id)}`);
   if (method !== "session.get") return Promise.resolve(method === "macros.list" ? [] : null);
   return new Promise<unknown>((answer, fail) => asked.push({ method, id: String(params.id), answer, fail }));
 }) as typeof rpc.call;
@@ -32,6 +35,7 @@ beforeEach(async () => {
   closeActiveSession();
   signOut();
   asked.length = 0;
+  sent.length = 0;
   toastMessage.value = null;
   principal.value = { id: "owner", kind: "owner", name: "Test" } as typeof principal.value;
   sessions.value = ["a", "b", "c"].map((id) => summary(id));
@@ -112,6 +116,47 @@ describe("switching sessions", () => {
     // And it is gone for good: nothing of it is kept to show again.
     void openSession("a");
     expect(shown()).toBe("b");
+  });
+
+  test("follows a session before asking for it, and only the last one tapped", async () => {
+    const a = openSession("a");
+    const b = openSession("b");
+    expect(sent).toEqual(["subscribe a", "get a", "unsubscribe a", "subscribe b", "get b"]);
+    last("a").answer(detail("a"));
+    last("b").answer(detail("b"));
+    await Promise.all([a, b]);
+    expect(sent.length).toBe(5);
+  });
+
+  test("coming back mid-reply: the reply as far as it is, then every word after, once", async () => {
+    const event = (rpc as unknown as { handlers: { onEvent(e: unknown): void } }).handlers.onEvent;
+    const say = (delta: string) => event({ type: "section.delta", sessionId: "a", sectionId: "r1", displayPath: "r1", delta });
+    const reply = (content: string) =>
+      ({ ...detail("a"), sections: [{ id: "r1", path: "/r1.md", displayPath: "r1", content, pinned: false, createdAt: "2026-01-01T00:00:01.000Z", updatedAt: "2026-01-01T00:00:01.000Z", streaming: true }] }) as SessionDetail;
+    const text = () => activeSession.value?.sections.map((s) => s.content);
+    await open("a");
+    say("one ");
+    await open("b");
+    say("two "); // Not shown: another session is open.
+    const back = openSession("a");
+    expect(text()).toEqual(["one "]);
+    say("three "); // In the detail on its way, and not to be put after "one".
+    expect(text()).toEqual(["one "]);
+    last("a").answer(reply("one two three "));
+    await back;
+    expect([text(), [...streamingSections.value]]).toEqual([["one two three "], ["a/r1"]]);
+    say("four");
+    expect(text()).toEqual(["one two three four"]);
+    event({ type: "section.updated", sessionId: "a", section: { ...reply("one two three four").sections[0], streaming: undefined } });
+    expect([text(), [...streamingSections.value]]).toEqual([["one two three four"], []]);
+
+    // Landed while another session was open: nothing says it is still being written.
+    say("");
+    await open("b");
+    const again = openSession("a");
+    last("a").answer({ ...reply("done"), sections: reply("done").sections.map((s) => ({ ...s, streaming: undefined })) });
+    await again;
+    expect([text(), [...streamingSections.value]]).toEqual([["done"], []]);
   });
 
   test("signing out forgets every session", async () => {
