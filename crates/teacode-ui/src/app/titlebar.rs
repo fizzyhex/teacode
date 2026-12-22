@@ -30,7 +30,7 @@ impl TeaCodeApp {
     /// Brand, connection light and sidebar toggle. Its width follows the
     /// sidebar, so the sidebar reads as one column running up into the bar.
     pub(super) fn render_brand(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let target = px(if self.sidebar_collapsed { BRAND_COLLAPSED_W + TRAFFIC_LIGHTS_W } else { SIDEBAR_W });
+        let target = px(if self.sidebar_collapsed { BRAND_COLLAPSED_W + TRAFFIC_LIGHTS_W } else { self.sidebar_size.width() });
         let open = !self.sidebar_collapsed;
         div()
             .id("brand-shell")
@@ -43,7 +43,7 @@ impl TeaCodeApp {
             .border_color(colors::BORDER_SUBTLE())
             .with_spring(
                 "brand-spring",
-                SpringAnimation::new(SpringConfig::new(300.0, 33.0, 1.0)).to(target),
+                self.sidebar_size.spring(target),
                 |d, w: Pixels| d.w(w),
             )
             .child(

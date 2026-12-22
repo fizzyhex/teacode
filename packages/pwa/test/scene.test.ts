@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { SCENES } from "../src/lib/palette.ts";
-import { ART_H, ART_W, compose, dither, harden, paletteOf, parseScene, place, skylineOf, wordsAt } from "../src/lib/scene.ts";
+import { ART_H, ART_W, compose, dither, harden, paletteOf, parseScene, place, shadeOver, skylineOf, wordsAt } from "../src/lib/scene.ts";
 
 const art = (name: string) => parseScene(readFileSync(path.join(import.meta.dir, "../../../crates/teacode-ui/assets/scenes", `${name}.svg`), "utf8"));
 const dots = (n: number, at: (i: number) => [number, number, number, number]) => Uint8ClampedArray.from(Array.from({ length: n }, (_, i) => at(i)).flat());
@@ -61,5 +61,15 @@ describe("scenes", () => {
     const land = dots(100, (i) => [0, 0, 0, i % 10 >= 2 && i % 10 < 8 && i >= 60 ? 255 : 0]);
     expect(skylineOf(land, 10, 6)).toBe(6);
     expect(skylineOf(land, 10, 10)).toBe(9);
+  });
+
+  test("the shade behind a draft grows with it, stops growing, and leaves some sky on a short pane", () => {
+    const at = [82, 104, 148, 200, 400].map((h) => shadeOver(h, 600).above);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(at[0]).toBeGreaterThan(0);
+    expect(at[1]).toBeGreaterThan(at[0]!);
+    expect(at[4]).toBe(at[3]!);
+    expect(shadeOver(260, 150).above).toBeLessThan(100);
+    expect(shadeOver(260, -20).above).toBe(0);
   });
 });

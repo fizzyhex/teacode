@@ -697,8 +697,9 @@ describe("scheduled messages", () => {
   });
 
   test("usageReset fires when the exhausted limit resets, once that time is known", async () => {
-    const resetsAt = new Date(Date.now() + 300).toISOString();
-    const exhausted: UsageLimit[] = [{ label: "5h", remainingPercent: 0, resetsAt }];
+    // Set when it is reported, not now: past before the turn ends, the item would fire before it is seen waiting.
+    let resetsAt = "";
+    const exhausted = (): UsageLimit[] => [{ label: "5h", remainingPercent: 0, resetsAt: (resetsAt = new Date(Date.now() + 1_500).toISOString()) }];
     await setup({
       plan: (i) =>
         i === 0
@@ -706,7 +707,7 @@ describe("scheduled messages", () => {
               {
                 type: "usage",
                 cacheStats: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cacheHitRate: 0 },
-                usageLimits: exhausted,
+                usageLimits: exhausted(),
               },
               ...textStep("out of usage"),
             ]

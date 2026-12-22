@@ -45,8 +45,16 @@ describe("migrate-to-release scripts", () => {
     expect(scripts.backup).toContain("$_.Name -ne 'browser'");
   });
 
-  test.if(windows)("pruning drops the temp folders from cwd-history and keeps the rest", () => {
-    const profile = mkdtempSync(join(tmpdir(), "teacode-migrate-"));
+  /** The folder's 8.3 name (TEACOD~1), as %TEMP% has for a long user name; the same path where the disk keeps none. */
+  function shortName(dir: string): string {
+    const cmd = "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:TC_DIR).ShortPath";
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", env: { ...process.env, TC_DIR: dir } });
+    return res.stdout.trim() || dir;
+  }
+
+  test.if(windows).each(["long", "short"])("pruning drops the temp folders from cwd-history and keeps the rest (%s names)", (names) => {
+    const made = mkdtempSync(join(tmpdir(), "teacode-migrate-"));
+    const profile = names === "short" ? shortName(made) : made;
     const temp = join(profile, "Temp");
     mkdirSync(join(profile, ".teacode"), { recursive: true });
     mkdirSync(temp, { recursive: true });

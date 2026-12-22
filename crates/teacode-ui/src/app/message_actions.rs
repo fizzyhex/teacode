@@ -646,10 +646,22 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
+    /// Run on… shows while the New session row is pointed at, and stays while its picker is open.
+    pub(super) fn sync_run_on_button(&mut self, row_shown: bool) {
+        // A row that went away while pointed at never says the pointer left.
+        self.msg_actions.new_session_hover &= row_shown;
+        let on = self.msg_actions.new_session_hover || self.run_on_ui.open;
+        self.run_on_ui.button.set(on);
+    }
+
     /// The first row of the sessions list: starts a new session. Same box
     /// as a session row (an invisible two-line stack sets the height).
     pub(super) fn render_new_session_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let fg = if self.msg_actions.new_session_hover { colors::TEXT_SECONDARY() } else { colors::TEXT_MUTED() };
+        let (run_on, fading) = self.run_on_ui.button.sample();
+        if fading {
+            self.motion_live.set(true);
+        }
         div()
             .id("new-session-row")
             .relative()
@@ -700,10 +712,11 @@ impl TeaCodeApp {
                             .child(icon(Icon::Plus, 13.0, fg))
                             .child("New session"),
                     )
-                    .when(!self.linked_peers().is_empty(), |d| {
+                    .when(run_on > 0.0 && !self.linked_peers().is_empty(), |d| {
                         d.child(
                             div()
                                 .id("new-session-run-on")
+                                .opacity(run_on)
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(scale::RADIUS_SM))

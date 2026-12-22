@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionEngine } from "../engine/session-engine.ts";
@@ -8,7 +8,9 @@ import { MCP_BASH_SERVER_PATH } from "../models/native/common.ts";
 import { CLAUDE_MCP_ENV } from "../models/native/claude-code.ts";
 import { shellPidsText } from "../server/agent-api.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { getSessionTmpDir } from "../storage/paths.ts";
 import { SessionStore } from "../storage/session-store.ts";
+import { StartMarkerFilter } from "../tools/shell.ts";
 
 setDefaultTimeout(60_000);
 
@@ -56,6 +58,47 @@ describe("shell hardening (daemon)", () => {
     expect(res.status).toBe(200);
     expect(data.outputForAgent).toBe("[exit 0]\nbegin\nend");
     expect(Date.now() - started).toBeGreaterThanOrEqual(14_500);
+  });
+
+  test("bash's start-up warnings are in the log, not in the command's output, and the start marker is still found", async () => {
+    // BASH_ENV runs before the script, as bash's own start-up warnings are printed before it.
+    const warning = "bash.exe: warning: could not find /tmp, please create!";
+    await writeFile(join(root, "bash-env.sh"), `echo "${warning}" >&2\n`);
+    const before = process.env.BASH_ENV;
+    process.env.BASH_ENV = join(root, "bash-env.sh").replace(/\\/g, "/");
+    try {
+      const res = await run("echo begin; echo oops >&2; sleep 0.2; echo end");
+      expect(res.outputForAgent).toStartWith("[exit 0]\n");
+      expect(res.outputForAgent.split("\n").sort()).toEqual(["[exit 0]", "begin", "end", "oops"]);
+      const log = await readFile(join(getSessionTmpDir(store.paths, sessionId), `${res.tool.id}.log`), "utf8");
+      expect(log).toContain(warning);
+      expect(log).not.toContain("\x1e");
+    } finally {
+      if (before === undefined) delete process.env.BASH_ENV;
+      else process.env.BASH_ENV = before;
+    }
+  });
+
+  test("the start marker: found in pieces and after other text; without one, everything is shown", () => {
+    const f = new StartMarkerFilter();
+    expect(f.push("/usr/bin/bash: warn")).toEqual({ text: "" });
+    expect(f.push("ing: setlocale\n\x1e60")).toEqual({ text: "" });
+    expect(f.push("4\x1fhi")).toEqual({ text: "hi", started: { pid: 604, warnings: "/usr/bin/bash: warning: setlocale\n" } });
+    expect(f.push("\x1e1\x1f")).toEqual({ text: "\x1e1\x1f" });
+    expect(f.release()).toBe("");
+    // What bash says of the script's first command comes before the marker too, and is the command's.
+    const heredoc = "C:/t/a.sh: line 1: warning: here-document at line 1 delimited by end-of-file (wanted `EOF')\n";
+    const about = new StartMarkerFilter().push(`bash.exe: warning: could not find /tmp, please create!\n${heredoc}\x1e9\x1fok`);
+    expect(about.text).toBe(`${heredoc}ok`);
+    // Bash never reached the script (a syntax error on its first line).
+    const none = new StartMarkerFilter();
+    expect(none.push("syntax error\n").text).toBe("");
+    expect(none.release()).toBe("syntax error\n");
+    // Late: shown so far, and still stripped when it comes.
+    expect(none.push("\x1e7\x1fgo")).toEqual({ text: "go", started: { pid: 7, warnings: "" } });
+    const flood = new StartMarkerFilter();
+    expect(flood.push("x".repeat(20_000)).text).toHaveLength(20_000);
+    expect(flood.push("more").text).toBe("more");
   });
 
   test("tc commands that read stdin end at once in an agent shell when nothing is piped", async () => {

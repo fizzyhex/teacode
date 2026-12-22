@@ -10,6 +10,10 @@ import { VOID, type SceneName } from "./palette.ts";
 
 declare const __TEACODE_SCENES__: Record<string, string> | undefined;
 
+/** The composer's height with one line in it, and with enough of them for the tallest shade. */
+const ONE_LINE = 82;
+const MANY_LINES = 200;
+
 /** The size the scenes are drawn on. */
 export const ART_W = 2400;
 export const ART_H = 1350;
@@ -112,6 +116,15 @@ function narrowness(width: number, height: number): number {
 /** The middle of the greeting, as a share of the sky between the header and the skyline. */
 export function wordsAt(scene: SceneName, width: number, height: number): number {
   return WORDS_AT + (PHONE_WORDS_AT[scene] - WORDS_AT) * narrowness(width, height);
+}
+
+/**
+ * How far the shade behind a draft reaches above and below the skyline, in CSS pixels, for the
+ * composer's height: a low bank for one line, a tall one for many. Much of the sky stays clear.
+ */
+export function shadeOver(composer: number, sky: number): { above: number; below: number } {
+  const longer = Math.min(1, Math.max(0, (composer - ONE_LINE) / (MANY_LINES - ONE_LINE)));
+  return { above: Math.round(Math.max(0, Math.min(70 + 130 * longer, sky * 0.6))), below: DARKENS_OVER + 12 };
 }
 
 /** Where the art's groups go in a pane: one scale for all, and an x offset each. */

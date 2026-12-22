@@ -10,6 +10,8 @@ pub(super) struct RunOnUiState {
     /// `None` = this device; `Some(device_id)` = linked peer.
     pub selected_device: Option<String>,
     pub cwd_input: Entity<TextInput>,
+    /// The New session row's button, there while the row is pointed at.
+    pub button: Fade,
 }
 
 impl RunOnUiState {
@@ -19,6 +21,7 @@ impl RunOnUiState {
             opened_at: Instant::now(),
             selected_device: None,
             cwd_input,
+            button: Fade::new(Duration::from_millis(140), Duration::from_millis(180)),
         }
     }
 }

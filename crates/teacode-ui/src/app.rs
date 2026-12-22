@@ -72,6 +72,7 @@ use crate::util::{
 };
 use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
 use crate::scroll::{ScrollAreaExt, ScrollCtl};
+use crate::ui_prefs::SIDEBAR_W;
 use crate::widgets::{div, drag_anchored, scrollbar, toggle_switch, tooltip, ChatScroll, ScrollbarState, StatefulHoverDiv};
 
 /// `session_details`, for writing. Every change bumps `details_rev`, which
@@ -127,6 +128,7 @@ mod reply_groups;
 mod rich_code;
 mod svg_stream;
 mod run_on;
+mod sidebar;
 mod running_tasks;
 mod schedules;
 mod scheme_picker;
@@ -169,7 +171,6 @@ const GROUP_CHAT: u8 = 0;
 const GROUP_POPOUT: u8 = 1;
 const GROUP_TERMINAL: u8 = 2;
 const CHAT_MAX_W: f32 = 880.0;
-const SIDEBAR_W: f32 = 260.0;
 const TAB_FALL: Duration = Duration::from_millis(260);
 pub(crate) const MENU_IN: Duration = Duration::from_millis(160);
 pub(crate) const MENU_OUT: Duration = Duration::from_millis(130);
@@ -1187,6 +1188,7 @@ pub struct TeaCodeApp {
 
     // Motion & light
     sidebar_collapsed: bool,
+    sidebar_size: sidebar::SidebarSize,
     grid_light: GridLight,
     /// Where the backdrop's pointer light may fall (it moves with the sidebar).
     lit_from: Rc<std::cell::Cell<Point<Pixels>>>,
@@ -1615,8 +1617,9 @@ impl TeaCodeApp {
             confirm_delete: None,
             lightbox: None,
             sidebar_collapsed: false,
+            sidebar_size: sidebar::SidebarSize::new(cx.try_global::<crate::Shell>().map_or(SIDEBAR_W, |s| s.prefs.sidebar_width)),
             grid_light: GridLight::default(),
-            lit_from: Rc::new(std::cell::Cell::new(point(px(SIDEBAR_W), px(TITLE_BAR_H)))),
+            lit_from: Rc::new(std::cell::Cell::new(point(px(SIDEBAR_W as f32), px(TITLE_BAR_H)))),
             views: None,
             chat_smooth: ScrollCtl::default(),
             entrance_seen: RefCell::new(HashMap::new()),
@@ -10281,9 +10284,10 @@ impl TeaCodeApp {
     }
 
     /// The sidebar's sliding frame. The panel inside is its own cached view
-    /// (see `render_sidebar_panel`), always `SIDEBAR_W` wide.
+    /// (see `render_sidebar_panel`), always as wide as the open sidebar.
     fn render_sidebar_shell(&self, panel: AnyElement) -> impl IntoElement {
-        let target = px(if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W });
+        let open_w = self.sidebar_size.width();
+        let target = px(if self.sidebar_collapsed { 0.0 } else { open_w });
         div()
             .id("sidebar-shell")
             .relative()
@@ -10293,9 +10297,9 @@ impl TeaCodeApp {
             .overflow_hidden()
             .with_spring(
                 "sidebar-spring",
-                SpringAnimation::new(SpringConfig::new(300.0, 33.0, 1.0)).to(target),
-                |d, w: Pixels| {
-                    let f = (f32::from(w) / SIDEBAR_W).clamp(0.0, 1.0);
+                self.sidebar_size.spring(target),
+                move |d, w: Pixels| {
+                    let f = (f32::from(w) / open_w).clamp(0.0, 1.0);
                     d.w(w).opacity(0.2 + 0.8 * f).when(f > 0.01, |d| d.border_r_1().border_color(colors::BORDER_SUBTLE()))
                 },
             )
@@ -10309,6 +10313,7 @@ impl TeaCodeApp {
         let active_id = self.active_session_id.clone();
         // A search lists matches only; the New session row returns with the list.
         let searching = Some(self.search_input.read(cx).value().trim().to_string()).filter(|q| !q.is_empty());
+        self.sync_run_on_button(searching.is_none() && self.connected);
         // Collect unique peer devices from sessions + linked peers for the sidebar device filter.
         let mut filter_devices: Vec<(String, String)> = Vec::new();
         for p in &self.devices_ui.peers {
@@ -10361,7 +10366,7 @@ impl TeaCodeApp {
 
         div()
             .relative()
-            .w(px(SIDEBAR_W))
+            .w(px(self.sidebar_size.width()))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -14394,6 +14399,7 @@ impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = crate::frame_stats::span("root build");
         self.viewport_h.set(f32::from(window.viewport_size().height));
+        self.sidebar_size.sync(f32::from(window.viewport_size().width));
         self.sync_presence(window);
         let frame_stats = crate::frame_stats::enabled();
         if frame_stats {
@@ -14577,12 +14583,13 @@ impl Render for TeaCodeApp {
         let discord_sheet = self.render_discord_sheet(cx);
         let closing_run_on = self.render_closing_run_on_picker(cx);
         let run_on_picker = self.render_run_on_picker(cx);
-        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
+        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { self.sidebar_size.width() };
         self.lit_from.set(point(px(sidebar_w), px(TITLE_BAR_H)));
         let views = self.views(cx);
         let sidebar = self.render_sidebar_shell(
-            views.sidebar.cached(StyleRefinement::default().w(px(SIDEBAR_W)).h_full()).into_any_element(),
+            views.sidebar.cached(StyleRefinement::default().w(px(self.sidebar_size.width())).h_full()).into_any_element(),
         );
+        let sidebar_handle = self.render_sidebar_handle(cx);
         let title_bar = self.render_top_bar(window, cx);
         let workspace = views.workspace.cached(StyleRefinement::default().flex_1().min_w_0().h_full());
         if self.motion_live.get() {
@@ -14638,10 +14645,12 @@ impl Render for TeaCodeApp {
             .child(title_bar)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
+                    .on_drag_move::<sidebar::SidebarDrag>(cx.listener(Self::on_sidebar_drag_move))
                     .child(sidebar)
                     .child(
                         div()
@@ -14651,7 +14660,8 @@ impl Render for TeaCodeApp {
                             .flex()
                             .overflow_hidden()
                             .child(workspace),
-                    ),
+                    )
+                    .children(sidebar_handle),
             )
             .when(!self.toasts.is_empty(), |d| {
                 d.child(

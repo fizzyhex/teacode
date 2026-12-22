@@ -89,8 +89,10 @@ export const PRUNE_TEMP_FOLDERS_SCRIPT = [
   "$f = Join-Path $env:USERPROFILE '.teacode\\cwd-history.json'",
   "if (-not (Test-Path $f)) { Write-Output 'none'; exit 0 }",
   "$j = Get-Content -Raw $f | ConvertFrom-Json",
-  "$tmp = [IO.Path]::GetTempPath().TrimEnd('\\').ToLower()",
-  "$keep = @($j.recent | Where-Object { -not ($_.ToLower() -eq $tmp -or $_.ToLower().StartsWith($tmp + '\\')) })",
+  // GetTempPath gives long names; %TEMP%, and folders remembered from it, may have short ones (RUNNER~1).
+  "function Long($p) { try { if ([IO.Path]::IsPathRooted($p)) { $p = [IO.Path]::GetFullPath($p) } } catch {}; $p.TrimEnd('\\').ToLower() }",
+  "$tmp = Long ([IO.Path]::GetTempPath())",
+  "$keep = @($j.recent | Where-Object { $l = Long $_; -not ($l -eq $tmp -or $l.StartsWith($tmp + '\\')) })",
   "$n = @($j.recent).Count - $keep.Count",
   "if ($n -eq 0) { Write-Output 'none'; exit 0 }",
   "$j.recent = $keep",
