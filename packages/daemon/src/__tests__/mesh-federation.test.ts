@@ -257,7 +257,7 @@ function daemonDevices(d: Daemon) {
 }
 
 async function linkedPair(
-  betaOpts: { mcp?: boolean; sessionsRoot?: string } = {},
+  betaOpts: { mcp?: boolean; sessionsRoot?: string; models?: ModelInfo[] } = {},
   alphaOpts: { sessionsRoot?: string } = {},
 ): Promise<[Daemon, Daemon]> {
   const a = await makeDaemon("alpha", { serve: "command", ...alphaOpts });
