@@ -985,6 +985,8 @@ mod tests {
             prose: false,
             behaviors: Vec::new(),
             is_default: false,
+            adapters: Vec::new(),
+            server_state: None,
         }
     }
 

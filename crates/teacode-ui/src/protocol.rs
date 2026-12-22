@@ -765,7 +765,26 @@ pub struct ModelInfo {
     /// model, in a session without one, goes to it.
     #[serde(default)]
     pub is_default: bool,
+    /// Adapters its server applies per request, at a strength each session sets (app/adapters.rs).
+    #[serde(default)]
+    pub adapters: Vec<ModelAdapter>,
+    /// Its server isn't up: "stopped" (starts when the model is used), "waiting" (for a turn on
+    /// another model) or "starting". `None`: up, or not teacode's to start.
+    #[serde(default)]
+    pub server_state: Option<String>,
 }
+
+/// An adapter a model's server has loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAdapter {
+    /// What a session's strengths are kept under.
+    pub name: String,
+    /// What people see.
+    pub label: String,
+}
+
+/// Strengths from 0 (off) to 1, by adapter name; one left out is off.
+pub type AdapterScales = std::collections::BTreeMap<String, f64>;
 
 /// Who a message that names no model goes to: the owner's default model, else
 /// the first usable one (as the daemon picks).
@@ -797,6 +816,22 @@ impl ModelInfo {
             .into_iter()
             .filter_map(|(on, tag)| on.then_some(tag))
             .collect();
+        (!tags.is_empty()).then(|| tags.join(" · "))
+    }
+
+    /// What to say of a model whose server isn't up (lib/adapters.ts `serverNote`).
+    pub fn server_note(&self) -> Option<&'static str> {
+        match self.server_state.as_deref()? {
+            "stopped" => Some("starts when used"),
+            "waiting" => Some("waiting to start"),
+            "starting" => Some("starting"),
+            _ => None,
+        }
+    }
+
+    /// The quiet end of a picker row: [`Self::behavior_tags`], then the server's state.
+    pub fn row_tags(&self) -> Option<String> {
+        let tags: Vec<String> = self.behavior_tags().into_iter().chain(self.server_note().map(str::to_string)).collect();
         (!tags.is_empty()).then(|| tags.join(" · "))
     }
 
@@ -1052,6 +1087,9 @@ pub struct SessionSummary {
     /// Peer sessions only: the device is unreachable right now.
     #[serde(default)]
     pub offline: bool,
+    /// The adapters turned on in the session, by model (`provider/id`).
+    #[serde(default)]
+    pub adapters: std::collections::BTreeMap<String, AdapterScales>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -85,6 +85,7 @@ macro_rules! details_mut {
     }};
 }
 
+mod adapters;
 mod agent_commands;
 mod app_icon_picker;
 mod approvals;
@@ -1217,6 +1218,8 @@ pub struct TeaCodeApp {
     // Motion & light
     sidebar_collapsed: bool,
     sidebar_size: sidebar::SidebarSize,
+    /// An adapter's slider in flight (adapters.rs).
+    adapter_drag: Option<adapters::ScaleDrag>,
     grid_light: GridLight,
     /// Where the backdrop's pointer light may fall (it moves with the sidebar).
     lit_from: Rc<std::cell::Cell<Point<Pixels>>>,
@@ -1645,6 +1648,7 @@ impl TeaCodeApp {
             confirm_delete: None,
             lightbox: None,
             sidebar_collapsed: false,
+            adapter_drag: None,
             sidebar_size: sidebar::SidebarSize::new(cx.try_global::<crate::Shell>().map_or(SIDEBAR_W, |s| s.prefs.sidebar_width)),
             grid_light: GridLight::default(),
             lit_from: Rc::new(std::cell::Cell::new(point(px(SIDEBAR_W as f32), px(TITLE_BAR_H)))),
@@ -2434,6 +2438,11 @@ impl TeaCodeApp {
                     || tag.starts_with("magicImages.") =>
             {
                 self.handle_devices_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag == "session.setAdapters" => {
+                if let Err(err) = result {
+                    self.on_adapters_failed(&err.to_string(), cx);
+                }
             }
             RpcInbox::Response { tag, result } if tag == "session.rename" => {
                 if let Err(err) = result {
@@ -9437,12 +9446,8 @@ impl TeaCodeApp {
         &self,
         id: &str,
         active: bool,
-        duration_secs: u64,
-        tokens_used: Option<u64>,
-        usage_percent: Option<f64>,
-        usage_label: Option<&str>,
+        text: String,
     ) -> AnyElement {
-        let text = format_turn_subtext(active, duration_secs, tokens_used, usage_percent, usage_label);
         div()
             .id(SharedString::from(format!("turn-subtext-{id}")))
             .w_full()
@@ -12800,7 +12805,7 @@ impl TeaCodeApp {
                                 .text_color(colors::TEXT_MUTED())
                                 .when(m.display_name != m.id, |d| d.child(m.id.clone())),
                         )
-                        .when_some(m.behavior_tags(), |d, tags| {
+                        .when_some(m.row_tags(), |d, tags| {
                             d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(tags))
                         })
                         .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
@@ -12852,7 +12857,7 @@ impl TeaCodeApp {
                                         format!("@{} · {}", m.agent_alias, m.description.clone().unwrap_or_default())
                                     } else {
                                         // Stock mode / prose, when on, ride along quietly at the end.
-                                        let tags = m.behavior_tags().map(|t| format!(" · {t}")).unwrap_or_default();
+                                        let tags = m.row_tags().map(|t| format!(" · {t}")).unwrap_or_default();
                                         format!("@{} · {} ctx · {}{tags}", m.agent_alias, format_tokens(m.context_window), m.id)
                                     }),
                             ),
@@ -14274,7 +14279,11 @@ impl TeaCodeApp {
                 let tokens_used = live.and_then(|l| (l.active_turn_tokens > 0).then_some(l.active_turn_tokens));
                 let usage_percent = live.and_then(|l| l.active_turn_usage_percent);
                 let usage_label = live.and_then(|l| l.active_turn_usage_label.clone());
-                let el = self.render_turn_subtext(id, true, elapsed_secs, tokens_used, usage_percent, usage_label.as_deref());
+                let text = match self.active_subagent_id().is_none().then(|| self.turn_server_note()).flatten() {
+                    Some(note) => note,
+                    None => format_turn_subtext(true, elapsed_secs, tokens_used, usage_percent, usage_label.as_deref()),
+                };
+                let el = self.render_turn_subtext(id, true, text);
                 self.enter_item(key, el)
             }
             ConvRow::TurnFinished(turn, tools) => {

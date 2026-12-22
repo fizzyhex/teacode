@@ -111,6 +111,8 @@ pub(crate) fn provider_logo_key(provider: &str) -> Option<String> {
     from_catalog
         .or_else(|| LOGOS.iter().any(|(k, _)| *k == effective).then(|| effective.to_string()))
         .or_else(|| fallback_logo_key(effective).map(str::to_string))
+        // An owner's endpoint named after its maker ("mistral-nano") wears the maker's mark.
+        .or_else(|| effective.split_once('-').and_then(|(maker, _)| fallback_logo_key(maker)).map(str::to_string))
         .filter(|k| LOGOS.iter().any(|(l, _)| l == k))
 }
 

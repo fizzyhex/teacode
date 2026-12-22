@@ -547,6 +547,7 @@ impl TeaCodeApp {
             }
             self.divider_drag = None;
             self.end_sidebar_drag(cx);
+            self.end_adapter_drag(cx);
             self.queue_drag_item = None;
             self.queue_drop_slot = None;
         }

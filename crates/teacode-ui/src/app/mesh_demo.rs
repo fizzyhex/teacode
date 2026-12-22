@@ -251,6 +251,34 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
     };
     vec![
         ModelInfo {
+            id: "mistral-nano".into(),
+            provider: "remote:dev-lab-box:mistral-nano".into(),
+            transport: "remote".into(),
+            display_name: "Mistral Nano".into(),
+            agent_alias: "Nano".into(),
+            context_window: 131_072,
+            max_output_tokens: Some(32_768),
+            supports_reasoning: true,
+            default_reasoning: ReasoningLevel::High,
+            supported_reasoning_levels: vec![ReasoningLevel::Low, ReasoningLevel::High, ReasoningLevel::Xhigh],
+            supports_prompt_cache: true,
+            input_modalities: vec![],
+            usage_limits: None,
+            role: None,
+            placeholder: false,
+            description: None,
+            provider_label: Some("Mistral Nano".into()),
+            device: Some(coi_sim.clone()),
+            runs_on: Some("remote-stream".into()),
+            nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
+            is_default: false,
+            adapters: vec![crate::protocol::ModelAdapter { name: "Mistral-Nano-OpenUncensored".into(), label: "OpenUncensored".into() }],
+            server_state: Some("stopped".into()),
+        },
+        ModelInfo {
             id: "teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M".into(),
             provider: "remote:dev-lab-box:ollama".into(),
             transport: "remote".into(),
@@ -280,6 +308,8 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             prose: false,
             behaviors: Vec::new(),
             is_default: false,
+            adapters: Vec::new(),
+            server_state: None,
         },
         ModelInfo {
             id: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M".into(),
@@ -310,6 +340,8 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             prose: false,
             behaviors: Vec::new(),
             is_default: false,
+            adapters: Vec::new(),
+            server_state: None,
         },
         ModelInfo {
             id: "codex-1".into(),
@@ -340,6 +372,8 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             prose: false,
             behaviors: Vec::new(),
             is_default: false,
+            adapters: Vec::new(),
+            server_state: None,
         },
     ]
     .into_iter()
@@ -376,6 +410,8 @@ fn demo_agent_models(device: &DeviceRef, provider: &str, alias: &str, ids: &[&st
             prose: false,
             behaviors: Vec::new(),
             is_default: false,
+            adapters: Vec::new(),
+            server_state: None,
         })
         .collect()
 }
@@ -432,6 +468,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
                 name: "lab-box".into(),
             }),
             offline: false,
+            adapters: Default::default(),
         },
         SessionSummary {
             id: "@dev-macbook/ios-build-04".into(),
@@ -460,6 +497,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
                 name: "macbook-pro".into(),
             }),
             offline: false,
+            adapters: Default::default(),
         },
         SessionSummary {
             id: "@dev-laptop/kernel-trace".into(),
@@ -488,6 +526,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
                 name: "dev-laptop".into(),
             }),
             offline: true,
+            adapters: Default::default(),
         },
     ]
 }

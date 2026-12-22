@@ -203,8 +203,9 @@ impl TeaCodeApp {
         let mode = self.active_approval_mode();
         let open = self.approvals_ui.popover.is_some();
         let effort = t.reasoning.filter(|r| show_effort && *r != ReasoningLevel::None).map(|r| r.label());
+        let adapters = t.model.as_ref().filter(|_| owner).and_then(|m| self.adapters_text(m));
         let tip = match (&t.name, owner) {
-            (Some(n), true) => format!("{n} · Approvals: {}", mode.label()),
+            (Some(n), true) => format!("{n}{} · Approvals: {}", adapters.as_ref().map(|a| format!(" with {a}")).unwrap_or_default(), mode.label()),
             (Some(n), false) => n.clone(),
             (None, _) => format!("Approvals: {}", mode.label()),
         };
@@ -268,6 +269,8 @@ impl TeaCodeApp {
                             .child(name),
                     )
                 })
+                // An adapter is on: a small dot by the model's name (the tooltip says which).
+                .when(adapters.is_some(), |d| d.child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(colors::ACCENT_LEAF())))
                 .when_some(effort, |d, e| {
                     d.child(div().flex_shrink_0().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(e))
                 })
@@ -288,7 +291,7 @@ impl TeaCodeApp {
         let sub = t.model.as_ref().map(|m| {
             if m.context_window > 0 {
                 let tags = m.behavior_tags().map(|t| format!(" · {t}")).unwrap_or_default();
-                format!("{} context · {}{tags}", format_tokens(m.context_window), m.id)
+                format!("{} context · {}{tags}", format_tokens(m.context_window), m.server_note().unwrap_or(&m.id))
             } else {
                 format!("@{}", m.agent_alias)
             }
@@ -379,6 +382,7 @@ impl TeaCodeApp {
                         }))),
                 )
             })
+            .children(t.model.as_ref().and_then(|m| self.render_adapters(m, cx)))
             .child(menu_divider())
             .child(
                 div()
