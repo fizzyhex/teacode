@@ -1,0 +1,132 @@
+{
+ "label": "n5-graph",
+ "model": "mistral-nano",
+ "at": "2026-12-22T16:19:22.796Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23857,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 131.87,
+  "gpuClockMHz": 405,
+  "ramUsedGiB": 61.7391471862793,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23185,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 295.66,
+  "gpuClockMHz": 1920,
+  "ramUsedGiB": 62.23627471923828,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 65.29004488338018,
+   "withPrompts": 58.739429247436796
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 65.1015897883899,
+   "withPrompts": 59.14806466290543
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 63.880555896392565,
+   "withPrompts": 45.99783032149082
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 66.93128801361563,
+   "withPrompts": 55.877636472486394
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 215,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 65.17944960128081,
+   "wallTps": 65.43635362488646,
+   "serverPromptTps": 127.5567792304814,
+   "wallPromptTps": 122.84641661002401,
+   "firstTokenMs": 1750.1527999999998,
+   "draftTokens": 529,
+   "draftAccepted": 278,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day/13-night itinerary** with three bases for the main cities and one night in the Douro. It deliberately avoids daily hotel changes. Late April is often pleasant, but bring a waterproof layer and plan for changeable weather.\n\n**Transportation**\n- **Trains:** Lisbon–Coimbra–Porto, plus Porto–Pinhão for the Douro. Reserve seats on longer trains.\n- **Rental car:** Pick it up in Lisbon for the Évora excursion and return it before taking the train north. A car is useful for the Douro, but **do not stay in Pinhão and drive every day**—it makes that base less relaxing.\n- For anyone who dislikes driving, substitute a **Douro day tour from Porto** and spend both Douro nights in Porto.\n\n## Days 1–3: Lisbon — 3 nights\n**Stay:** Baixa/Chiado, near a metro station but on a quieter street. It provides easy access to restaurants and public transport without needing a car.\n\n**Why Lisbon:** It introduces the trip comfortably and has excellent trains out, good medical facilities, and plenty of indoor attractions for wet weather.\n\n### Day 1 — Arrival and an easy orientation\n- Check in, have a late lunch, and take a short walk through **Baixa**.\n- Keep the afternoon free.\n- **Leg:** Airport to Baixa by taxi, roughly **25–40 minutes**, depending on traffic.\n- **Rainy-day alternative:** Visit the **National Tile Museum** or enjoy a long, unhurried lunch.\n- **Knees:** Lisbon hills and cobbles can be tiring. Use tax",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 201,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 65.02169077205491,
+   "wallTps": 65.21686536188523,
+   "serverPromptTps": 130.22910344454036,
+   "wallPromptTps": 126.16214320984982,
+   "firstTokenMs": 1593.1879000000008,
+   "draftTokens": 960,
+   "draftAccepted": 410,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** Project team  \n**From:** [Name]  \n**Date:** [Thursday’s date]  \n**Subject:** Recommendation on office attendance\n\n**Decision requested:** Approve a three-month pilot, not an immediate permanent policy, and agree on the review criteria below.\n\n### Recommendation\n\nPilot **three office days a week for three months**, beginning [start date]. Use two fixed days—**Tuesday and Thursday**—so the team can plan around them. On the third day, attendance should depend on the activity: mentoring, onboarding, problem-solving, or team time. Remote work remains the default on other days.\n\nThis is preferable to making three days permanent now because we do not yet know whether the office changes the work or simply moves it.\n\n### Options and their costs\n\n**1. Remain fully remote**\n\n- **For the team:** Least schedule disruption; no commuting; easiest for people with care responsibilities, disabilities, or long commutes.\n- **Costs:** Less informal learning between junior and senior staff; more difficulty starting work together; some people may feel isolated. Managers may also struggle to notice problems without in-person contact.\n- **Best if:** The main problem is output or availability, not connection or skill development.\n\n**2. Make three office days permanent now**\n\n- **For the team:** Predictable attendance; more face-to-face contact; a clear response to concerns about isolation and mentoring.\n- **Costs:** Three commutes each week; less flexibility for appointments and personal circumstances; possible uneven effects on employees with long commutes or care duties. People may attend without having anything useful to do there.\n- **Best if:** We already know the",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1525,
+   "cachedTokens": 0,
+   "outputTokens": 376,
+   "serverTps": 63.575234160726296,
+   "wallTps": 64.34369788482189,
+   "serverPromptTps": 686.1106680760805,
+   "wallPromptTps": 663.233018723133,
+   "firstTokenMs": 2299.342700000001,
+   "draftTokens": 348,
+   "draftAccepted": 208,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll check the nearby module and test conventions, then add the cache and its `bun:test` suite and run it.bash{\"command\": \"pwd && ls -la && find src -maxdepth 2 -type f | head -80\", \"timeout\": 10000}bash{\"command\": \"find . -maxdepth 2 -type f \\\\( -name 'package.json' -o -name 'tsconfig.json' -o -name 'bunfig.toml' \\\\) -print\", \"timeout\": 10000}bash{\"command\": \"find . -path '*/node_modules' -prune -o -type f \\\\( -name '*.test.ts' -o -name '*cache*.ts' \\\\) -print | head -100\", \"timeout\": 10000}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1522,
+   "cachedTokens": 0,
+   "outputTokens": 755,
+   "serverTps": 66.61155223301138,
+   "wallTps": 67.01100666449344,
+   "serverPromptTps": 711.1004461618002,
+   "wallPromptTps": 688.2935867905867,
+   "firstTokenMs": 2211.2657000000036,
+   "draftTokens": 490,
+   "draftAccepted": 257,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll use a per-key FIFO plus a global slot limit. Aborting a queued job will skip it; aborting a running job will be cooperative by passing its `AbortSignal` to the job. Errors will reject only that job’s promise.bash{\"command\": \"pwd && ls\", \"timeout\": 10000}",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

@@ -1,0 +1,132 @@
+{
+ "label": "n1-ram",
+ "model": "mistral-nano",
+ "at": "2026-12-22T16:08:28.009Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23877,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 136.93,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 61.327571868896484,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23075,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 288.2,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 62.56526184082031,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 48.45714604622271,
+   "withPrompts": 43.56869198894078
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 56.34760773934737,
+   "withPrompts": 51.32106948217261
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 49.70998961950313,
+   "withPrompts": 41.86421273193936
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 53.25663937923339,
+   "withPrompts": 46.61708784590953
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 215,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 49.59984753307474,
+   "wallTps": 48.538831475601675,
+   "serverPromptTps": 116.06082018832083,
+   "wallPromptTps": 112.39253705189874,
+   "firstTokenMs": 1912.938400000001,
+   "draftTokens": 148,
+   "draftAccepted": 64,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day, round-trip Lisbon itinerary** with three overnight bases and only two short car-rental legs. It assumes a relaxed pace, one major activity per day, and mostly train travel between Lisbon, Coimbra and Porto.\n\nTravel times are approximate and exclude station transfers, waiting time and traffic. Late-April weather is usually mild but changeable, so keep rain options ready.\n\n## Before you go\n\n- **Best route:** Arrive and depart through **Lisbon**, using trains between the main cities.\n- **Car:** Collect it in Porto on Day 10 and return it there on Day 13—avoid dropping it off in another city unless your flight plans require it.\n- **Hotels:** Request a **ground-floor room, lift access, step-free bathroom access and minimal stairs**. A lift alone does not guarantee an accessible bathroom or entrance.\n- **Pacing:** Keep one activity in the morning and, if everyone feels comfortable, one short activity in the afternoon. Sintra, Óbidos and the oldest parts of Lisbon are deliberately omitted or kept optional because of steep streets, hills and cobbles.\n- **Book ahead:** Portugal’s longer train journeys and popular train seats can sell out. Check current timetables before finalizing plans; the times below are typical journey durations, not a specific timetable.\n\n---\n\n## Days 1–3: Lisbon — 3 nights\n\n### Day 1 — Arrive and settle in\n**Stay:** Lisbon, preferably around **Baixa, Rossio or the flatter streets near Príncipe Real**, rather than in Alfama.\n\n**Leg:** Airport to central Lisbon:\n- Metro: approximately 30–45",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 205,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 56.202338130440054,
+   "wallTps": 56.3377684814769,
+   "serverPromptTps": 120.12388581433594,
+   "wallPromptTps": 116.79493504236032,
+   "firstTokenMs": 1755.2131000000008,
+   "draftTokens": 838,
+   "draftAccepted": 394,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** Our nine-person team  \n**From:** [Name]  \n**Subject:** Recommendation for a 12-week office pilot  \n**Decision needed:** Thursday\n\n### Recommendation\n\nDo not require three office days a week for everyone yet. Run a 12-week pilot instead:\n\n- **One required team office day each week.** Use it for work that needs discussion, review, or quick decisions—not routine calls.\n- **Up to one additional office day each week**, arranged around project needs, mentoring, or onboarding. People should not need to sit together simply to meet an attendance quota.\n- **Everyone remains office-based on the required day** unless they have an agreed accessibility, caregiving, health, or location exception. Exceptions will be handled privately and will not count against performance.\n- Keep the current remote arrangement unchanged during the pilot unless someone’s role genuinely requires regular office presence.\n\nWe will review the results after 12 weeks and decide whether to continue, change, or stop the pilot.\n\n### Options considered\n\n**1. Stay fully remote**\n\nThis avoids commuting and office costs and gives everyone the most predictable home routine. It also reduces the chance of favouritism based on who comes in most often.\n\nThe cost is fewer spontaneous conversations and less in-person mentoring, especially for newer team members. It may also make it harder for people who work well around others.\n\n**2. Require three office days a week for everyone**\n\nThis would create the most predictable face-to-face time. It could help team meetings, pair work, and onboarding.\n\nIt would cost people the most travel time and commuting expense, while removing home-based focus time. Caregivers, people",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1528,
+   "cachedTokens": 0,
+   "outputTokens": 760,
+   "serverTps": 50.9444996123184,
+   "wallTps": 49.85149574388418,
+   "serverPromptTps": 573.3491624730816,
+   "wallPromptTps": 531.4413280078841,
+   "firstTokenMs": 2875.199799999995,
+   "draftTokens": 613,
+   "draftAccepted": 330,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add `src/lru-cache.ts` with lazy TTL expiration and `src/lru-cache.test.ts` using a manually advanced fake clock.LruCache.tsLruCache.test.tsWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWriteWrite",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1519,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 54.20652833542148,
+   "wallTps": 53.31306429344492,
+   "serverPromptTps": 600.1682604709705,
+   "wallPromptTps": 556.591485044341,
+   "firstTokenMs": 2729.111100000009,
+   "draftTokens": 893,
+   "draftAccepted": 526,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’ll make the queue’s ordering, concurrency limit, and cancellation semantics explicit, then apply it to session mutation and steering in `SessionEngine`.\n\n```ts\n// src/engine/keyed-queue.ts\n\nexport type QueueJob<T> = (signal: AbortSignal) => T | Promise<T>;\n\nexport interface QueueOptions {\n  /** Cancellation before execution, or cancellation of a running job. */\n  signal?: AbortSignal;\n}\n\ninterface WaitingJob {\n  key: unknown;\n  start: () => void;\n  cancel: () => void;\n}\n\nconst abortError = (signal: AbortSignal): Error => {\n  const reason = signal.reason;\n\n  // Preserve DOMException AbortError where possible, including in Bun.\n  if (\n    reason instanceof Error &&\n    reason.name === \"AbortError\"\n  ) {\n    return reason;\n  }\n\n  return new DOMException(\"The operation was aborted.\", \"AbortError\");\n};\n\nconst throwIfAborted = (signal?: AbortSignal): void => {\n  if (signal?.aborted) throw abortError(signal);\n};\n\n/**\n * Serializes jobs by key while allowing at most `concurrency` jobs to run\n * across all keys. Jobs are FIFO both per key and among runnable jobs.\n *\n * A job's returned promise rejects if it fails or is aborted. Other jobs,\n * including jobs for the same key, continue afterward.\n */\nexport class KeyedQueue {\n  private readonly tails = new Map<unknown, Promise<void>>();\n  private readonly waiting: WaitingJob[] = [];\n  private active = 0;\n\n  constructor(private readonly concurrency: number) {\n    if",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

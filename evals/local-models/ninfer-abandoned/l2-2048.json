@@ -1,0 +1,132 @@
+{
+ "label": "l2-2048",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:30:52.338Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 22975,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 145.27,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 55.98881149291992,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23956,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.7,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 57.59659957885742,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 64.704498737828,
+   "withPrompts": 42.68858369701311
+  },
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 55.51580393427415,
+   "withPrompts": 37.93409571784183
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 60.00216810426119,
+   "withPrompts": 28.066566176665344
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 58.460459480468984,
+   "withPrompts": 27.622961881637096
+  }
+ ],
+ "results": [
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "promptTokens": 20970,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 64.42277786143923,
+   "wallTps": 64.82898772102217,
+   "serverPromptTps": 2603.185422539015,
+   "wallPromptTps": 2568.0748011487144,
+   "firstTokenMs": 8165.65,
+   "draftTokens": 914,
+   "draftAccepted": 528,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "## Summary\n\n`src/engine.ts` defines **`SessionEngine`**, the daemon’s central orchestration layer for chat sessions and agents. It connects session persistence, model providers, tool execution, sandboxing, approvals, scheduling, and UI event delivery.\n\nIts main responsibilities are:\n\n- **Session lifecycle:** creating, forking, and listing sessions; tracking active turns and subagents.\n- **Agent/model coordination:** resolving models, running vendor agents, handling turn state, model handover, and model-access policies.\n- **Tool and agent callbacks:** recording CLI tool activity, running shell commands, sending messages to users, and exposing web search/fetch operations.\n- **Sandbox enforcement:** controlling filesystem, network, URL, and model access for sandboxed sessions.\n- **Approvals and interaction:** integrating approval workflows, user questions, responder switching, and scheduled messages.\n- **UI/server integration:** emitting daemon events and providing hooks for device directories, author permissions, context notes, and daemon URLs.\n- **Supporting services:** exposing or coordinating MCP, memory, skills, macros, compaction, favicons, magic images, headless browsers, and schedules.\n\nIt also defines public types and errors such as `ChatSendOptions`, `UiCommandRouter`, `ModelPolicyError`, and `SteerRefusedError`.\n\n## Main public methods\n\n### Events and configuration\n\n- `onEvent(listener)` — subscribe to daemon events.\n- `setDeviceDirectory(dir)` / `deviceLabelOf(deviceId)` — configure and label peer devices.\n- `setAuthorAccessCheck(check)` — set whether an author may currently chat in a session.\n- `setModelPolicy(policy)` — restrict which",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "promptTokens": 20975,
+   "cachedTokens": 0,
+   "outputTokens": 983,
+   "serverTps": 55.0245000228503,
+   "wallTps": 55.57119131946752,
+   "serverPromptTps": 2595.5863498862527,
+   "wallPromptTps": 2559.235628610803,
+   "firstTokenMs": 8195.806499999999,
+   "draftTokens": 485,
+   "draftAccepted": 247,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "One concrete race is in `switchResponder`:\n\n```ts\nconst taken = this.switchTickets.take(ticketId, opts.sessionId, { keepGroup: opts.background });\n...\nmeta.activeAgents = [ticket.target, ...meta.activeAgents].filter(...);\nawait this.store.saveMeta(meta);\n...\nthis.pendingHandovers.set(opts.sessionId, { target: ticket.target, ... });\n```\n\nThe ticket checks/takes, session-meta update, and handover registration are not protected by a per-session lock. Two concurrent `tc switch` calls can therefore interleave:\n\n1. Both read the same `meta` and the same current responder.\n2. Both successfully take different tickets.\n3. Each saves its own `activeAgents` array, so the last save silently overwrites the other switch.\n4. Each writes `pendingHandovers[sessionId]`; the second overwrites the first.\n5. When the turn drains, only one queued handover runs.\n\nThe ticket being consumed does not make the overall operation atomic, so the user can lose one switch while both tickets were consumed. The same section also assumes there is at most one pending handover per session.\n\nThe fix is to serialize the entire check/take/meta-save/queue operation per session—for example with a per-session promise mutex—and re-read the metadata after acquiring it. A subagent turn may still run concurrently because it uses a different turn key, but main-chat handovers must remain serialized.",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "promptTokens": 55408,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 59.75099500008581,
+   "wallTps": 60.11943351344245,
+   "serverPromptTps": 2872.4929673224583,
+   "wallPromptTps": 2852.5817976080025,
+   "firstTokenMs": 19423.807600000007,
+   "draftTokens": 620,
+   "draftAccepted": 328,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "`src/engine.ts` defines **`SessionEngine`**, the central orchestration layer for the teacode daemon. It connects session persistence, model providers, agent turns, tools, scheduling, subagents, sandbox restrictions, and UI events.\n\n### Main responsibilities\n\n- **Session lifecycle:** create, list, inspect, fork, resume, rename, and delete sessions; manage folders, working directories, surfaces, and adapters.\n- **Chat and turns:** accept messages, start or steer agent turns, track busy/stopped states, deliver unread messages, and run the model/tool loop.\n- **Multi-agent operation:** route model mentions, delegate work, message subagents, hand over responders, and run researcher or licensing agents.\n- **Tools and integrations:** execute shell commands, file operations, web search/fetch, script actions, and MCP-related calls; record tool activity.\n- **Scheduling and unread messages:** schedule delayed, timed, usage-reset, and turn-end messages; support send-now, edit, retract, and resume operations.\n- **Security and policy:** enforce author/model policies, sandbox path/URL/model restrictions, network vetting, and session access checks.\n- **Context management:** compose prompts, apply macros and skills, inject MCP/memory notes, compact contexts, and report context usage.\n- **Events and state:** emit session, turn, message, section, tool, schedule, and approval-related updates to subscribed clients.\n\n### Main public methods\n\n**Sessions**\n- `createSession(opts?)`\n- `forkSession(sessionId, opts?)`\n- `listSessions(query?)`\n- `getSession(id, opts?)`\n- `deleteSession(id)`\n- `",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "promptTokens": 55409,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 58.2020615136052,
+   "wallTps": 58.58983376466257,
+   "serverPromptTps": 2851.4391554453955,
+   "wallPromptTps": 2832.076595617096,
+   "firstTokenMs": 19564.795700000002,
+   "draftTokens": 957,
+   "draftAccepted": 514,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Yes — there is a race in `submitFriend` / `steerOnlyNow` / `startOrSteer` around the “busy” check.\n\nThe intended invariant is:\n\n> Once a send has passed the drain probes, nothing may await before the busy check and turn-key reservation/write.\n\nThat invariant is broken in `submitFriend`. After waiting for the drain probes, it does this:\n\n```ts\nif (!this.sandboxedNow(sessionId)) {\n  ...\n  return this.steerOnlyNow(opts, author, payload);\n}\n...\nthis.userTookOver(sessionId, subagentId);\nreturn this.startOrSteer(opts, author, payload, {});\n```\n\nAlthough these calls are returned without `await`, `steerOnlyNow` and `startOrSteer` are `async` functions. Their initial synchronous portion runs before the first `await`, but their completion does not. In particular, the busy check and subsequent log write are separated:\n\n```ts\nif (!this.isBusy(scheduleKey(sessionId, subagentId))) {\n  // ...\n  const done = this.holdTurn(...); // reserves the key\n  ...\n  return { ..., messageId: await messageId };\n}\n\nconst { entry } = await this.prepareUserMessage(...);\nawait this.tryNativeSteer(...);\n```\n\nFor a steer-only send, the sequence is:\n\n```ts\nif (!this.isBusy(key)) throw new SteerRefusedError(\"idle\");\nconst { entry } = await this.prepareUserMessage(...);\n```\n\n`prepareUserMessage` awaits metadata loading, registry detection, attachment saving, log appends, and so on. Therefore, between the",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

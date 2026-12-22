@@ -1,0 +1,132 @@
+{
+ "label": "n6-threads8",
+ "model": "mistral-nano",
+ "at": "2026-12-22T16:21:29.978Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23866,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 147.48,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 61.182918548583984,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23251,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 295.61,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 62.25517654418945,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 62.85868530023954,
+   "withPrompts": 57.14897610158739
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 67.18635569452398,
+   "withPrompts": 60.986050697549096
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 68.58756233416103,
+   "withPrompts": 56.487410571769985
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 66.56595962764058,
+   "withPrompts": 58.18296927897178
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 215,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 62.7620172345481,
+   "wallTps": 62.9412203387115,
+   "serverPromptTps": 136.57977313273852,
+   "wallPromptTps": 132.05826066494834,
+   "firstTokenMs": 1628.0693,
+   "draftTokens": 942,
+   "draftAccepted": 428,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "## Two-week Portugal itinerary for older travellers\n\n**Pace:** 13 nights, with no more than one hotel change most days and at least one quieter afternoon each week.  \n**Assumption:** you arrive in and depart from **Lisbon**. If your flights are already booked elsewhere, the train sections can still be rearranged.\n\n| Days | Base | Nights |\n|---|---|---:|\n| 1–4 | Lisbon | 4 |\n| 5 | Coimbra | 1 |\n| 6–7 | Porto | 2 |\n| 8–9 | Douro Valley | 2 |\n| 10–11 | Porto | 2 |\n| 12–14 | Lisbon | 3 |\n\n### Days 1–4: Lisbon — 4 nights\n\n**Why Lisbon:** an easy arrival point, good step-free hotels and transport, excellent food and healthcare, and enough attractions to fill four unhurried days.\n\n- **Day 1 — Arrive and settle in.** Stay in **Baixa/Chiado or near an metro station**, rather than somewhere on a steep hillside. Have a light dinner and turn in early.\n  - **Rain:** check into the hotel, visit a café and use a short museum visit instead of sightseeing outdoors.\n- **Day 2 — Central Lisbon.** Walk only the flatter parts around **Baixa, Praça do Comércio and the riverfront**; take the lift or an accessible tram toward **São Jorge Castle** if you wish, but the castle itself involves uneven surfaces.\n  - **Rain:** choose the **National Tile Museum** or the **Calouste Gulbenkian Museum**.\n-",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 204,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 67.062705045204,
+   "wallTps": 67.28205964656529,
+   "serverPromptTps": 137.06062997902973,
+   "wallPromptTps": 132.47758872085817,
+   "firstTokenMs": 1539.883099999999,
+   "draftTokens": 941,
+   "draftAccepted": 443,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo: Our hybrid-work recommendation**\n\n**For decision:** Thursday  \n**Team:** Nine people  \n**Pilot period:** Three months\n\n### Recommendation\n\nDo not require all nine of us to come into the office three days a week.\n\nRun a three-month pilot with **two shared office days each week**, chosen for work that benefits from being together. The other days can be worked remotely. We will keep one optional office day when we want to use it, but attendance on that day will not be required.\n\nThis gives us time to work together without making commuting and caregiving the price of participation. We will review the results at the end of the pilot and keep, change, or stop it based on evidence.\n\n### Options and costs\n\n| Option | Benefit | Main costs |\n|---|---|---|\n| **A. Remain fully remote** | No commuting or office-time constraints; easiest for people with caregiving responsibilities, long commutes, disabilities, or health limitations | Less informal learning, weaker relationships with new team members, and more difficulty separating work from home |\n| **B. Require the office three days a week for everyone** | Predictable time together; more face-to-face meetings and onboarding | Commuting time and cost, childcare or care responsibilities, accessibility problems, lost home-working time, and unequal pressure on managers to enforce attendance |\n| **C. Two shared office days, with remote work on other days** | A predictable core of team time while preserving flexibility for focused work and personal responsibilities | Some people may feel excluded if they cannot attend both days; we will need to explain how decisions and office time are chosen |\n| **D. Let each person choose",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1529,
+   "cachedTokens": 0,
+   "outputTokens": 729,
+   "serverTps": 68.23796005167975,
+   "wallTps": 68.80131374218445,
+   "serverPromptTps": 693.1319463924772,
+   "wallPromptTps": 671.3727746616092,
+   "firstTokenMs": 2277.423300000002,
+   "draftTokens": 614,
+   "draftAccepted": 350,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add `src/lru-cache.ts` and `src/lru-cache.test.ts`, using lazy expiration and an injectable clock so the cache needs no timers.ListFiles{\"path\": \"src\"}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1519,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 66.49538201596968,
+   "wallTps": 66.69576723169415,
+   "serverPromptTps": 702.524620967386,
+   "wallPromptTps": 685.6517729469787,
+   "firstTokenMs": 2215.410300000003,
+   "draftTokens": 934,
+   "draftAccepted": 494,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a self-contained implementation. One important cancellation detail: a queued job can be cancelled before it starts, while a running job receives the abort signal and must cooperate. The concurrency slot is released only when the running job actually settles, so cancellation cannot cause two jobs to run concurrently.\n\n### `src/engine/keyed-queue.ts`\n\n```ts\nexport type KeyedJob<T> = (signal: AbortSignal) => Promise<T>;\n\n/**\n * Runs jobs FIFO per key and at most `limit` jobs across all keys.\n *\n * Cancellation is cooperative for running jobs. An already queued job that is\n * aborted is rejected without starting. A job's own rejection never prevents\n * later jobs from running.\n */\nexport class KeyedQueue {\n  private readonly tails = new Map<string, Promise<void>>();\n  private readonly pending = new Set<PendingJob<unknown>>();\n  private active = 0;\n\n  constructor(private readonly limit: number) {\n    if (!Number.isInteger(limit) || limit < 1) {\n      throw new RangeError(\"KeyedQueue limit must be a positive integer\");\n    }\n  }\n\n  run<T>(\n    key: string,\n    job: KeyedJob<T>,\n    signal?: AbortSignal,\n  ): Promise<T> {\n    if (signal?.aborted) {\n      return Promise.reject(signal.reason);\n    }\n\n    // Keep every job for a key in this map until it settles. This is what\n    // preserves FIFO order even when earlier jobs are cancelled or fail.\n    const previous = this.tails.get(key) ?? Promise.resolve();\n    let releaseTail!: () => void;",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

@@ -1,0 +1,132 @@
+{
+ "label": "s7-draft1",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:09:00.356Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23151,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 156.93,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 58.0380973815918,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23153,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.94,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 58.81012725830078,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 59.05052219197863,
+   "withPrompts": 53.909256307226364
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 63.86814965101427,
+   "withPrompts": 58.08269247675473
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 63.050647994530316,
+   "withPrompts": 52.671234716268664
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 64.29301088000851,
+   "withPrompts": 55.986768795645354
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 212,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 58.93227336659599,
+   "wallTps": 59.07899758268147,
+   "serverPromptTps": 133.621729363936,
+   "wallPromptTps": 129.9331781857638,
+   "firstTokenMs": 1631.6079000000009,
+   "draftTokens": 671,
+   "draftAccepted": 345,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day, 13-night route** designed to avoid rushed days and unnecessary hotel changes. It uses **trains for Lisbon–Coimbra–Porto**, with a **rental car only for the Douro**. I would finish in Porto and fly out from there; if your flights are round-trip from Lisbon, see the final note before booking.\n\nAll journey times below are approximate and exclude transfers to and from stations. For travelers in their seventies, I have favored fewer stops, shorter walks, public transport or taxis where possible, and lodging that can be checked for step-free access and elevator service.\n\n## At a glance\n\n| Days | Base and nights | Reason |\n|---|---|---|\n| 1–3 | Lisbon, 3 nights | Easy arrival, good food and healthcare, and several low-key activities |\n| 4 | Coimbra, 1 night | A manageable stop on the train between Lisbon and Porto |\n| 5–7 | Porto, 3 nights | A pleasant, walkable city with good restaurants and easy day trips |\n| 8–9 | Douro, 2 nights | A scenic rail-and-boat trip with a car used only locally |\n| 10–11 | Porto, 2 nights | Recovery days after the Douro and a relaxing finish |\n| 12–13 | Lisbon, 2 nights | Needed only for the return-flight option; otherwise use these as extra Porto/Douro days |\n\n**My preferred version:** travel **Lisbon to Porto, one way**, and use days 12–13 for **Óbidos and a final relaxed Porto day**, avoiding a return to Lisbon.\n\n---",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 200,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 63.737577924562785,
+   "wallTps": 63.88246804863407,
+   "serverPromptTps": 130.66385338679402,
+   "wallPromptTps": 127.47228513510636,
+   "firstTokenMs": 1568.968499999999,
+   "draftTokens": 531,
+   "draftAccepted": 276,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** The nine-person team  \n**Subject:** Recommendation on office attendance  \n**Decision needed:** Thursday  \n\n## Recommendation\n\nDo not make three office days a week the default for all nine of us yet.\n\nFor three months, keep remote work as the default and require **one shared office day each week**. We will use the other days for focused work, meetings, and collaboration wherever they work best. After three months, we will use the results below to continue that arrangement, make changes, or stop the pilot.\n\nThis gives us regular time together without assuming that everyone needs the same schedule.\n\n## The options\n\n### 1. Remain fully remote\n\n**Benefits**\n- No commuting or fixed office attendance.\n- More time and flexibility for most people.\n- Easier to accommodate caring responsibilities, health needs, and different home circumstances.\n\n**Costs**\n- Less informal contact and fewer opportunities for some junior people to observe and ask questions.\n- More difficulty resolving some problems quickly.\n- The office may remain a cost even when it is little used.\n\n### 2. One shared office day each week — recommended\n\n**Benefits**\n- A regular opportunity for the whole team to work together.\n- Planning, problem-solving, and relationship-building without daily office attendance.\n- More room for individual and role-based needs.\n\n**Costs**\n- The office day must still suit different people. We will choose it in advance and avoid last-minute changes.\n- It may not provide enough coaching or observation for every junior colleague.\n- Some people will still need additional office time for particular tasks.\n\n### 3. Three fixed office days each week for everyone\n\n**Benefits**\n- More",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1529,
+   "cachedTokens": 0,
+   "outputTokens": 767,
+   "serverTps": 62.83793076334674,
+   "wallTps": 63.07729154509431,
+   "serverPromptTps": 657.3092313643375,
+   "wallPromptTps": 642.1678309196027,
+   "firstTokenMs": 2380.997500000005,
+   "draftTokens": 461,
+   "draftAccepted": 315,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add `src/lru-cache.ts` with lazy expiration (no timers), an injectable clock for testing, and a `bun:test` suite covering LRU ordering, TTL, eviction callbacks, and edge cases.bash{\"command\": \"pwd && ls -la && find . -maxdepth 2 -type f | head -80\", \"timeout\": 10000}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1518,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 64.13328689991414,
+   "wallTps": 64.31527910611844,
+   "serverPromptTps": 664.1407442865192,
+   "wallPromptTps": 649.3396775844564,
+   "firstTokenMs": 2337.7595,
+   "draftTokens": 628,
+   "draftAccepted": 414,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I only have the top of `src/engine.ts`, not the method bodies, so I can’t safely show exact call-site edits. I can provide the queue and tests, plus illustrate the integration pattern for methods such as `send` and `steer`.\n\nAdd `src/engine/keyed-queue.ts`:\n\n```ts\nexport class KeyedQueue {\n  private readonly running = new Map<string, number>();\n  private readonly pending = new Map<string, Array<QueuedJob<unknown>>>();\n  private active = 0;\n\n  constructor(\n    private readonly limit: number,\n  ) {\n    if (!Number.isInteger(limit) || limit < 1) {\n      throw new RangeError(\"KeyedQueue limit must be a positive integer.\");\n    }\n  }\n\n  /**\n   * Jobs for the same key run sequentially. Jobs for different keys run up to\n   * `limit` jobs concurrently.\n   *\n   * If `signal` is aborted before the job starts, the job is removed without\n   * being invoked. Cancellation cannot forcibly stop a job that is already\n   * running; the job itself should observe the signal.\n   */\n  add<T>(\n    key: string,\n    signal: AbortSignal | undefined,\n    job: (signal: AbortSignal) => Promise<T>,\n  ): Promise<T> {\n    if (signal?.aborted) {\n      return Promise.reject(abortError(signal));\n    }\n\n    return new Promise<T>((resolve, reject) => {\n      const entry: QueuedJob<unknown> = {\n        job: job as (signal: AbortSignal) => Promise<unknown>,\n        signal,",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

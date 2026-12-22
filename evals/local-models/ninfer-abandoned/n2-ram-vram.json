@@ -1,0 +1,132 @@
+{
+ "label": "n2-ram-vram",
+ "model": "mistral-nano",
+ "at": "2026-12-22T16:11:28.586Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23476,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 15.41,
+  "gpuClockMHz": 210,
+  "ramUsedGiB": 60.00714111328125,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23478,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 282.52,
+  "gpuClockMHz": 1920,
+  "ramUsedGiB": 61.09952926635742,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 49.2275960744811,
+   "withPrompts": 45.11071601446542
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 50.33945884162969,
+   "withPrompts": 46.475577669418065
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 46.22984005148676,
+   "withPrompts": 40.31734820594094
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 50.72920768219121,
+   "withPrompts": 43.72617578736124
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 217,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 50.14524474555773,
+   "wallTps": 49.333569305006186,
+   "serverPromptTps": 124.49112817130393,
+   "wallPromptTps": 113.45561652879978,
+   "firstTokenMs": 1912.6422000000002,
+   "draftTokens": 847,
+   "draftAccepted": 401,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day, 13-night itinerary**, assuming you **arrive in Lisbon and leave from Porto**. It keeps sightseeing manageable, avoids changing hotels more often than necessary, and uses **trains for Lisbon–Coimbra–Porto** plus **one rental-car period for the Alentejo and Douro**.\n\nTimes are approximate: April journey times can increase on busy roads, and walking distances below refer to the tour rather than an individual’s normal daily activity.\n\n## At a glance\n\n- **Days 1–4:** Lisbon — 4 nights  \n- **Days 5–6:** Évora — 2 nights  \n- **Day 7:** Return to Lisbon and collect the train  \n- **Days 8–9:** Coimbra — 2 nights  \n- **Days 10–11:** Porto — 2 nights  \n- **Days 12–13:** Douro Valley/Peso da Régua — 2 nights  \n- **Day 14:** Return to Porto and depart  \n\nThis involves three separate stays in the north/central route, but each has enough time to avoid an exhausting checklist.\n\n---\n\n## Days 1–4: Lisbon\n\n### Why stay here?\nLisbon has the best arrival connections, plenty of lift-equipped hotels, and enough indoor attractions for bad weather. Four nights let you take unhurried half-days rather than rushing between viewpoints.\n\n### Day 1 — Arrival and an easy neighbourhood stroll\n- **Stay:** Lisbon, ideally in **Baixa/Chiado** for transport and walkability, or **Príncipe Real** for a quieter setting with restaurants nearby.\n- **Travel:** Lisbon Humberto",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 203,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 50.18645322121186,
+   "wallTps": 50.43833625947997,
+   "serverPromptTps": 126.76974149901162,
+   "wallPromptTps": 119.01553398957573,
+   "firstTokenMs": 1705.6597000000038,
+   "draftTokens": 962,
+   "draftAccepted": 438,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** Project team  \n**From:** [Name]  \n**Date:** [Before Thursday’s meeting]  \n**Subject:** Recommendation on three office days per week  \n\n## Recommendation\n\nDo not make three fixed office days a week a permanent rule yet. Run a **12-week pilot** with three office days, but choose them around the work that actually needs to happen in person.\n\nThe pilot should have two fixed office days for team work and one flexible day, chosen by agreement. People should still be able to work from home on the other days. At the end of the 12 weeks, we keep the arrangement, change it, or stop it based on the measures below.\n\nThe reason for office time must be specific: help newer team members get started, solve complicated problems, and give the nine of us time to understand one another. Time spent on routine calls is not a sufficient reason.\n\n## Options\n\n| Option | What it means | Main benefit | Main drawback |\n|---|---|---|---|\n| **1. Keep the current arrangement** | No required office days; office time is arranged when useful. | Least disruption. More flexibility for travel, caring responsibilities, health needs, and individual working patterns. | Some people may get little in-person time. It can be harder to tell whether office time is reaching everyone who needs it. |\n| **2. Require three fixed office days each week** | The same three days apply to everyone. | Clear and simple. Everyone gets predictable face-to-face time. | Highest disruption and least flexibility. It may force people to travel for activities that could be done remotely. |\n| **3. Require three office days,",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1529,
+   "cachedTokens": 0,
+   "outputTokens": 759,
+   "serverTps": 47.3197208064057,
+   "wallTps": 46.36141629233746,
+   "serverPromptTps": 648.3476442612732,
+   "wallPromptTps": 630.1282663382794,
+   "firstTokenMs": 2426.4901000000027,
+   "draftTokens": 698,
+   "draftAccepted": 349,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add `src/lru-cache.ts` and `src/lru-cache.test.ts`. Expiration will be lazy—no timers—and the clock will be injectable so tests can control time directly.ListDirectory{\"path\": \".\"}ReadFile{\"path\": \"src/engine.ts\"}ReadFile{\"path\": \"package.json\"}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1521,
+   "cachedTokens": 0,
+   "outputTokens": 759,
+   "serverTps": 50.93905372724114,
+   "wallTps": 50.857226053660405,
+   "serverPromptTps": 656.9120340367677,
+   "wallPromptTps": 633.0803065490569,
+   "firstTokenMs": 2402.538799999995,
+   "draftTokens": 673,
+   "draftAccepted": 345,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll implement the queue with **per-key serialization**, a **global start limit**, and **pre-start cancellation**. A running job cannot be forcibly stopped by a queue, so I’ll pass it an abort signal for cooperative cancellation and make the tests cover that distinction.RunCommand{\"command\": \"pwd && ls\", \"timeout\": 10000}",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

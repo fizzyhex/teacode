@@ -1,0 +1,132 @@
+{
+ "label": "s3-small",
+ "model": "mistral-nano",
+ "at": "2026-12-22T16:58:37.397Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 21853,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 135.9,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 52.4708251953125,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 21855,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.89,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 53.925148010253906,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 54.53631859613464,
+   "withPrompts": 49.09262164935906
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 55.77990084863623,
+   "withPrompts": 51.00715393764293
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 54.05823342530244,
+   "withPrompts": 45.08744642012839
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 52.002938986138645,
+   "withPrompts": 28.61153613538039
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 214,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 54.352125873955494,
+   "wallTps": 54.65556620487238,
+   "serverPromptTps": 107.73187650302329,
+   "wallPromptTps": 102.24640609854895,
+   "firstTokenMs": 2092.9831000000013,
+   "draftTokens": 903,
+   "draftAccepted": 456,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day/13-night itinerary**, assuming you arrive and depart through **Lisbon**. It uses trains for the main cities, a one-way rental car for the Douro and Alentejo, and keeps every day fairly light. Journey times are approximate and exclude station transfers, waiting time and traffic.\n\n## At a glance\n\n| Days | Base | Main transport |\n|---|---|---|\n| 1–3 | Lisbon | Arrival, then walk and tram |\n| 4–5 | Coimbra | Train from Lisbon |\n| 6–8 | Porto | Train from Coimbra |\n| 9–10 | Peso da Régua, Douro | Pick up rental car; drive to Douro |\n| 11–12 | Évora | Drive to Alentejo |\n| 13 | Lisbon | Drive back, return car |\n| 14 | — | Departure |\n\n## Day by day\n\n### Day 1 — Arrive in Lisbon\n- **Stay:** Lisbon, preferably near **Baixa/Chiado** for walkability or **Príncipe Real** for a quieter, residential feel. Avoid relying on very steep streets if either parent has mobility difficulties.\n- **Transport:** Taxi or airport transfer to the hotel; avoid luggage on public transport.\n- **Plan:** Check in, have an early lunch and take an easy stroll if everyone feels up to it.\n- **Rain alternative:** Long lunch, hotel rest and a museum. The **Calouste Gulbenkian Museum** is a good full indoor option.\n- **Why Lisbon:** Two full sightseeing days make sense here, and it is the simplest arrival and departure airport.\n\n###",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 201,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 55.682750149148674,
+   "wallTps": 55.85685618612226,
+   "serverPromptTps": 121.30210385524036,
+   "wallPromptTps": 117.0160079645403,
+   "firstTokenMs": 1717.7137000000002,
+   "draftTokens": 169,
+   "draftAccepted": 68,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** Team of nine  \n**Subject:** Recommendation on office attendance  \n**Decision needed:** Thursday  \n\n### Recommendation\n\nDo not introduce a permanent three-day office rule yet. Run a 12-week pilot:\n\n- **Two fixed office days each week**, Tuesday and Thursday, for the whole team.\n- **One additional office day per person each week**, scheduled around the work that actually benefits from being together.\n- Remote work remains the default on the other two days.\n- No one has to come in for attendance to be counted. Attendance should not be used as a measure of effort or commitment.\n- Anyone who cannot attend on a particular day because of disability, caregiving, illness, or commuting costs should agree an alternative with their manager. That arrangement should not require them to explain private details to the group.\n- The pilot uses the office where the team already works. No new office space or hiring is included in this recommendation.\n\nThe reason for the pilot is to test whether office time improves the team’s work. It is not to test whether everyone can be watched while they work.\n\n### Options\n\n| Option | What it means | Main benefit | Main costs |\n|---|---|---|---|\n| **A. Three fixed office days for everyone** | Everyone works in the office Monday, Wednesday, and Friday, for example. | Very simple to coordinate. Meetings and handovers are predictable. | Commuting and childcare costs for every attendee; less time for focused work; possible problems for people with disabilities or limited transport. It can also make remote collaborators wait or hold meetings at inconvenient times. |\n| **B. Three office days with different schedules for different people",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1532,
+   "cachedTokens": 0,
+   "outputTokens": 727,
+   "serverTps": 53.874388923621545,
+   "wallTps": 54.15090478777687,
+   "serverPromptTps": 591.8637433851885,
+   "wallPromptTps": 573.7368725857731,
+   "firstTokenMs": 2670.2136000000028,
+   "draftTokens": 452,
+   "draftAccepted": 240,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add a small, timer-free cache with injected time and explicit eviction reasons, plus tests covering expiry, LRU ordering, replacement, cleanup, and callbacks.List{\"path\": \".\"}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1517,
+   "cachedTokens": 0,
+   "outputTokens": 159,
+   "serverTps": 51.56296988999954,
+   "wallTps": 52.63557132564657,
+   "serverPromptTps": 622.51892660666,
+   "wallPromptTps": 605.4656264152536,
+   "firstTokenMs": 2505.5097000000096,
+   "draftTokens": 136,
+   "draftAccepted": 78,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll inspect the engine’s session operations and existing test conventions, then add a reusable queue, integrate it at a real serialization boundary, and test ordering, limits, cancellation, and error isolation.bash{\"command\": \"pwd && printf '\\\\n--- top-level ---\\\\n' && ls -la && printf '\\\\n--- git status ---\\\\n' && git status --short\", \"env\": null}",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

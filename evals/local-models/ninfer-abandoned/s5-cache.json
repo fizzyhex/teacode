@@ -1,0 +1,132 @@
+{
+ "label": "s5-cache",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:03:23.150Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23451,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 134.37,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 58.112998962402344,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23453,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.12,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 58.79066467285156,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 59.10809292413741,
+   "withPrompts": 53.863537946957166
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 62.67801642521947,
+   "withPrompts": 57.379937467971736
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 61.704122939829695,
+   "withPrompts": 51.59445685698297
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 59.686860413678936,
+   "withPrompts": 39.14863165126701
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 214,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 59.07567291681318,
+   "wallTps": 59.2324838862457,
+   "serverPromptTps": 131.2025226198667,
+   "wallPromptTps": 126.51462092229039,
+   "firstTokenMs": 1691.5041,
+   "draftTokens": 860,
+   "draftAccepted": 400,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’d plan this as a **14-day, 13-night trip from Lisbon to Porto**, using an open-jaw flight: arrive in Lisbon and depart from Porto. That avoids backtracking.\n\nIt assumes a Day 1 arrival and a Day 14 departure, with about **four overnight stops** rather than constant hotel changes. Late April is usually mild, but pack layers and a waterproof jacket; heavy rain is still possible.\n\n## Before you go\n\n- **Trains:** Book Lisbon–Porto and Lisbon–Coimbra high-speed services in advance. Use taxis or hotel-arranged transport locally in Lisbon.\n- **Rental car:** Collect it when you leave the train network and return it in Porto. Reserve an automatic if needed, and ask for a vehicle no larger than necessary—narrow streets and parking can be annoying with a big car.\n- **Pace:** Keep one lighter day in Lisbon and one in Porto. For your parents, a daily sightseeing radius of roughly 1–2 km, with a stop for coffee or lunch, is plenty.\n- **Lodging areas:** Choose hotels near the centre or station where specified, but request a ground-floor room, lift access, and minimal stairs. Confirm step-free access rather than relying on “central.”\n\n## Day-by-day itinerary\n\n### Day 1 — Arrive in Lisbon\n**Stay:** Lisbon, night 1 of 4. Stay around **Baixa–Chiado** for walkable dining and easy taxi access. It is generally easier with older travellers than Alfama or the steepest parts of Estrela.\n\nTake a taxi to the hotel, settle in, and have an early dinner.",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 201,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 62.63317700692358,
+   "wallTps": 62.7938339401409,
+   "serverPromptTps": 137.89133010663048,
+   "wallPromptTps": 132.80253722881267,
+   "firstTokenMs": 1513.5253000000012,
+   "draftTokens": 952,
+   "draftAccepted": 430,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** The nine-person team  \n**From:** [Name]  \n**Date:** [Date]  \n**Subject:** Recommendation on office attendance for the next three months  \n\n**Recommendation**\n\nDo not make three fixed office days a week permanent yet. Run a three-month pilot with **one required anchor day and one optional day each week**, plus a small team social or working session once a month. Use the first two weeks to establish a baseline and agree on the rules. At the end of three months, we will keep, change, or stop the arrangement using the measures below.\n\nThe purpose of the pilot is to find out whether being together improves work that cannot be done as well remotely. It is not to prove that office attendance is always better.\n\n**Options considered**\n\n| Option | How it would work | Main benefit | Main cost |\n|---|---|---|---|\n| **1. Keep the current flexible arrangement** | No required office days; anyone may come in when useful. | Least disruption; easiest for commuters, caregivers, and people with access needs. | We may lose informal contact and spend effort coordinating without knowing why. |\n| **2. Require three fixed office days each week** | Everyone comes in on the same three days. | Clear routine; easiest to schedule shared work. | Highest disruption and cost; easiest to turn attendance into the goal rather than the work. |\n| **3. Use one anchor day and one optional day** | The team meets in the office one fixed day each week; attendance on a second day is optional. A monthly working or social session is added if useful. | Preserves regular contact while reducing the cost for",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1533,
+   "cachedTokens": 0,
+   "outputTokens": 761,
+   "serverTps": 61.282737359250085,
+   "wallTps": 61.86231702947898,
+   "serverPromptTps": 655.3956009317135,
+   "wallPromptTps": 632.4042710926105,
+   "firstTokenMs": 2424.082300000002,
+   "draftTokens": 674,
+   "draftAccepted": 351,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add a small, timer-free cache beside `engine.ts`, with lazy expiration and an injectable clock so the `bun:test` suite can be fully deterministic.bash{\"command\": \"pwd && ls -la && find src -maxdepth 2 -type f | sort | sed -n '1,120p'\", \"timeout\": 10}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1523,
+   "cachedTokens": 0,
+   "outputTokens": 269,
+   "serverTps": 58.85729742970841,
+   "wallTps": 60.15989242333734,
+   "serverPromptTps": 661.7414218672387,
+   "wallPromptTps": 643.6643647459578,
+   "firstTokenMs": 2366.1399999999994,
+   "draftTokens": 269,
+   "draftAccepted": 126,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll inspect the engine’s send/update paths and the existing test conventions, then add the queue with tests and wire two suitable methods without changing their behavior.code_tool{\"command\": \"pwd && ls -la && find . -maxdepth 3 -type f \\\\( -name 'engine.ts' -o -name '*queue*' -o -name '*engine*test*' -o -name 'package.json' -o -name 'bunfig.toml' \\\\) -print\", \"is_error\": false}",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

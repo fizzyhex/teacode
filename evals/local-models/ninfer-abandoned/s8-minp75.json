@@ -1,0 +1,132 @@
+{
+ "label": "s8-minp75",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:11:13.258Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23151,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 136.01,
+  "gpuClockMHz": 1920,
+  "ramUsedGiB": 58.718502044677734,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23153,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.74,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 59.258235931396484,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 55.173862434701206,
+   "withPrompts": 50.33588066479522
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 59.12476901982299,
+   "withPrompts": 54.07851898877944
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 61.95004511824558,
+   "withPrompts": 51.82037200583468
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 62.57923849200879,
+   "withPrompts": 54.69874651999925
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 213,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 55.1026918650684,
+   "wallTps": 55.295164398415416,
+   "serverPromptTps": 123.13654090725963,
+   "wallPromptTps": 118.4475694336316,
+   "firstTokenMs": 1798.2639999999992,
+   "draftTokens": 668,
+   "draftAccepted": 325,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day/13-night route from Lisbon to Porto**, with no backtracking. It avoids Alfama, the Douro’s steep side roads, and a long country-car section, while allowing for cobbles, queues, and older knees. Travel times are approximate; check train schedules and lift operations before booking.\n\n## Days 1–4: Lisbon — 3 nights\n\n**Why stay:** Enough time to settle in after arrival, plus day trips without changing hotels.\n\n**Where to stay:** **Baixa/Rossio**, close to a station and daily necessities. It is central and comparatively easy to navigate, though still cobbled. Avoid Alfama for this trip: its narrow lanes, stairs, and slopes are particularly demanding.\n\n### Day 1 — Arrival and an easy orientation\n- **Getting there:** Allow roughly **45–60 minutes from Lisbon Airport to Baixa**, depending on traffic and your transport choice.\n- **Plan:** Check in, have an early dinner, and take only a short walk around Praça do Comércio or Rossio if everyone feels well.\n- **Rain:** Stay near the hotel, visit a café, or book a gentle museum visit rather than attempting a long walk.\n- **Knees:** Cobbles and occasional curbs can be tiring; use a taxi for the return to the hotel.\n\n### Day 2 — Belém without excessive walking\n- **Getting there:** Take the suburban train toward **Cais do Sodré–Belém**; allow about **30–40 minutes door to door**, including waiting and walking to the station.\n- **Plan:** Visit the ** Jerónimos Monastery**, see the exterior of the",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 200,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 59.11559771980218,
+   "wallTps": 59.23732208391687,
+   "serverPromptTps": 127.29008385425209,
+   "wallPromptTps": 122.9593058799634,
+   "firstTokenMs": 1626.5543999999973,
+   "draftTokens": 176,
+   "draftAccepted": 90,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** Nine-person team  \n**From:** [Name]  \n**Date:** Thursday  \n**Subject:** Office attendance: options, three-month trial, and decision rules\n\n## Recommendation\n\nDo not start with a blanket rule requiring everyone to come into the office three fixed days each week. Run a three-month pilot instead, with a clear purpose for each office day.\n\nThe pilot would have:\n\n- **Two fixed team days:** Tuesday and Wednesday in the office.\n- **One flexible day:** Thursday in the office or remote, based on work that needs to happen that day.\n- **Friday remote:** For focused work and appointments unless the team later agrees otherwise.\n\nThe purpose of the office days would be explicit:\n\n1. Tuesday: mentoring, onboarding, and working through problems together.\n2. Wednesday: team planning, decisions, and handovers.\n\nThursday would remain flexible so that a meeting or piece of focused work does not automatically require a commute. After three months, we would keep, change, or stop the arrangement using the measures and decision rules below.\n\nThis is preferable to imposing three identical days now because it tests whether office time is improving work, rather than treating attendance itself as the goal.\n\n## Options considered\n\n| Option | What it means | Main benefit | Main drawback |\n|---|---|---|---|\n| **A. Three fixed office days** | Everyone works in the office on the same three days each week. | Simple to manage; consistent face-to-face time. | Commutes and disruptions affect everyone, including people for whom the office adds little. |\n| **B. Two fixed days and one flexible day** | Tuesday and Wednesday in the office;",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1525,
+   "cachedTokens": 0,
+   "outputTokens": 764,
+   "serverTps": 61.59376142219171,
+   "wallTps": 62.097777011082286,
+   "serverPromptTps": 656.5041262898692,
+   "wallPromptTps": 632.6954173144875,
+   "firstTokenMs": 2410.322500000002,
+   "draftTokens": 599,
+   "draftAccepted": 338,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll add `src/lru-cache.ts` and `src/lru-cache.test.ts`, using lazy expiration so no timers are needed.Read{\"path\": \"/testbed/package.json\"}Read{\"path\": \"/testbed/src/engine.ts\", \"limit\": 40}Glob{\"pattern\": \"src/**/*.test.ts\", \"root\": \"/testbed\"}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1521,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 62.49450920370932,
+   "wallTps": 62.70570712959294,
+   "serverPromptTps": 658.9437249062013,
+   "wallPromptTps": 642.0411319155601,
+   "firstTokenMs": 2369.0071000000025,
+   "draftTokens": 822,
+   "draftAccepted": 460,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’ll use a per-key FIFO with a shared concurrency limit. A queued job’s abort signal will cancel it before it starts; an already-running job receives the signal and must cooperate with cancellation.\n\n```ts\n// src/engine/keyed-queue.ts\n\nexport type QueueJob<T> = (signal: AbortSignal) => T | Promise<T>;\n\ninterface QueueOptions {\n  signal?: AbortSignal;\n}\n\ninterface Job {\n  key: string;\n  run: QueueJob<unknown>;\n  signal?: AbortSignal;\n  resolve: (value: unknown) => void;\n  reject: (reason: unknown) => void;\n  started: boolean;\n  cancelled: boolean;\n}\n\nfunction abortError(): DOMException {\n  return new DOMException(\"The operation was aborted.\", \"AbortError\");\n}\n\nexport class KeyedQueue {\n  private readonly queues = new Map<string, Job[]>();\n  private active = 0;\n\n  constructor(private readonly limit = 1) {\n    if (!Number.isInteger(limit) || limit < 1) {\n      throw new RangeError(\"KeyedQueue limit must be a positive integer.\");\n    }\n  }\n\n  /**\n   * Jobs with the same key run one at a time, in submission order. At most\n   * `limit` jobs across all keys run concurrently.\n   *\n   * Aborting before a job starts prevents it from running. Aborting a running\n   * job forwards the signal; the job must observe it and settle appropriately.\n   * A job rejection rejects only that job's promise.\n   */\n  enqueue<T>(\n    key: string,\n    run: QueueJob<T>,\n    options:",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

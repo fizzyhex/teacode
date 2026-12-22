@@ -1,0 +1,132 @@
+{
+ "label": "l1-512",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:27:54.531Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 22951,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 143.45,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 56.616111755371094,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23931,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.96,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 57.47915267944336,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 60.36215022812592,
+   "withPrompts": 30.47534732491449
+  },
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 54.38642066153113,
+   "withPrompts": 28.798726492887123
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 63.59964083921932,
+   "withPrompts": 18.512467684173597
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 52.603195880405934,
+   "withPrompts": 16.742578072573384
+  }
+ ],
+ "results": [
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "promptTokens": 20971,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 60.02852569624023,
+   "wallTps": 60.483366033766686,
+   "serverPromptTps": 1270.8779241789903,
+   "wallPromptTps": 1260.1240460558724,
+   "firstTokenMs": 16642.0124,
+   "draftTokens": 816,
+   "draftAccepted": 494,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "## Overview\n\n`src/engine.ts` defines **`SessionEngine`**, the central orchestration layer for teacode’s daemon. It connects session persistence, AI model providers, background turns, tools, scheduling, subagents, sandboxes, approvals, and client event delivery.\n\nIn practical terms, it coordinates the full lifecycle of a chat session:\n\n- Creating, listing, forking, and lab-marking sessions.\n- Starting, stopping, steering, and following up on agent turns.\n- Managing main-chat and subagent activity.\n- Integrating Claude Code and other vendor agents.\n- Running shell, web, browser-related, and CLI-reported tools.\n- Scheduling messages and handing conversations between models.\n- Enforcing author access, model policies, and sandbox restrictions.\n- Managing MCP, agent memory, skills, approvals, usage limits, and magic images.\n- Emitting daemon events and updating session summaries for clients.\n\nThe supplied excerpt ends partway through `enrichSummary`, so additional methods may appear later in the full file.\n\n## Main public methods\n\n### Session lifecycle\n\n- **`createSession(opts?)`** — Creates a session and emits its summary; optionally marks it as a hidden prose-lab session.\n- **`forkSession(sessionId, opts?)`** — Copies a session into a new one, optionally excluding an in-flight turn and choosing whether to copy native vendor conversations.\n- **`listSessions(query?)`** — Lists session summaries, enriched with current turn, tool, approval, schedule, and error state.\n\n### Events and configuration\n\n- **`onEvent(listener)`** — Subscribes to daemon events; returns an unsubscribe function.\n- **`setDeviceDirectory(dir)`",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "promptTokens": 20974,
+   "cachedTokens": 0,
+   "outputTokens": 945,
+   "serverTps": 53.87761412300291,
+   "wallTps": 54.507246980997174,
+   "serverPromptTps": 1369.526406354874,
+   "wallPromptTps": 1358.081655206663,
+   "firstTokenMs": 15443.843099999998,
+   "draftTokens": 682,
+   "draftAccepted": 362,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "A concrete race is in error tracking for a session that runs its main turn and a subagent turn concurrently:\n\n```ts\n// Sessions whose latest turn or subagent ended in an error\n// (cleared on next turn).\nprivate readonly sessionErrors = new Map<string, boolean>();\n```\n\nTurns are tracked by **turn key** elsewhere:\n\n```ts\nconst key = subagentId ? `${sessionId}:${subagentId}` : sessionId;\nthis.activeModels.get(key);\n```\n\nBut `sessionErrors` is keyed only by `sessionId`. If both turns finish around the same time:\n\n1. The subagent turn fails and sets `sessionErrors.set(sessionId, true)`.\n2. The main turn succeeds and clears `sessionErrors.delete(sessionId)`.\n3. The session is left appearing error-free, even though its subagent failed.\n\nThe reverse ordering can also make a successful session look failed. Since “latest” is determined by completion timing rather than by turn identity, the last writer silently wins.\n\nThe error state needs to be tracked per turn key—`sessionId` for the main turn and `sessionId:subagentId` for a subagent—and then aggregated when producing a session-level error status. That avoids one concurrent turn overwriting another turn’s result.",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "promptTokens": 55407,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 63.20684702041255,
+   "wallTps": 63.72784534628651,
+   "serverPromptTps": 1418.581876160365,
+   "wallPromptTps": 1412.774744904431,
+   "firstTokenMs": 39218.56629999999,
+   "draftTokens": 800,
+   "draftAccepted": 498,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "`src/engine.ts` defines **`SessionEngine`**, the daemon’s central coordinator for teacode chat sessions. It connects the session store, model registry, streaming agent loop, tools, storage, schedules, sandboxing, approvals, and vendor-agent integrations.\n\nIts main responsibilities are:\n\n- Creating, loading, resuming, forking, renaming, and deleting sessions.\n- Sending user messages, steering active turns, editing/retracting unread messages, and sending messages immediately.\n- Running model turns and tool calls through the built-in agent loop or native vendor agents.\n- Managing subagent routing, delegation, handovers between models, and background answers.\n- Scheduling messages by delay, time, turn end, or usage reset.\n- Managing sections, notes, attachments, pinning, checkboxes, and script actions.\n- Providing sandbox path, URL, model, and filesystem restrictions.\n- Integrating shell commands, web search/fetch, browser-related commands, approvals, asks, and vendor events.\n\n## Main public methods\n\n### Configuration and events\n\n- `onEvent(listener)` — subscribe to daemon events.\n- `setDeviceDirectory(dir)` / `deviceLabelOf(deviceId)` — configure and resolve peer-device labels.\n- `setAuthorAccessCheck(check)` — set who may chat or drive a session.\n- `setModelPolicy(policy)` — restrict which models an author or agent may use.\n- `setContextNoteProvider(provider)` / `setLabContextNoteProvider(provider)` — add per-message context notes.\n- `markLabSession(sessionId)` / `isLabSession(sessionId)` — mark and query hidden prose-lab sessions.\n- `setDaemonHttpUrl",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "promptTokens": 55412,
+   "cachedTokens": 0,
+   "outputTokens": 962,
+   "serverTps": 52.207148468965066,
+   "wallTps": 52.71896874411934,
+   "serverPromptTps": 1419.2573064319956,
+   "wallPromptTps": 1413.8165706594157,
+   "firstTokenMs": 39193.20310000001,
+   "draftTokens": 449,
+   "draftAccepted": 262,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "There’s a race in the turn cleanup inside `runAgentLoop`:\n\n```ts\nif (this.activeTurns.get(turnKey) === abortController) {\n  this.activeTurns.delete(turnKey);\n}\nthis.activeTurnInfo.delete(turnKey);\n\n// “Just this turn” network answers end with the session's last running turn.\nthis.sandbox.onTurnEnded(sessionId);\n```\n\n`turnKey` distinguishes turns (`sessionId` versus `sessionId:subagentId`), so the main turn and a subagent turn can run concurrently. However, `sandbox.onTurnEnded(sessionId)` is called for **every** turn ending, without checking whether another turn for that session is still active.\n\nFor example:\n\n1. The main turn and a subagent turn are both running.\n2. The subagent turn finishes and removes its own `activeTurns` entry.\n3. Its cleanup still calls `sandbox.onTurnEnded(sessionId)`, even though the main turn is still running.\n4. If that method revokes temporary network grants or otherwise performs session-level sandbox cleanup, it can affect the still-running main turn.\n\nThe cleanup should be conditioned on no other turn for that session remaining, for example by checking `this.isTurnRunning(sessionId)` after removing the finished turn’s controller, or by making sandbox cleanup track the number of active turns.",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

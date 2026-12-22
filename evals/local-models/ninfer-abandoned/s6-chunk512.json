@@ -1,0 +1,132 @@
+{
+ "label": "s6-chunk512",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:06:51.469Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 22523,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 155.89,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 57.20319747924805,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 22525,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 296.54,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 57.927947998046875,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 58.709175136414146,
+   "withPrompts": 52.9370389398448
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 62.21641051182961,
+   "withPrompts": 56.85314121294812
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 58.74616005971323,
+   "withPrompts": 51.15795225588183
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 56.223033779024234,
+   "withPrompts": 49.092210482563075
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 217,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 58.59806349839672,
+   "wallTps": 58.832355449103936,
+   "serverPromptTps": 117.48124116928159,
+   "wallPromptTps": 113.12495542772494,
+   "firstTokenMs": 1918.2327999999998,
+   "draftTokens": 637,
+   "draftAccepted": 315,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **14-day/13-night itinerary**, arriving in Lisbon and departing from Lisbon. It favors the high-speed rail corridor, uses a rental car only for the Douro and Évora portions, and keeps the walking optional and manageable.\n\n**Assumptions:** central hotels with elevators where possible, no more than one major sight per half-day, and a late-morning start on travel days. Times are approximate; check exact train and ferry schedules for late April.\n\n## Days 1–4: Lisbon — 4 nights\n\n**Why:** Portugal’s best base for easy arrival, accessible viewpoints, museums, and day trips. Stay near **Baixa/Chiado or Parque**, rather than in Alfama, where streets are steep and cobbled.\n\n**Where to stay:** A central hotel near Baixa, Chiado, or Parque, requesting an elevator and step-free access. Avoid the steepest parts of Alfama and Graça.\n\n### Day 1 — Arrival and an easy orientation\n- Take a licensed taxi or prearranged transfer to your hotel.\n- Keep the afternoon free for a short waterfront stroll and an early dinner.\n- If energy allows, ride the **Elevador da Glória** and enjoy the viewpoint; otherwise enjoy the view from street level.\n\n**Rain plan:** Go directly to the hotel, have a long lunch, and visit the **National Coach Museum** or a small café.\n\n**Knee note:** Avoid Alfama’s steps and hills on arrival day. Taxis are preferable to walking between Chiado and Baixa.\n\n### Day 2 — Historic center without overdoing it\n- Visit **São Jorge Castle** in the",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 199,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 62.11243178318514,
+   "wallTps": 62.30476621838743,
+   "serverPromptTps": 133.26922123896176,
+   "wallPromptTps": 128.7449912375773,
+   "firstTokenMs": 1545.6911999999975,
+   "draftTokens": 945,
+   "draftAccepted": 439,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** Team  \n**From:** [Name]  \n**Date:** [Thursday’s date]  \n**Subject:** Recommendation for a 12-week office-attendance pilot  \n\n### Recommendation\n\nDo not require everyone to come in three days a week for the first 12 weeks. Start with **one required team day each week**, with the office otherwise available as needed. On that day, protect time for junior–senior work and coordination between our two groups. Add a **monthly full-team day** focused on work that benefits from being together.\n\nAfter 12 weeks, keep, change, or stop the arrangement based on the measures below. This gives us a clearer reason to require attendance than a fixed three-day rule, while still testing whether more office time is needed.\n\n### Options\n\n| Option | What it means | Main benefit | Main drawback |\n|---|---|---|---|\n| **A. Stay fully remote** | No required office attendance. People book space or meet when useful. | Lowest cost and fewest scheduling constraints. | Less informal contact; junior staff and people new to the team may get fewer opportunities to learn by observation. |\n| **B. Require three office days each week** | Everyone sets aside the same three days for office work. | Predictable and simple; most face-to-face contact. | Highest cost for commuting and caregiving; may fill the office with calls rather than the work that needs people together. |\n| **C. Purpose-based pilot — recommended** | One required team day weekly, a monthly full-team day, and flexible office use otherwise. Junior–senior and cross-group work is scheduled deliberately. | Office time",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1524,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 58.53265868312481,
+   "wallTps": 58.810383561321586,
+   "serverPromptTps": 610.3931448524213,
+   "wallPromptTps": 590.1334336611797,
+   "firstTokenMs": 2582.466800000002,
+   "draftTokens": 839,
+   "draftAccepted": 492,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’ll add `src/lru-cache.ts` with lazy expiry (no timers), plus `src/lru-cache.test.ts` using `bun:test` and a controllable clock.Write{\"path\": \"src/lru-cache.ts\", \"content\": \"/** The reason an entry was removed from an {@link LruCache}. */\\nexport type EvictionReason = \\\"capacity\\\" | \\\"expired\\\" | \\\"delete\\\";\\n\\n/**\\n * Options for an {@link LruCache}.\\n *\\n * @template K The key type.\\n * @template V The value type.\\n */\\nexport interface LruCacheOptions<K, V> {\\n  /** Maximum number of entries the cache may contain. */\\n  readonly maxSize: number;\\n  /** Default lifetime of an entry, in milliseconds. */\\n  readonly ttlMs: number;\\n  /**\\n   * Called after an entry has been removed.\\n   *\\n   * Capacity eviction is least-recently-used first. Expiration is checked\\n   * lazily, so this callback runs when an operation observes an expired entry,\\n   * not at its expiration instant. Deletions can be reported as well.\\n   */\\n  readonly onEvict?: (\\n    key: K,\\n    value: V,\\n    reason: EvictionReason,\\n  ) => void;\\n}\\n\\n/** A cache entry and the monotonic time at which it expires. */\\ninterface Entry<V> {\\n  readonly value: V;\\n  readonly expiresAt: number;\\n}\\n\\n/**\\n * A size-bounded least-re",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1520,
+   "cachedTokens": 0,
+   "outputTokens": 1001,
+   "serverTps": 56.052111872616415,
+   "wallTps": 56.34048937551897,
+   "serverPromptTps": 605.6071251271974,
+   "wallPromptTps": 583.7341929484991,
+   "firstTokenMs": 2603.924899999998,
+   "draftTokens": 900,
+   "draftAccepted": 444,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll keep the queue independent of the engine and make cancellation explicit: an aborted job is skipped if it has not started, while a running job receives the signal and must cooperate with it.Kimii will provide the queue, focused tests, and a concrete two-method usage pattern for `src/engine.ts`.Kimii will use a standalone `src/keyed-queue.ts` so the engine does not need another large import block.Kimii will define the public operation as `enqueue<T>({ key, run, signal? })`, returning the job’s result or a rejection.Kimii will use `DOMException(\"...\", \"AbortError\")` for cancellation, since the repository is TypeScript/Bun.Kimii will treat `maxConcurrency` as the total number of running jobs across all keys, with `validate` enforcing a positive integer.Kimii will preserve per-key FIFO order even when a job fails or is cancelled.Kimii will make the caller responsible for passing `ctx.signal` into long-running engine work.Kimii will show usage in `SessionEngine` methods that mutate session state.Kimii will avoid claiming the queue makes unrelated engine state atomic.Kimii will include tests for ordering, global limit, failures, and cancellation.Kimii will run the tests with `bun test src/keyed-queue.test.ts` if the project supports it.Kimii will provide complete code rather than pseudocode.",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

@@ -1,0 +1,132 @@
+{
+ "label": "s9-cpu20",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:13:18.679Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23123,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 147.11,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 57.712371826171875,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 23125,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 295.91,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 58.65092086791992,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 56.46715759246535,
+   "withPrompts": 51.03804810726795
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 64.02872840280425,
+   "withPrompts": 58.24989311087729
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 60.07496879918473,
+   "withPrompts": 40.74684007303204
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 53.07682228085188,
+   "withPrompts": 30.6324787086433
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 214,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 56.512498379823136,
+   "wallTps": 56.575883205255515,
+   "serverPromptTps": 115.09521009232249,
+   "wallPromptTps": 110.75584133552914,
+   "firstTokenMs": 1932.1779999999999,
+   "draftTokens": 900,
+   "draftAccepted": 375,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **northbound, 14-day itinerary for two older adults**, with only five hotel changes and no more than one substantial travel day in a row. It assumes you can fly into **Lisbon** and out of **Porto**; if flights force a round trip, the simplest change is to return to Lisbon by train on Day 14.\n\nTravel times are approximate door-to-station or station-to-station times, not including luggage stops. Reserve trains and car pick-up in advance, and request **step-free rooms, lifts where available, and ground-floor accessibility** when booking.\n\n## Days 1–4: Lisbon — 4 nights\n\n**Why Lisbon:** It gives everyone several days to recover from the journey and adjust before the smaller towns. The main sights can be seen without rushing, and there are good options for taxis and rainy-day museums.\n\n**Where to stay:** Near **Príncipe Real, Baixa, or the edge of Chiado**, rather than on Alfama’s steep lanes. Stay close to a metro station if possible.\n\n### Day 1 — Arrive and settle in\n- Keep the schedule light: check in, have an early dinner, and take a short walk only if everyone feels comfortable.\n- **Rain plan:** No sightseeing required. Use a taxi directly to dinner or enjoy a hotel drink.\n\n### Day 2 — Historic centre without the worst hills\n- Take a taxi between sights rather than walking the entire route.\n- Visit the **Jerónimos Monastery** and see **Belém Tower from outside**. The monastery has stairs and uneven surfaces; its cloisters are the more rewarding stop for limited mobility.",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 204,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 63.93302508782526,
+   "wallTps": 64.14241577567854,
+   "serverPromptTps": 132.66017399162172,
+   "wallPromptTps": 128.11755866214122,
+   "firstTokenMs": 1592.2875999999997,
+   "draftTokens": 969,
+   "draftAccepted": 470,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo**\n\n**To:** The nine-person team  \n**From:** [Your name]  \n**For:** Thursday’s decision meeting  \n**Subject:** Office attendance: a three-month pilot rather than an immediate permanent rule\n\n### Recommendation\n\nDo not make three fixed office days a week permanent yet. Run a three-month pilot with **two shared office days each week and one additional day that people can use for onboarding, mentoring, or team work**.\n\nEveryone should know the shared days in advance. The third day can vary so we do not force the same commute, childcare arrangement, or treatment of illness on all nine people.\n\nThis gives us time to test whether office time is actually producing useful work. It also avoids treating every job and every person’s circumstances as identical.\n\n## Options\n\n### Option 1: Stay fully remote\n\n**What it means:** No required office attendance.\n\n**Benefits:** Less disruption, no commuting costs, and no need to rearrange work around office days.\n\n**Costs:**\n- Newer employees may get fewer chances to learn informally from experienced colleagues.\n- Managers may have to work harder to create clear handovers and informal contact.\n- Some team members may lose access to equipment, quiet space, or other facilities at the office.\n- People who already spend much of the day alone may have few in-person interactions.\n\n**Best when:** Our work is already well documented, communication is reliable, and nobody needs hands-on onboarding.\n\n### Option 2: Require all nine people in the office three days every week\n\n**What it means:** The same three days for everyone.\n\n**Benefits:** Simple to understand and easy to schedule. Everyone gets the same amount",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1529,
+   "cachedTokens": 0,
+   "outputTokens": 321,
+   "serverTps": 59.81116903677458,
+   "wallTps": 60.62979234693999,
+   "serverPromptTps": 615.5218590772969,
+   "wallPromptTps": 597.1927254973758,
+   "firstTokenMs": 2560.3125,
+   "draftTokens": 280,
+   "draftAccepted": 187,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll check the repository’s test conventions, then add the cache and a fake-clock test suite alongside it.run{\"command\": \"pwd && ls -la && find src -maxdepth 2 -type f | sort | sed -n '1,160p'\", \"run_id\": \"d6ffa60e-df3e-4830-a34f-750b9eca19a1\"}run{\"command\": \"cat package.json 2>/dev/null; printf '\\\\n--- tsconfig ---\\\\n'; cat tsconfig.json 2>/dev/null; printf '\\\\n--- bunfig ---\\\\n'; cat bunfig.toml 2>/dev/null\", \"run_id\": \"d6ffa60e-df3e-4830-a34f-750b9eca19a1\"}",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1520,
+   "cachedTokens": 0,
+   "outputTokens": 176,
+   "serverTps": 51.76089836806761,
+   "wallTps": 53.800777442754374,
+   "serverPromptTps": 643.5263891332103,
+   "wallPromptTps": 621.3821607804256,
+   "firstTokenMs": 2446.159700000004,
+   "draftTokens": 151,
+   "draftAccepted": 103,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll inspect the engine’s send/turn flow and test conventions, then add the queue with focused tests and wire two concrete methods to it.run{\"command\": \"pwd && ls -la && find . -maxdepth 2 -type f | head -80\", \"run_id\": \"44e31a6e-1a59-45fe-a71b-f7f567110561\"}",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

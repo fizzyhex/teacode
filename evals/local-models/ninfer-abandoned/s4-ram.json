@@ -1,0 +1,132 @@
+{
+ "label": "s4-ram",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:01:23.400Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 21853,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 23.72,
+  "gpuClockMHz": 210,
+  "ramUsedGiB": 56.475772857666016,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 21855,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 294.73,
+  "gpuClockMHz": 1920,
+  "ramUsedGiB": 58.14558029174805,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 52.657041393595236,
+   "withPrompts": 48.2445799687882
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 57.55762812099705,
+   "withPrompts": 52.48649005946882
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 56.38434133822255,
+   "withPrompts": 49.574468544510744
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 59.18935819636019,
+   "withPrompts": 51.7386680885369
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 214,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 52.61440381073526,
+   "wallTps": 52.77882608839729,
+   "serverPromptTps": 123.59152584884998,
+   "wallPromptTps": 119.18845582945438,
+   "firstTokenMs": 1795.4759000000013,
+   "draftTokens": 813,
+   "draftAccepted": 368,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Below is a **relaxed 14-day itinerary**, assuming you fly **into Lisbon and out of Porto**. It uses trains on the main route, with a rental car only for the Douro Valley. It deliberately avoids changing hotels every night and keeps most days to one or two activities.\n\n## Before you go\n\n- **Best flight arrangement:** arrive in Lisbon on Day 1; depart from Porto at the end of Day 14.\n- **Trains:** book Lisbon–Coimbra and Coimbra–Porto in advance where possible. Choose direct trains and avoid very early departures.\n- **Rental car:** collect it in Porto on Day 9 and return it on Day 11. Request an automatic transmission, and have someone else inspect and demonstrate it before departure.\n- **Late-April conditions:** expect mild days, cool evenings and occasional showers. Bring a compact rain jacket and non-slip shoes rather than relying on sandals.\n- **Pacing:** this plan includes optional activities that can be skipped. For anyone with limited mobility, the Douro Valley and Sintra require extra care.\n\n---\n\n## Days 1–4: Lisbon — 4 nights\n\n### Why Lisbon\nIt is the easiest place to begin, with good transport, restaurants and medical facilities. Staying here for four nights also gives everyone time to adjust after the flight.\n\n### Day 1 — Arrival and an easy orientation\n**Stay:** Lisbon; ideally **Baixa/Chiado** for restaurants and lift-equipped transport, or **Príncipe Real** for a slightly quieter setting. Look for an accessible room with a lift or minimal stairs.\n\n- Arrive and settle in without scheduling sightseeing",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 206,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 57.48339936460222,
+   "wallTps": 57.6578859474036,
+   "serverPromptTps": 123.59826962422525,
+   "wallPromptTps": 119.53348980228472,
+   "firstTokenMs": 1723.366399999999,
+   "draftTokens": 910,
+   "draftAccepted": 433,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**To:** The team  \n**From:** [Name]  \n**Date:** Thursday  \n**Subject:** Recommendation on office attendance\n\n**Recommendation**\n\nDo not make a permanent three-days-a-week decision yet. For three months, run a pilot with **two fixed office days each week—Tuesday and Thursday**. Everyone attends those days unless they have approved leave or a documented exception. Keep other office attendance optional.\n\nThis gives the team enough repeated time together to test whether in-person work is actually helping, without imposing a rule we have not tested. After three months, we will either continue two days, move to three days, or return to a different arrangement based on the results.\n\n**Options we considered**\n\n| Option | Main benefit | Main drawback |\n|---|---|---|\n| **Three fixed office days every week** | The most face-to-face time for training, problem-solving, and relationship-building | Highest cost for commuting, childcare arrangements, and personal time; may add meetings and travel without improving work |\n| **Two fixed days plus optional office days: recommended** | Gives us regular, predictable time together and allows extra visits when needed | Requires clear rules about meetings and exceptions; people who visit only occasionally may feel less connected |\n| **One fixed team day plus optional office days** | Easier to introduce and lower cost for most people | May provide too little repeated time for the younger employees to learn from experience |\n| **Stay fully remote** | Lowest logistical cost and most flexibility for people with long commutes or caregiving responsibilities | Less spontaneous learning and relationship-building; some problems may remain harder to solve |\n| **Fully office-based** | Maximum",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1529,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 56.25696973949695,
+   "wallTps": 56.45871158968427,
+   "serverPromptTps": 630.3424251742522,
+   "wallPromptTps": 611.1758683943683,
+   "firstTokenMs": 2501.734900000003,
+   "draftTokens": 883,
+   "draftAccepted": 503,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’ll add `src/lru-cache.ts` and `src/lru-cache.test.ts`. The cache will use a configurable clock, lazy expiration, and eviction callbacks—without timers.\n\n### `src/lru-cache.ts`\n\n```ts\n/** The reason an entry was removed from the cache. */\nexport type EvictionReason = \"expired\" | \"size\" | \"deleted\" | \"cleared\";\n\n/** Details about an entry removed from the cache. */\nexport interface Eviction<K, V> {\n  readonly key: K;\n  readonly value: V;\n  readonly reason: EvictionReason;\n}\n\n/** Configuration for an {@link LRUCache}. */\nexport interface LRUCacheOptions<K, V> {\n  /** Maximum number of entries retained by the cache. Must be greater than zero. */\n  readonly maxSize: number;\n\n  /** Default TTL in milliseconds for entries without an explicit TTL. */\n  readonly defaultTtlMs?: number;\n\n  /** Called after an entry is removed, including explicit deletion and clearing. */\n  readonly onEvict?: (eviction: Eviction<K, V>) => void;\n\n  /** Clock used for expiration checks. Primarily useful for deterministic tests. */\n  readonly now?: () => number;\n}\n\n/**\n * A generic least-recently-used cache with per-entry time-to-live values.\n *\n * Entries expire lazily: expiration is checked when cache methods are called,\n * so no timers or background work are created. Reading an entry or replacing\n * it marks it as most recently used. Both reads and writes refresh recency.\n *\n * A TTL of `Infinity` disables expiration for an entry. Otherwise",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1521,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 59.07370081109635,
+   "wallTps": 59.30878618620801,
+   "serverPromptTps": 628.4975412977841,
+   "wallPromptTps": 609.6917172598557,
+   "firstTokenMs": 2494.7033999999985,
+   "draftTokens": 905,
+   "draftAccepted": 528,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’ll add the queue near the engine types, then show it serializing two session mutations and covering ordering, concurrency, cancellation, and failures with `bun:test`.\n\n```ts\n// src/engine.ts\n\nexport class KeyedQueue {\n  private readonly limit: number;\n  private readonly tails = new Map<string, Promise<void>>();\n  private readonly pending: Array<() => void> = [];\n  private running = 0;\n\n  constructor(limit: number) {\n    if (!Number.isInteger(limit) || limit < 1) {\n      throw new RangeError(\"KeyedQueue limit must be a positive integer\");\n    }\n    this.limit = limit;\n  }\n\n  /**\n   * Runs `job` after earlier jobs with the same key. At most `limit` jobs run\n   * across all keys. The signal prevents a waiting job from starting; a running\n   * job receives the same signal and must cooperate to stop.\n   */\n  run<T>(\n    key: string,\n    signal: AbortSignal | undefined,\n    job: (signal: AbortSignal | undefined) => Promise<T> | T,\n  ): Promise<T> {\n    const previous = this.tails.get(key) ?? Promise.resolve();\n\n    let finishTail!: () => void;\n    const tail = new Promise<void>((resolve) => {\n      finishTail = resolve;\n    });\n    this.tails.set(key, previous.then(() => tail));\n\n    const result = previous.then(async () => {\n      if (signal?.aborted) throw abortError();\n\n      await this.acquire(signal);\n      try {\n        if (signal?.aborted) throw abortError();\n        return await",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

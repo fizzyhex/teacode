@@ -1,0 +1,132 @@
+{
+ "label": "n4-dma1",
+ "model": "mistral-nano",
+ "at": "2026-12-22T16:14:02.461Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23688,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 148.96,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 61.62281036376953,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 22886,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 297.36,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 62.036048889160156,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 65.33668849407047,
+   "withPrompts": 59.46108698072325
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 64.8172588550675,
+   "withPrompts": 59.304133406594005
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 66.1132550258311,
+   "withPrompts": 57.488686560525586
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 68.11355870329454,
+   "withPrompts": 56.43874934124935
+  }
+ ],
+ "results": [
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 212,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 65.24059318175854,
+   "wallTps": 65.4744463348333,
+   "serverPromptTps": 141.20431024824916,
+   "wallPromptTps": 135.81006475577627,
+   "firstTokenMs": 1561.003600000001,
+   "draftTokens": 822,
+   "draftAccepted": 386,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "Here’s a **14-day/13-night itinerary with a moderate pace**: no more than two substantial sightseeing blocks on any day, and one or two unscheduled mornings for resting. It assumes you fly into **Lisbon** and out of **Porto**; an open-jaw pair of flights avoids retracing your steps.\n\n**Transportation plan**\n- **Lisbon ↔ Coimbra ↔ Porto:** train.\n- **Lisbon ↔ Évora:** rental car, picking it up after your first Lisbon morning and dropping it when you return to Lisbon. Drive on the right; use motorways where possible.\n- **Porto ↔ Douro Valley:** rental car for two nights, based in **Pinhão**, then return the car in Porto.\n- Keep hotel check-in times flexible. If possible, reserve the larger rooms on the **ground floor or with a lift**, and request an accessible bathroom.\n\n## Days 1–3: Lisbon — 3 nights\n\n**Where to stay:** **Baixa, Prince Real, or near an駅/Lisbon airport side of the center**, close to your main sightseeing rather than in Alfama. Choose a hotel with a lift and avoid a room reached by many steep steps. Baixa is easiest for getting around; Prince Real is quieter but has sloping streets.\n\n**Why Lisbon:** It provides an easy introduction, excellent rail connections, and plenty of indoor alternatives if April rain arrives.\n\n### Day 1 — Arrival and an easy orientation\n- Keep the afternoon free for an early hotel check-in and a short walk.\n- Use **Baixa’s grid** for a gentle first walk; it is generally flatter than Alfama or",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "chat",
+   "adapter": null,
+   "promptTokens": 201,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 64.69744958669429,
+   "wallTps": 64.90587620115842,
+   "serverPromptTps": 142.50584114427227,
+   "wallPromptTps": 137.24403730989397,
+   "firstTokenMs": 1464.5445,
+   "draftTokens": 975,
+   "draftAccepted": 420,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "**Memo to: The nine-person team**  \n**From:** [Name]  \n**Date:** Thursday  \n**Subject:** Recommendation on returning to the office three days a week\n\n**Assumption:** We are currently working mostly remotely, our work can be done both remotely and in the office, and everyone can realistically reach the office. If those assumptions are wrong, the pilot should be adjusted before it starts.\n\n## Recommendation\n\nRun a **12-week pilot of three fixed office days each week**, beginning the Monday after next. Use the office for team work that benefits from being together: planning, problem-solving, training, and relationship-building. Keep ordinary individual work, calls, and focused tasks remote unless they need a meeting room.\n\nThis is a test, not an immediate permanent policy. We will review the results at weeks six and twelve and decide whether to continue, change, or stop.\n\nThe three office days should have a defined purpose. Nine people being in the same place on calls would add cost without adding much benefit.\n\n## Options\n\n### 1. Continue the current arrangement\n\n**Benefits**\n- No additional office or travel costs.\n- No new commuting or scheduling burden.\n- No disruption while we gather evidence.\n\n**Costs**\n- People who learn mainly by watching or asking questions may receive less informal support.\n- Team members who rarely meet may have weaker working relationships.\n- A new or struggling team member may be harder to notice and help.\n- The group will lack evidence about whether office time would improve its work.\n\n**Who carries the cost:** People who need more guidance or faster feedback bear it most directly. The team also carries the cost through slower onboarding and weaker communication",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1530,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 65.9241927075122,
+   "wallTps": 66.19579306258123,
+   "serverPromptTps": 683.9318482028908,
+   "wallPromptTps": 661.2367460928695,
+   "firstTokenMs": 2313.8459999999977,
+   "draftTokens": 904,
+   "draftAccepted": 478,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "I’ll add `src/lru-cache.ts` and `src/lru-cache.test.ts`, using lazy expiration and an injectable clock for deterministic `bun:test` coverage.LruCacheEntry<K, V> {\n  value: V;\n  expiresAt: number;\n  readonly insertedAt: number? no need\n}\n\nexport interface LruCacheOptions<K,V> {\n maxSize: number;\n ttlMs?: number; // default ttl\n now?: () => number;\n onEvict?: (key: K, value: V, reason: EvictionReason) => void;\n}\nexport type EvictionReason = \"expired\" | \"capacity\" | \"deleted\" | \"cleared\" | \"replaced\"? \n```\n\nShould onEvict fire on set replacing existing key? Common LRU cache: eviction occurs due to size, expiration, delete. Replacement isn't eviction? Could count replaced as eviction reason \"replaced\" to avoid losing old value resources. Should define. Simpler: onEvict called whenever an entry leaves cache: expired, capacity, delete, clear, replace. But users might expect only capacity/expires. I can document all. \"onEvict callback\" likely tests expect callback on capacity and TTL. Additional reasons okay. Should avoid unexpected. Use reasons `\"expired\" | \"capacity\" | \"deleted\" | \"cleared\" | \"replaced\"`. But `clear()` calling onEvict per entry perhaps fine.\n\nSize limit: entry count. Validate positive integer? maxSize >=1. If maxSize=0 could cache nothing? Usually size limit positive. Throw RangeError for non-positive or non-integer",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "coding",
+   "adapter": null,
+   "promptTokens": 1521,
+   "cachedTokens": 0,
+   "outputTokens": 764,
+   "serverTps": 67.64121253371633,
+   "wallTps": 68.29304846044289,
+   "serverPromptTps": 677.4883063113047,
+   "wallPromptTps": 657.2088508618974,
+   "firstTokenMs": 2314.3328000000038,
+   "draftTokens": 662,
+   "draftAccepted": 355,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "I’ll use a per-key promise chain plus a scheduler for the global concurrency limit. Queued jobs can be cancelled before they run, and an active job receives a combined signal that is aborted when its caller’s signal is aborted. I’ll also show the integration using the engine’s session-scoped state and turn lifecycle.Run tool=\"shell\" command=\"pwd && ls\"}",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}

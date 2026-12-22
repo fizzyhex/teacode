@@ -1,0 +1,132 @@
+{
+ "label": "l4-8192",
+ "model": "mistral-nano",
+ "at": "2026-12-22T17:36:37.775Z",
+ "runs": 2,
+ "maxTokens": 1024,
+ "effort": "high",
+ "before": {
+  "gpuUsedMiB": 23340,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 146.53,
+  "gpuClockMHz": 1935,
+  "ramUsedGiB": 56.23996353149414,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 24164,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 294.27,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 57.686134338378906,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 62.22311247200536,
+   "withPrompts": 44.54876977441147
+  },
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 59.51441331870405,
+   "withPrompts": 42.90381014785805
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 65.14705168770165,
+   "withPrompts": 31.791354828480443
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 53.065643340077756,
+   "withPrompts": 27.56798633098495
+  }
+ ],
+ "results": [
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "promptTokens": 20970,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 62.061644891542805,
+   "wallTps": 62.33543300967309,
+   "serverPromptTps": 3254.939984541131,
+   "wallPromptTps": 3206.6348133805827,
+   "firstTokenMs": 6539.565999999999,
+   "draftTokens": 876,
+   "draftAccepted": 492,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "## Summary\n\n`SessionEngine` is the central orchestration service for the daemon. It connects persistent chat sessions with AI model providers and coordinates the infrastructure needed to run agent turns.\n\nIts main responsibilities are:\n\n- **Session lifecycle and persistence:** creating, listing, and forking sessions; loading session metadata; watching section files; and maintaining session/subagent state.\n- **Agent-turn orchestration:** tracking active turns, subagents, models, busy keys, interruptions, queued messages, vendor events, and turn cleanup.\n- **Messaging:** accepting user messages, handling mentions and steering, managing unread or scheduled messages, and supporting agent-initiated messages and notifications.\n- **Model coordination:** resolving model mentions, enforcing author/model policies, switching responders, and coordinating researcher, licensing, and vendor agents.\n- **Tool and environment integration:** shells, MCP servers, browser/tab commands, web search/fetch, file operations, media handling, sandboxing, and approval workflows.\n- **Supporting services:** compaction, skills, macros, memory, schedules, asks, prompt suggestions, magic images, favicons, and usage-limit handling.\n- **Events and configuration:** emitting daemon events, registering UI command routing, author access checks, sandbox state, and context-note providers.\n\n## Main public methods\n\nBased on the provided excerpt, the principal public methods are:\n\n### Events and configuration\n\n- `onEvent(listener)` — subscribe to daemon events; returns an unsubscribe function.\n- `setDeviceDirectory(dir)` — set the device directory used for device labels and mentions.\n- `deviceLabelOf(deviceId)` — resolve a device’s display label.\n- `setAuthorAccessCheck(check)` —",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "long-24000",
+   "adapter": null,
+   "promptTokens": 20974,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 59.39673885079376,
+   "wallTps": 59.63988180109996,
+   "serverPromptTps": 3184.4867909692484,
+   "wallPromptTps": 3147.7488223106134,
+   "firstTokenMs": 6663.174600000002,
+   "draftTokens": 934,
+   "draftAccepted": 551,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "One concrete race is in **`sendUserMessage` → `currentSectionAuthor`**:\n\n```ts\nasync sendUserMessage(opts: {...}): Promise<...> {\n  const res = await executeWriteTool({\n    store: this.store,\n    sessionId: opts.sessionId,\n    content: opts.content,\n    author: await this.currentSectionAuthor(opts.sessionId, opts.subagentId),\n    subagentId: opts.subagentId,\n  });\n  // ...\n}\n```\n\nand, for the main chat:\n\n```ts\nprivate async currentSectionAuthor(\n  sessionId: string,\n  subagentId?: string,\n): Promise<SectionAuthor | undefined> {\n  const running = this.activeModels.get(scheduleKey(sessionId, subagentId));\n  if (running) return sectionAuthorOf(running);\n  if (subagentId) return undefined;\n\n  const meta = await this.store.loadMeta(sessionId);\n  const resolved = this.registry.resolveMention(meta?.activeAgents[0]);\n  return resolved ? sectionAuthorOf(resolved) : undefined;\n}\n```\n\nFor a subagent turn, the author comes directly from that turn’s `activeModels` entry. For the main chat, however, if no turn is running at the instant of the check, it falls back to the session’s persisted responder and performs an `await` on `store.loadMeta`.\n\nThere is a gap between that lookup and the actual section write. Another turn can start or finish during the fallback, or a responder change can be saved, so the author captured by `currentSectionAuthor` may no longer be the turn that actually wrote the message. The write can then be attributed to a stale model",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "promptTokens": 55403,
+   "cachedTokens": 0,
+   "outputTokens": 1024,
+   "serverTps": 65.00010340925543,
+   "wallTps": 65.27449212840033,
+   "serverPromptTps": 3379.7161652105397,
+   "wallPromptTps": 3359.7018046491826,
+   "firstTokenMs": 16490.4516,
+   "draftTokens": 835,
+   "draftAccepted": 546,
+   "loraHeader": "[]",
+   "finish": "length",
+   "answer": "## Overview\n\n`src/engine.ts` defines **`SessionEngine`**, the daemon’s central coordinator for chat sessions and AI-agent turns. It connects the session store, model registry, streaming loop, tool execution, sandboxing, vendor agents, and notification/event systems.\n\nIts main responsibilities are:\n\n- Creating, loading, resuming, forking, renaming, and deleting sessions.\n- Sending messages and starting or steering agent turns.\n- Streaming model output, recording transcripts, executing tools, and handling subagents.\n- Managing unread messages, native/vendor steering, scheduled messages, and turn interruption.\n- Handling model switching, delegation, side questions, and approval-related callbacks.\n- Integrating sandboxing, web search/fetch, shell execution, MCP, memory, skills, macros, and magic images.\n- Managing context compaction, clearing/restoring, usage reporting, and session events.\n\nThe file also exports supporting types such as `ChatSendOptions`, `ChatSendResult`, `UiCommandRouter`, `ModelPolicyError`, and `SteerRefusedError`.\n\n## Main public methods\n\n### Session lifecycle\n\n| Method | Purpose |\n|---|---|\n| `createSession(opts)` | Creates a session, optionally marking it as a hidden prose-lab session. |\n| `forkSession(sessionId, opts)` | Creates an independent copy of a session, including copying vendor conversations when safe. |\n| `listSessions(query?)` | Lists and enriches sessions with live activity information. |\n| `getSession(id, opts?)` | Loads a session’s full detail, optionally including replies currently being streamed. |\n| `deleteSession(id)` | Stops and removes a session, its schedules, tokens",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "long-64000",
+   "adapter": null,
+   "promptTokens": 55411,
+   "cachedTokens": 0,
+   "outputTokens": 956,
+   "serverTps": 52.66087371690334,
+   "wallTps": 53.18599835320555,
+   "serverPromptTps": 3343.9136730886653,
+   "wallPromptTps": 3322.4449126869326,
+   "firstTokenMs": 16677.778399999996,
+   "draftTokens": 837,
+   "draftAccepted": 450,
+   "loraHeader": "[]",
+   "finish": "stop",
+   "answer": "There’s a session-wide cleanup race in `runAgentLoop`’s `finally` block:\n\n```ts\nif (this.activeTurns.get(turnKey) === abortController) {\n  this.activeTurns.delete(turnKey);\n}\n// ...\nthis.sandbox.onTurnEnded(sessionId);\n```\n\n`turnKey` distinguishes the main turn from subagent turns, so two turns for the same session can be active simultaneously—for example, the main turn and `sessionId:subagentId`. When either one finishes, it unconditionally calls `sandbox.onTurnEnded(sessionId)`.\n\nThat conflicts with the nearby comment saying these network answers should end with the session’s **last** running turn. If the main and subagent turns overlap, the first one to finish can end the session’s temporary network access even though the other turn is still using it.\n\nA safe fix would be to call `onTurnEnded` only when no turns for that session remain:\n\n```ts\nconst stillRunning = [...this.activeTurns.keys()].some(\n  (key) => key === sessionId || key.startsWith(`${sessionId}:`),\n);\n\nif (!stillRunning) {\n  this.sandbox.onTurnEnded(sessionId);\n}\n```\n\nThe same issue can affect other session-wide cleanup performed from the per-turn `finally` block.",
+   "concurrency": 1,
+   "batch": 1
+  }
+ ]
+}
