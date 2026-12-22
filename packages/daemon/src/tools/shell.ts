@@ -252,11 +252,46 @@ export function writeScriptFile(
  * start (a cold or busy Git Bash can take seconds): \x1e, bash's own pid
  * (`$$`), \x1f. Under Git Bash that pid is also the process group of all it
  * forks, which is how what it leaves running is found once it has exited (see
- * killProcessTree). Stripped from the output.
+ * killProcessTree). Stripped from the output, as are bash's own start-up
+ * warnings before it ("bash: warning: could not find /tmp"), which only the log
+ * keeps. Anything else before it is shown: bash reads the script's whole first
+ * command, heredocs and all, before running the marker, and may complain of it.
  */
-const START_MARKER = "\x1e";
-const START_MARKER_END = "\x1f";
 const START_MARKER_CMD = "printf '\\036%s\\037' \"$$\" >&2; ";
+
+const START_MARKER_RE = /\x1e(\d+)\x1f/;
+const BASH_STARTUP_WARNING_RE = /^(?:.*[\\/])?bash(?:\.exe)?: warning: .*\r?\n/gm;
+/** Without a marker in this much, there won't be one. */
+const START_MARKER_WITHIN = 16 * 1024;
+
+/** Takes the start marker, and bash's start-up warnings before it, off a script's stderr. */
+export class StartMarkerFilter {
+  private held = "";
+  private waiting = true;
+
+  /** `text` is the command's own; `started` comes once, with the marker. */
+  push(chunk: string): { text: string; started?: { pid: number; warnings: string } } {
+    if (!this.waiting) return { text: chunk };
+    this.held += chunk;
+    const m = START_MARKER_RE.exec(this.held);
+    if (!m && this.held.length <= START_MARKER_WITHIN) return { text: "" };
+    this.waiting = false;
+    const held = this.release();
+    if (!m) return { text: held };
+    const before = held.slice(0, m.index);
+    return {
+      text: before.replace(BASH_STARTUP_WARNING_RE, "") + held.slice(m.index + m[0].length),
+      started: { pid: Number(m[1]), warnings: (before.match(BASH_STARTUP_WARNING_RE) ?? []).join("") },
+    };
+  }
+
+  /** What is held back: shown when the marker is late, or never came (bash didn't get to the script). */
+  release(): string {
+    const text = this.held;
+    this.held = "";
+    return text;
+  }
+}
 
 /**
  * Once bash itself has exited, how long its output may take to drain (ms).
@@ -991,10 +1026,12 @@ export class ShellManager {
       sandboxed = prepared;
     }
 
-    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
-    this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
-
     const responseSnapshot = await this.snapshotResponseFiles(opts.sessionId, opts.subagentId);
+
+    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
+    // Nothing is awaited between here and the wait below: whoever hears it started can stop it or
+    // move it to the background at once.
+    this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
 
     let proc: ShellProc;
     let scriptPath: string | undefined;
@@ -1085,51 +1122,51 @@ export class ShellManager {
       onRunning?.();
     };
     // Background shells don't wait on the clock: no need to hold it for the marker.
-    const startFallback = setTimeout(markRunning, marked && !opts.background ? 10_000 : 0);
+    const startFallback = setTimeout(() => {
+      if (!opts.background) emit(startMarker?.release() ?? "");
+      markRunning();
+    }, marked && !opts.background ? 10_000 : 0);
 
     // Log writes queue up in order, so reading never waits on the disk: the
     // pipes are read to their end as soon as bash's output is all written,
     // which is what tells a finished command from one that left `cmd &` behind.
     let logWrites: Promise<void> = Promise.resolve();
+    const toLog = (text: string) => {
+      if (text) logWrites = logWrites.then(() => appendFile(logPath, text, "utf8").catch(() => {}));
+    };
+    const emit = (text: string) => {
+      if (!text) return;
+      entry.output.append(text);
+      toLog(text);
+      this.callbacks.onOutput?.(opts.sessionId, id, text, opts.subagentId);
+      for (const listener of entry.listeners) listener(text);
+    };
+    const startMarker = marked ? new StartMarkerFilter() : null;
     const pump = async (stream: ReadableStream<Uint8Array>, isStderr: boolean) => {
       const reader = stream.getReader();
       const decoder = new TextDecoder();
-      let awaitingMarker = marked && isStderr;
-      let markerBuf = "";
       try {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
-          let chunk = decoder.decode(value, { stream: true });
-          if (awaitingMarker && chunk) {
-            markerBuf += chunk;
-            chunk = "";
-            if (markerBuf.startsWith(START_MARKER)) {
-              const end = markerBuf.indexOf(START_MARKER_END);
-              if (end < 0 && markerBuf.length < 24) {
-                markRunning();
-                continue; // the rest of the marker is on its way
-              }
-              if (end >= 0) {
-                const pid = Number(markerBuf.slice(START_MARKER.length, end));
-                if (Number.isInteger(pid) && pid > 0) entry.msysPgid = pid;
-                chunk = markerBuf.slice(end + START_MARKER_END.length);
-              } else chunk = markerBuf.slice(START_MARKER.length);
-            } else chunk = markerBuf;
-            awaitingMarker = false;
-            markerBuf = "";
+          const chunk = decoder.decode(value, { stream: true });
+          if (!isStderr || !startMarker) {
+            markRunning();
+            emit(chunk);
+            continue;
           }
-          markRunning();
-          if (!chunk) continue;
-          entry.output.append(chunk);
-          const toLog = chunk;
-          logWrites = logWrites.then(() => appendFile(logPath, toLog, "utf8").catch(() => {}));
-          this.callbacks.onOutput?.(opts.sessionId, id, chunk, opts.subagentId);
-          for (const listener of entry.listeners) listener(chunk);
+          const { text, started } = startMarker.push(chunk);
+          if (started) {
+            if (started.pid > 0) entry.msysPgid = started.pid;
+            toLog(started.warnings);
+          }
+          if (started || text) markRunning();
+          emit(text);
         }
       } catch {
         // Stream closed
       }
+      if (isStderr && startMarker) emit(startMarker.release());
     };
 
     const pumpsDone = Promise.all([pump(proc.stdout, false), pump(proc.stderr, true)]);

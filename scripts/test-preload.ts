@@ -1,3 +1,4 @@
+import { plugin } from "bun";
 import { setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,8 +45,19 @@ process.on("exit", () => {
 });
 
 // bunfig `[test] timeout` isn't honored by this Bun, so set the per-test (and hook) default here.
-// Tests that need longer pass their own.
-setDefaultTimeout(Number(process.env.TEACODE_TEST_TIMEOUT_MS) || 30_000);
+// Tests that need longer pass their own. Bun puts its own 5 s back for every file after the first
+// (1.4.5), and this preload runs only once, so it is set again as each test file is loaded.
+const TEST_TIMEOUT_MS = Number(process.env.TEACODE_TEST_TIMEOUT_MS) || 30_000;
+setDefaultTimeout(TEST_TIMEOUT_MS);
+plugin({
+  name: "test-timeout",
+  setup(build) {
+    build.onLoad({ filter: /\.test\.tsx?$/ }, async ({ path }) => {
+      setDefaultTimeout(TEST_TIMEOUT_MS);
+      return { contents: await Bun.file(path).text(), loader: path.endsWith("x") ? "tsx" : "ts" };
+    });
+  },
+});
 
 // A full run takes ~4 minutes. Past this it is hung (a test waiting on a child that
 // never answers): kill what we started and fail instead of sitting there for hours.

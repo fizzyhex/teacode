@@ -30,7 +30,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import hostPath, { basename, delimiter, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { addUntrustedGitRoots } from "../git/git.ts";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/paths.ts";
 import { readSettings } from "../storage/settings.ts";
@@ -56,12 +56,18 @@ import {
 } from "./staging.ts";
 import { networkDecision, type NetworkAnswer, type NetworkAsker, type NetworkDecision, type SandboxAvailability, type SandboxControl } from "./types.ts";
 
+/** The path rules of the system a policy is for: macOS/Linux ones on any host, so their policies can be tested on Windows too. */
+function pathsOf(platform: NodeJS.Platform): typeof posix {
+  return platform === "win32" ? hostPath : posix;
+}
+
 /**
  * The user's own credential and session stores in the home folder: never
  * readable from the sandbox (Windows: denied when srt's profile grant is
  * there; macOS/Linux: inside the denied home, and never re-opened).
  */
 export function profileSecretDirs(home: string, platform: NodeJS.Platform = process.platform): string[] {
+  const { join } = pathsOf(platform);
   const dirs = [".ssh", ".aws", ".azure", ".gnupg", ".docker", ".kube", ".claude", ".codex", ".netrc", ".git-credentials", ".pypirc", ".mozilla", ".config/gh"].map((d) =>
     join(home, d),
   );
@@ -109,15 +115,21 @@ export function sandboxReadPolicy(input: {
   exists?: (p: string) => boolean;
 }): { denyRead: string[]; allowRead?: string[] } {
   const exists = input.exists ?? existsSync;
+  const { basename, dirname, isAbsolute, resolve } = pathsOf(input.platform);
+  const onWindows = input.platform === "win32";
+  const same = onWindows ? samePath : (a: string, b: string) => resolve(a) === resolve(b);
+  const inside = onWindows
+    ? isInside
+    : (child: string, parent: string) => same(child, parent) || resolve(child).startsWith(`${resolve(parent).replace(/\/+$/, "")}/`);
   const home = resolve(input.home);
-  const unique = (list: string[]) => list.map((p) => resolve(p)).filter((p, i, all) => all.findIndex((q) => samePath(q, p)) === i);
-  if (input.platform === "win32") {
+  const unique = (list: string[]) => list.map((p) => resolve(p)).filter((p, i, all) => all.findIndex((q) => same(q, p)) === i);
+  if (onWindows) {
     const granted = input.profileGrant !== "none";
     return {
       denyRead: unique([...input.own, ...profileSecretDirs(home, "win32")])
         .filter((p) => exists(p))
-        .filter((p) => !input.writable.some((w) => isInside(w, p) || isInside(p, w)))
-        .filter((p) => granted || !isInside(p, home)),
+        .filter((p) => !input.writable.some((w) => inside(w, p) || inside(p, w)))
+        .filter((p) => granted || !inside(p, home)),
     };
   }
   const sensitive = unique([...input.own, ...profileSecretDirs(home, input.platform)]);
@@ -127,18 +139,18 @@ export function sandboxReadPolicy(input: {
   for (const dir of input.path.split(":")) {
     if (!dir.trim() || !isAbsolute(dir)) continue;
     const d = resolve(dir);
-    if (!isInside(d, home)) continue;
+    if (!inside(d, home)) continue;
     tools.push(d);
     // A toolchain's own folder (~/.bun, ~/.nvm/versions/node/v22): its libraries sit beside bin.
     if (basename(d) === "bin") tools.push(dirname(d));
   }
   const exeDir = dirname(resolve(input.execPath));
-  if (isInside(exeDir, home)) tools.push(exeDir);
+  if (inside(exeDir, home)) tools.push(exeDir);
   // A tool folder is re-opened only when it neither lies in nor holds anything sensitive.
   const safeTool = (d: string) =>
-    !samePath(d, home) && isInside(d, home) && !sensitive.some((x) => isInside(d, x) || isInside(x, d)) && exists(d);
+    !same(d, home) && inside(d, home) && !sensitive.some((x) => inside(d, x) || inside(x, d)) && exists(d);
   // One inside a required folder is open already (and listing it would change the policy as tools get ready).
-  const allowRead = unique([...input.writable, ...input.required, ...tools.filter(safeTool).filter((d) => !input.required.some((r) => isInside(d, r)))]);
+  const allowRead = unique([...input.writable, ...input.required, ...tools.filter(safeTool).filter((d) => !input.required.some((r) => inside(d, r)))]);
   return { denyRead, allowRead };
 }
 

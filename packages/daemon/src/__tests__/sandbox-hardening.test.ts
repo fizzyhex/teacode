@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { uploadableImage } from "../discord/answer.ts";
 import { addUntrustedGitRoots, gitCreateBranch, gitStatus, gitSwitch, hardenedGitEnv, SANDBOX_GIT_REFUSAL } from "../git/git.ts";
 import { windowsProfileGrant } from "../sandbox/availability.ts";
@@ -260,9 +260,11 @@ describe("M1: Windows read policy follows srt's profile grant", () => {
 
 describe("M2: macOS/Linux read policy", () => {
   test("the home folder and teacode's folders are denied whole; only the session's folders and safe tool folders come back", () => {
-    const home = join(scratch, "nixhome");
+    // A macOS/Linux home on every host: its PATH is split at ":", which a Windows path has too.
+    const { join } = posix;
+    const home = "/home/someone";
     const own = [join(home, ".teacode"), join(home, ".chat"), join(home, ".tmp")];
-    const sbx = sessionSandboxDir("s1", { root: join(home, ".teacode", "sandbox") });
+    const sbx = join(home, ".teacode", "sandbox", "sessions", "s1");
     const proj = join(home, "projects", "p");
     const path = [join(home, ".bun", "bin"), join(home, ".local", "bin"), join(home, ".cargo", "bin"), join(home, "bin"), join(home, ".ssh"), "/usr/bin"].join(":");
     const policy = sandboxReadPolicy({
