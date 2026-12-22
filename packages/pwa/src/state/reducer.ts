@@ -123,8 +123,8 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       const sessions = upsertSessionSummary(state.sessions, event.session);
       const session =
         state.session && state.session.id === event.session.id
-          ? // `pendingCwd` and `cwdAuto` leave the summary when they stop applying: a spread alone would keep the old ones.
-            { ...state.session, ...event.session, pendingCwd: event.session.pendingCwd, cwdAuto: event.session.cwdAuto, approvalMode: event.session.approvalMode, sandboxed: event.session.sandboxed }
+          ? // `pendingCwd`, `cwdAuto` and `adapters` leave the summary when they stop applying: a spread alone would keep the old ones.
+            { ...state.session, ...event.session, pendingCwd: event.session.pendingCwd, cwdAuto: event.session.cwdAuto, approvalMode: event.session.approvalMode, sandboxed: event.session.sandboxed, adapters: event.session.adapters }
           : state.session;
       return { ...state, sessions, session };
     }

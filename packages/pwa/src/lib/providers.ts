@@ -122,7 +122,9 @@ export function providerLabel(providerId: string): string {
 /** Bundled SVG logo path `/providers/<key>.svg`, or `null` when a monogram should be shown. */
 export function providerLogoUrl(providerId: string): string | null {
   const key = unwrapProviderKey(providerId);
-  const logo = CATALOG[key]?.logo ?? (KNOWN_LOGOS.has(key) ? key : undefined);
+  // An owner's endpoint named after its maker ("mistral-nano") wears the maker's mark.
+  const maker = key.split("-")[0]!;
+  const logo = CATALOG[key]?.logo ?? (KNOWN_LOGOS.has(key) ? key : (CATALOG[maker]?.logo ?? maker));
   return logo && KNOWN_LOGOS.has(logo) ? `/providers/${logo}.svg` : null;
 }
 

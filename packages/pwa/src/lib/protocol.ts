@@ -27,6 +27,8 @@ export type {
   DeviceDependenciesInfo,
   RemoteSettingsPatch,
   DeliveryState,
+  AdapterScales,
+  SessionAdapters,
   DeviceInfo,
   DiscordConfigureResult,
   DiscordStatus,

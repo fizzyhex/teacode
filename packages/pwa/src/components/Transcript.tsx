@@ -15,6 +15,7 @@ import type {
   TurnInfo,
   UserMessage,
 } from "../lib/protocol.ts";
+import { turnServerNote } from "../lib/adapters.ts";
 import {
   activeSession,
   activeSubagentId,
@@ -841,7 +842,7 @@ export function Transcript({
         <div class="thinking-row" role="status" aria-live="polite">
           <Icon name="sparkle" class="thinking-icon icon-xs" />
           <span class="shimmer-text">
-            {thinking?.agent ? `${thinking.agent} is working…` : "Working…"}
+            {(!subId && turnServerNote(activeSession.value, models.value)) || (thinking?.agent ? `${thinking.agent} is working…` : "Working…")}
           </span>
           {/* Reasoning from before the reply now streaming sits above it, not here. */}
           {thinking?.text && !thinking.stale && (

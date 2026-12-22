@@ -95,6 +95,7 @@ import { CommandCard } from "./CommandCard.tsx";
 import { ComposerMirror } from "./ComposerMirror.tsx";
 import { FolderChip } from "./FolderChip.tsx";
 import { ComposerChip } from "./ComposerChip.tsx";
+import { adaptersText } from "../lib/adapters.ts";
 import { composerRowOpen } from "../lib/composer-chip.ts";
 import { openApprovalsSheet } from "../state/approvals.ts";
 import { openDiscordSheet } from "../state/discord.ts";
@@ -1586,6 +1587,7 @@ export function Composer() {
             name={chipShownName}
             reasoning={targetReasoning}
             showEffort={rowFit.effort}
+            adapters={isOwner.value ? adaptersText(activeSession.value, targetModel) : null}
             picked={leadingMentions.length > 0 || Boolean(choice)}
             onOpen={() => setModelSheetOpen(true)}
           />

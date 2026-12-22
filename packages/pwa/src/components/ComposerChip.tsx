@@ -17,6 +17,7 @@ export function ComposerChip({
   name,
   reasoning,
   showEffort = true,
+  adapters,
   picked,
   onOpen,
 }: {
@@ -25,6 +26,8 @@ export function ComposerChip({
   reasoning: ReasoningLevel | undefined;
   /** The row has room for the reasoning after the name (it drops before the name truncates). */
   showEffort?: boolean;
+  /** The adapters on in this session ("OpenUncensored 0.5"), for the chip's label. */
+  adapters?: string | null;
   /** The next message goes to a model picked for it (a pill or the sheet), not the session's. */
   picked: boolean;
   onOpen: () => void;
@@ -33,7 +36,7 @@ export function ComposerChip({
   const mode = owner ? APPROVAL_MODES.find((m) => m.mode === activeApprovalMode.value) : undefined;
   if (!mode && !name) return null;
   const effort = reasoning && reasoning !== "none" ? reasoningLabel(reasoning) : null;
-  const label = [name && `Model: ${name}${effort ? ` (${effort})` : ""}`, mode && `Approvals: ${mode.label}`].filter(Boolean).join(". ");
+  const label = [name && `Model: ${name}${effort ? ` (${effort})` : ""}${adapters ? ` with ${adapters}` : ""}`, mode && `Approvals: ${mode.label}`].filter(Boolean).join(". ");
   return (
     <button
       type="button"
@@ -50,6 +53,7 @@ export function ComposerChip({
       {name && (
         <span class="composer-chip-rest">
           <span class="composer-chip-name">{name}</span>
+          {adapters && <span class="composer-chip-adapter" aria-hidden="true" />}
           {effort && showEffort && <span class={`composer-chip-effort effort-text-${reasoning}`}>{effort}</span>}
         </span>
       )}

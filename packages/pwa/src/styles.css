@@ -4778,6 +4778,94 @@ button:disabled {
   padding: 0 8px;
 }
 
+/* A model's adapters: each a switch, and its strength under it while it is on. */
+.adapter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+}
+
+.model-sheet > .adapter-list {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.adapter-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+}
+
+.adapter-head .composer-sheet-key {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adapter-value {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.adapter-range {
+  appearance: none;
+  width: 100%;
+  height: 32px;
+  margin: 0;
+  background: transparent;
+  touch-action: pan-y;
+}
+
+.adapter-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--accent-leaf) var(--at), var(--border-strong) var(--at));
+}
+
+.adapter-range::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+
+.adapter-range::-moz-range-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--accent-leaf);
+}
+
+.adapter-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text-primary);
+}
+
+.adapter-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text-primary);
+}
+
+/* An adapter is on: a small dot by the model's name (the chip's label says which). */
+.composer-chip-adapter {
+  flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-leaf);
+}
+
 .composer-sheet-key {
   flex-shrink: 0;
   font-size: 13px;

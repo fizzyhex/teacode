@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { clampReasoning, formatContextWindow, reasoningLabel, reasoningLevels, type ReasoningLevel } from "../lib/composer.ts";
+import { serverNote } from "../lib/adapters.ts";
 import { modelFamily } from "../lib/composer-chip.ts";
 import { folderChip, shortenCwd, type FolderChip } from "../lib/format.ts";
 import type { ModelInfo } from "../lib/protocol.ts";
@@ -7,6 +8,7 @@ import { approvalsInfo, approvalsLoading, loadApprovals, openApprovalsSheet, sho
 import { activeSession, isOwner } from "../state/store.ts";
 import { modelLabel } from "@teacode/protocol/mentions";
 import { SessionApprovals } from "./ApprovalsSheet.tsx";
+import { AdapterControl } from "./AdapterControl.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -107,7 +109,7 @@ function ComposerSheetHome({
                 <span class="composer-sheet-row-title">{current ? modelLabel(current) : (name ?? "Choose a model")}</span>
                 {current && (
                   <span class="composer-sheet-row-sub">
-                    {current.contextWindow > 0 ? `${formatContextWindow(current.contextWindow)} context · ${current.id}` : `@${current.agentAlias}`}
+                    {current.contextWindow > 0 ? `${formatContextWindow(current.contextWindow)} context · ${serverNote(current) ?? current.id}` : `@${current.agentAlias}`}
                   </span>
                 )}
               </span>
@@ -139,6 +141,7 @@ function ComposerSheetHome({
                 </div>
               </div>
             )}
+            <AdapterControl model={current} />
           </section>
 
           {owner && (

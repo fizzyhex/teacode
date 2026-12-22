@@ -75,6 +75,7 @@ export function withSummary(detail: SessionDetail, summary: SessionSummary | und
     cwdAuto: summary.cwdAuto,
     approvalMode: summary.approvalMode,
     sandboxed: summary.sandboxed,
+    adapters: summary.adapters,
   };
 }
 

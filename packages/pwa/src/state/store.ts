@@ -35,6 +35,7 @@ import {
   demoInstallSequence,
   isDemoMesh,
 } from "../lib/mesh-demo.ts";
+import { adapterKey } from "../lib/adapters.ts";
 import { RPC_ERROR_CODES } from "../lib/protocol.ts";
 import type {
   AskAnswers,
@@ -54,7 +55,9 @@ import type {
   McpTransport,
   MediaAttachmentInput,
   Mention,
+  AdapterScales,
   ModelInfo,
+  SessionAdapters,
   PeerInfo,
   PeerInstallProgress,
   PermissionRequest,
@@ -1176,6 +1179,27 @@ export async function unsetSessionFolder(id: string): Promise<void> {
   } catch (err) {
     apply({ cwd: before.cwd, pendingCwd: before.pendingCwd, cwdAuto: before.cwdAuto });
     showToast(err instanceof Error && err.message ? err.message : "Could not change the folder.");
+  }
+}
+
+/**
+ * How strongly a model's adapters apply in a session, from its next reply on ({}: off). Shown
+ * at once; put back if the daemon refuses.
+ */
+export async function setSessionAdapters(id: string, model: Pick<ModelInfo, "provider" | "id">, scales: AdapterScales): Promise<void> {
+  const before = sessions.value.find((s) => s.id === id)?.adapters ?? (activeSession.value?.id === id ? activeSession.value.adapters : undefined);
+  const apply = (adapters: SessionAdapters | undefined) =>
+    batch(() => {
+      sessions.value = sessions.value.map((s) => (s.id === id ? { ...s, adapters } : s));
+      if (activeSession.value?.id === id) activeSession.value = { ...activeSession.value, adapters };
+    });
+  apply({ ...before, [adapterKey(model)]: scales });
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("session.setAdapters", { sessionId: id, provider: model.provider, model: model.id, adapters: scales });
+  } catch (err) {
+    apply(before);
+    showToast(err instanceof Error && err.message ? err.message : "Could not change the adapter.");
   }
 }
 

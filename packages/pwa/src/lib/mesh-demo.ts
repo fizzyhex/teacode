@@ -327,6 +327,23 @@ export const DEMO_LOCAL_MODELS: ModelInfo[] = [
 
 export const DEMO_REMOTE_MODELS: ModelInfo[] = [
   {
+    id: "mistral-nano",
+    provider: "remote:dev-lab-box:mistral-nano",
+    transport: "remote",
+    displayName: "Mistral Nano",
+    agentAlias: "Nano",
+    contextWindow: 131_072,
+    maxOutputTokens: 32_768,
+    supportsReasoning: true,
+    defaultReasoning: "high",
+    supportedReasoningLevels: ["low", "high", "xhigh"],
+    supportsPromptCache: true,
+    device: COI_SIM_REF,
+    runsOn: "remote-stream",
+    adapters: [{ name: "Mistral-Nano-OpenUncensored", label: "OpenUncensored" }],
+    serverState: "stopped",
+  },
+  {
     id: "teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M",
     provider: "remote:dev-lab-box:ollama",
     transport: "remote",

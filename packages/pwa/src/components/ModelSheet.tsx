@@ -10,9 +10,11 @@ import {
   reasoningLevels,
   type ReasoningLevel,
 } from "../lib/composer.ts";
+import { serverNote } from "../lib/adapters.ts";
 import type { ModelInfo } from "../lib/protocol.ts";
 import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import { daemonIdentity, hostName, models, peers } from "../state/store.ts";
+import { AdapterControl } from "./AdapterControl.tsx";
 import { Icon } from "./Icon.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { useEscape } from "./useDismiss.ts";
@@ -39,7 +41,7 @@ function modelSubtitle(m: ModelInfo, inAgent = false): string {
   }
   // Under its agent row the alias is said already.
   // Stock mode / prose, when on, ride along quietly at the end.
-  const tags = [m.stock && "stock", m.prose && "prose"].filter(Boolean).join(" · ");
+  const tags = [m.stock && "stock", m.prose && "prose", serverNote(m)].filter(Boolean).join(" · ");
   const rest = `${formatContextWindow(m.contextWindow)} ctx · ${m.id}${tags ? ` · ${tags}` : ""}`;
   return inAgent ? rest : `@${m.agentAlias} · ${rest}`;
 }
@@ -189,6 +191,8 @@ export function ModelSheet({ current, currentReasoning, pilled = [], onPick, onC
             </div>
           </div>
         )}
+
+        <AdapterControl model={current} />
 
         <div class="model-list" ref={listRef}>
           {allModels.length === 0 && <p class="model-empty">No models are available on this computer yet.</p>}

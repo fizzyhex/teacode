@@ -319,6 +319,8 @@ describe("providers & formatting", () => {
     expect(providerLogoUrl("claude-code")).toBe("/providers/claude.svg");
     expect(providerLogoUrl("agy")).toBe("/providers/antigravity.svg");
     expect(providerLogoUrl("unknown-vendor")).toBeNull();
+    // An endpoint named after its maker.
+    expect(providerLogoUrl("remote:dev-1:mistral-nano")).toBe("/providers/mistral.svg");
     expect(providerBrandKey("claude-code")).toBe("claude");
     expect(providerBrandKey("unknown-vendor")).toBe("default");
   });
