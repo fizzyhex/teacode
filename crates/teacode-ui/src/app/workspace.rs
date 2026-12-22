@@ -116,7 +116,7 @@ impl Render for DraggedTabView {
 #[derive(Clone)]
 pub(super) struct DividerDrag(Divider);
 
-struct NoPreview;
+pub(super) struct NoPreview;
 
 impl Render for NoPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -546,6 +546,7 @@ impl TeaCodeApp {
                 m.preview_since = None;
             }
             self.divider_drag = None;
+            self.end_sidebar_drag(cx);
             self.queue_drag_item = None;
             self.queue_drop_slot = None;
         }

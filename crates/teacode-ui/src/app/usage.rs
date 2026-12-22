@@ -6,8 +6,8 @@ use super::*;
 use crate::protocol::{ProviderUsage, UsageWindow};
 use serde::{Deserialize, Serialize};
 
-/// Sits within the sidebar, 8px in from each side.
-const PANEL_W: f32 = SIDEBAR_W - 16.0;
+/// The panel sits within the sidebar, 8px in from each side, but is never narrower than its rows need.
+const PANEL_MIN: f32 = 244.0;
 const DETAIL_W: f32 = 288.0;
 /// Where seen warnings are kept, so a restart doesn't raise them again.
 const SEEN_FILE: &str = "usage-seen.json";
@@ -408,8 +408,10 @@ impl TeaCodeApp {
         }
         let now = crate::localtime::now_unix();
         let used: Vec<_> = by_use(&self.usage_ui.providers, now).into_iter().filter(|(_, _, p)| *p > 0.0).collect();
+        // A narrower sidebar has room for one fewer.
+        let fits = if self.sidebar_size.width() < SIDEBAR_W as f32 { BAR_MAX - 1 } else { BAR_MAX };
         let open = self.usage_panel_open();
-        let more = used.len().saturating_sub(BAR_MAX);
+        let more = used.len().saturating_sub(fits);
         let tip = used
             .iter()
             .map(|(u, w, p)| format!("{} {} {}", self.provider_label(&u.provider_id), w.label.to_lowercase(), percent_label(*p)))
@@ -441,7 +443,7 @@ impl TeaCodeApp {
                         .child("No usage yet"),
                 )
             })
-            .children(used.iter().take(BAR_MAX).map(|(u, w, p)| {
+            .children(used.iter().take(fits).map(|(u, w, p)| {
                 // A warning is coloured until the panel has been opened on it.
                 let seen = is_seen(self.usage_ui.seen.as_deref().unwrap_or_default(), u, w, *p, now);
                 let color = if seen { colors::TEXT_SECONDARY() } else { tone_color(*p, colors::TEXT_SECONDARY()) };
@@ -469,7 +471,7 @@ impl TeaCodeApp {
         let checked = self.usage_ui.providers.iter().map(|u| u.checked_at.as_str()).min().map(relative_time).unwrap_or_default();
         let refreshing = self.usage_ui.refreshing;
 
-        let panel = card("usage-panel", PANEL_W, presence)
+        let panel = card("usage-panel", (self.sidebar_size.width() - 16.0).max(PANEL_MIN), presence)
             .p(px(6.0))
             .gap(px(1.0))
             .child(rim_light(0.09))

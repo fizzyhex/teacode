@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::palette::Scheme;
 
+/// The sidebar's width as it comes, and the narrowest and widest it can be made.
+pub const SIDEBAR_W: u32 = 260;
+pub const SIDEBAR_MIN: u32 = 220;
+pub const SIDEBAR_MAX: u32 = 480;
+
 /// The command-line flag that starts teacode in the tray with no window.
 pub const BACKGROUND_FLAG: &str = "--background";
 
@@ -32,6 +37,16 @@ pub struct UiPrefs {
     pub flash_on_done: bool,
     /// The app's colours (crate::palette).
     pub scheme: Scheme,
+    /// The sidebar's width in logical pixels.
+    #[serde(deserialize_with = "sidebar_width")]
+    pub sidebar_width: u32,
+}
+
+/// Any number is brought within reach; anything else is the default. Never an error, which would
+/// lose the other prefs with it.
+fn sidebar_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_f64().map_or(SIDEBAR_W, |w| w.round().clamp(SIDEBAR_MIN as f64, SIDEBAR_MAX as f64) as u32))
 }
 
 impl Default for UiPrefs {
@@ -43,6 +58,7 @@ impl Default for UiPrefs {
             notification_sound: true,
             flash_on_done: true,
             scheme: Scheme::default(),
+            sidebar_width: SIDEBAR_W,
         }
     }
 }
@@ -379,6 +395,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("teacode-ui-prefs-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn sidebar_width_loads_whatever_the_file_says() {
+        let dir = scratch_dir("sidebar");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui.json");
+        let load = |width: &str| {
+            std::fs::write(&path, format!("{{\"runInBackground\": true{width}}}")).unwrap();
+            let prefs = UiPrefs::load(&path);
+            assert!(prefs.run_in_background, "the other prefs were lost over {width:?}");
+            prefs.sidebar_width
+        };
+        // A file from before there was one.
+        assert_eq!(load(""), SIDEBAR_W);
+        assert_eq!(load(", \"sidebarWidth\": 320"), 320);
+        assert_eq!(load(", \"sidebarWidth\": 320.4"), 320);
+        assert_eq!(load(", \"sidebarWidth\": -5"), SIDEBAR_MIN);
+        assert_eq!(load(", \"sidebarWidth\": 1e12"), SIDEBAR_MAX);
+        for silly in ["null", "\"wide\"", "[1]", "{}", "true"] {
+            assert_eq!(load(&format!(", \"sidebarWidth\": {silly}")), SIDEBAR_W);
+        }
+        let prefs = UiPrefs { sidebar_width: 333, ..UiPrefs::default() };
+        prefs.save(&path).unwrap();
+        assert_eq!(UiPrefs::load(&path), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
