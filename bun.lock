@@ -11,14 +11,14 @@
     },
     "packages/cli": {
       "name": "@teacode/cli",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "@teacode/protocol": "workspace:*",
       },
     },
     "packages/daemon": {
       "name": "@teacode/daemon",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "@anthropic-ai/sandbox-runtime": "0.0.83",
         "@discordjs/rest": "^2.6.3",
@@ -44,14 +44,14 @@
     },
     "packages/protocol": {
       "name": "@teacode/protocol",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "zod": "^3.24.2",
       },
     },
     "packages/pwa": {
       "name": "@teacode/pwa",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "@preact/signals": "^2.0.1",
         "@teacode/protocol": "workspace:*",
