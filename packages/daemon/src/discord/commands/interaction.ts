@@ -205,6 +205,9 @@ export interface Where {
   botAbsent: boolean;
 }
 
+/** A DM with the bot: one person's, so there is nothing to share or fork (a DM between people is like a channel). */
+export const isBotDm = (w: Pick<Where, "guildId" | "botAbsent">): boolean => !w.guildId && !w.botAbsent;
+
 /** What the bot's presence is remembered by: the server, or a guildless channel (a DM). */
 export const placeIdOf = (w: Pick<Where, "guildId" | "channelId">): string => w.guildId ?? w.channelId;
 

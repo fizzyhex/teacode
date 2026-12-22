@@ -56,7 +56,7 @@ import { cleanContent } from "../router.ts";
 import { autocomplete } from "./autocomplete.ts";
 import { routedSession, scopeKindOf, type CommandHost, type Place, type SubmitOptions } from "./host.ts";
 import type { InteractionOutlet } from "../outlet.ts";
-import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
+import { bool, isBotDm, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
 import { adapterText, sessionAdapters } from "../../engine/adapters.ts";
 import { carryModel, chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText, parseAdapters } from "./models.ts";
 import { registerCommands } from "./register.ts";
@@ -689,7 +689,7 @@ export class DiscordCommands {
   // --- personal sessions ----------------------------------------------------------------
 
   private async personal(where: Where, speaker: Speaker, r: Responder, off: boolean): Promise<void> {
-    if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
+    if (isBotDm(where)) return void (await r.note("-# A DM is already just yours."));
     if (where.isThread) return void (await r.note("-# Personal sessions are for channels; a thread has its own."));
     const store = this.host.store;
     const row = store.personal(where.channelId, where.user.id);
@@ -712,7 +712,7 @@ export class DiscordCommands {
 
   /** `/session channel`: your messages here go to the channel's shared session (your own one is kept). */
   private async toChannel(where: Where, r: Responder): Promise<void> {
-    if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
+    if (isBotDm(where)) return void (await r.note("-# A DM is already just yours."));
     if (where.isThread) return void (await r.note("-# Personal sessions are for channels; a thread has its own."));
     const row = this.host.store.personal(where.channelId, where.user.id);
     if (!row?.sticky) return void (await r.note("-# your messages here already go to the channel's session."));
@@ -722,7 +722,7 @@ export class DiscordCommands {
 
   /** `/session personal`: your messages here go to your own session: your fork or personal one, else a new one. */
   private async toPersonal(where: Where, speaker: Speaker, r: Responder): Promise<void> {
-    if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
+    if (isBotDm(where)) return void (await r.note("-# A DM is already just yours."));
     if (where.isThread) return void (await r.note("-# Personal sessions are for channels; a thread has its own."));
     const store = this.host.store;
     const row = store.personal(where.channelId, where.user.id);
@@ -768,7 +768,7 @@ export class DiscordCommands {
   }
 
   private async fork(where: Where, r: Responder): Promise<void> {
-    if (!where.guildId) return void (await r.note("-# A DM is already just yours."));
+    if (isBotDm(where)) return void (await r.note("-# A DM is already just yours."));
     if (where.isThread) return void (await r.note("-# Forks are for channels; a thread has its own session."));
     const scope = this.host.store.scope(where.channelId);
     if (!scope) return void (await r.note("-# Nothing to fork yet."));
@@ -818,7 +818,7 @@ export class DiscordCommands {
         if (speaker.level !== "owner" && !(await this.host.isSandboxed(meta.id))) {
           return void (await r.note("-# That session runs outside the sandbox."));
         }
-        const personal = scopeKindOf(place) === "channel" ? store.personal(where.channelId, where.user.id) : null;
+        const personal = scopeKindOf(place) !== "thread" ? store.personal(where.channelId, where.user.id) : null;
         if (personal?.sticky) store.setPersonal({ ...personal, sessionId: meta.id });
         else store.bindScope({ scopeId: where.channelId, kind: scopeKindOf(place), guildId: where.guildId, sessionId: meta.id });
         return void (await r.note(`-# Now talking to ${escapeText(meta.title)}`));
@@ -904,7 +904,7 @@ export class DiscordCommands {
         (a) => {
           const who = a.kind === "role" ? `<@&${a.subjectId}>` : `<@${a.subjectId}>`;
           const is = a.kind === "role" ? "are friends" : a.level === "none" ? "is blocked" : a.level === "owner" ? "is an owner" : "is a friend";
-          return `-# ${who} ${is}${a.guildId === ANY_GUILD && where.guildId && a.level !== "owner" ? " (everywhere)" : ""}`;
+          return `-# ${who} ${is}${a.guildId === ANY_GUILD && where.guildId && a.level !== "owner" ? " (everywhere)" : a.guildId !== ANY_GUILD && a.guildId !== where.guildId ? " (from another server)" : ""}`;
         },
       );
       return void (await r.note(lines.join("\n")));
@@ -934,6 +934,9 @@ export class DiscordCommands {
     if (p.sub === "revoke") {
       if (where.guildId) store.setAccess(where.guildId, kind, who, null);
       if (kind === "user") store.setAccess(ANY_GUILD, kind, who, null);
+      if (kind === "user" && store.accessLevel(where.guildId, who) === "friend") {
+        return void (await r.note(`-# ${mention} is still a friend here, from another server. Revoke them there, or grant them none here.`));
+      }
       return void (await r.note(`-# Revoked ${mention}`));
     }
   }

@@ -34,7 +34,7 @@ const OPTION_TYPES: Record<CommandOptionType, ApplicationCommandOptionType> = {
 const INTEGRATION_TYPES = [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall];
 /** Servers (with the bot, or only the user's install: answer-only mode) and DMs with the bot. */
 const CONTEXTS = [InteractionContextType.Guild, InteractionContextType.BotDM];
-/** Commands that answer through their own interaction (`/paste`, `/prompt`, Reply) work in group DMs too. */
+/** Commands that answer through their own interaction work in DMs between people and group DMs too (not threads or voice). */
 const ANYWHERE = [...CONTEXTS, InteractionContextType.PrivateChannel];
 
 function optionJson(o: CommandOption): Record<string, unknown> {

@@ -322,8 +322,8 @@ describe("registration", () => {
     expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "btw", "session", "teacode", "workspace", "voice", "clone", "paste", "Reply", "Share", "Fine Tune"]);
     for (const cmd of body) {
       expect(cmd.integration_types).toEqual([0, 1]);
-      // /paste, /prompt and Reply answer through their own response: group DMs too.
-      expect(cmd.contexts).toEqual(["paste", "prompt", "Reply"].includes(cmd.name) ? [0, 1, 2] : [0, 1]);
+      // All but threads and voice answer through their own response: DMs between people too.
+      expect(cmd.contexts).toEqual(["thread", "voice", "clone"].includes(cmd.name) ? [0, 1] : [0, 1, 2]);
     }
     expect(body.find((x) => x.name === "Share")).toMatchObject({ type: 3 });
     expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
@@ -1058,6 +1058,87 @@ describe("where the bot isn't (answer-only mode)", () => {
     expect(store().botAbsent("GD1")).toBe(true);
     await sleep(150);
     expect(intrusions()).toEqual([]);
+  });
+
+  /** `/name sub` where only the user installed the app. */
+  const absentCommand = (name: string, sub: string | null, options: Record<string, unknown> = {}, over: Record<string, any> = {}) => {
+    const opts = Object.entries(options).map(([k, v]) => ({ name: k, type: typeof v === "boolean" ? 5 : 3, value: v }));
+    let nested: unknown[] = sub ? [{ name: sub, type: 1, options: opts }] : opts;
+    if (over.group) nested = [{ name: over.group, type: 2, options: nested }];
+    return absentInteraction(2, { id: "cmd", name, type: 1, options: nested }, over);
+  };
+
+  for (const place of [
+    { name: "a server without the bot", over: {}, scope: "C9" },
+    { name: "a DM between people", over: { groupDm: true }, scope: "GD1" },
+  ]) {
+    test(`a friend from another server can ask, clear and start over in ${place.name}`, async () => {
+      await configured();
+      const over = { ...place.over, user: GUEST };
+      const refused = absentCommand("session", "clear", {}, over);
+      expect(await note(refused)).toContain("-# ");
+      expect(store().scope(place.scope)).toBeNull();
+
+      store().setAccess("G1", "user", GUEST.id, "friend");
+      const asked = absentPrompt("remember PINEAPPLE", over);
+      expect(json(await until(() => originals(asked)[0], "the answer")).content).toBe("Hello from teacode");
+      const { sessionId } = store().scope(place.scope)!;
+      expect((await engine.getSession(sessionId))!.messages).toHaveLength(1);
+      // A friend's session is sandboxed here as anywhere (the adapter's stand-in sandbox says so).
+      expect(await (server.discord as unknown as { isSandboxed(id: string): Promise<boolean> }).isSandboxed(sessionId)).toBe(true);
+      await server.discord.idle();
+
+      let said = "";
+      for (let i = 0; i < 50 && said !== "-# Cleared"; i++) {
+        said = await note(absentCommand("session", "clear", {}, over));
+        if (said !== "-# Cleared") await sleep(20);
+      }
+      expect(said).toBe("-# Cleared");
+      expect((await engine.getSession(sessionId))!.messages).toEqual([]);
+
+      expect(await note(absentCommand("session", "new", {}, over))).toBe("-# done!");
+      expect(store().scope(place.scope)!.sessionId).not.toBe(sessionId);
+
+      // Their own session beside the shared one, and back.
+      expect(await note(absentCommand("personal", null, {}, over))).toBe("-# Your messages here now go to your own session.");
+      expect(store().personal(place.scope, GUEST.id)).toMatchObject({ sticky: true });
+      expect(await note(absentCommand("session", "channel", {}, over))).toContain("go to the channel's session now");
+      // What's the owner's stays the owner's.
+      expect(await note(absentCommand("session", "rename", { title: "x" }, over))).toBe("-# Only the owner can do that.");
+      expect(intrusions()).toEqual([]);
+    });
+  }
+
+  test("friends count from server to server only where the bot isn't; a block anywhere wins there", async () => {
+    await configured();
+    const s = store();
+    s.setAccess("G1", "user", GUEST.id, "friend");
+    s.setBotAbsent("G9", true);
+    expect(s.accessLevel(null, GUEST.id)).toBe("friend");
+    expect(s.accessLevel("G9", GUEST.id)).toBe("friend");
+    // A server the bot is in keeps its own list.
+    expect(s.accessLevel("G2", GUEST.id)).toBeNull();
+    s.setBotAbsent("G9", false);
+    expect(s.accessLevel("G9", GUEST.id)).toBeNull();
+    s.setBotAbsent("G9", true);
+    s.setAccess("G2", "user", GUEST.id, "none");
+    expect(s.accessLevel(null, GUEST.id)).toBe("none");
+    expect(s.accessLevel("G9", GUEST.id)).toBe("none");
+    expect(s.accessLevel("G1", GUEST.id)).toBe("friend");
+    // Allowed here by name: that decides here.
+    s.setAccess("G9", "user", GUEST.id, "friend");
+    expect(s.accessLevel("G9", GUEST.id)).toBe("friend");
+  });
+
+  test("/teacode access where the bot isn't: lists friends from elsewhere, and revoking one says it isn't enough", async () => {
+    await configured();
+    store().setAccess("G1", "user", GUEST.id, "friend");
+    const access = (sub: string, options: Record<string, unknown> = {}) => absentCommand("teacode", sub, options, { groupDm: true, group: "access" });
+    expect(await note(access("list"))).toBe(`-# <@${GUEST.id}> is a friend (from another server)`);
+    expect(await note(access("revoke", { who: GUEST.id }))).toContain("is still a friend here, from another server");
+    expect(await note(access("grant", { who: GUEST.id, level: "none" }))).toContain("is blocked");
+    expect(store().accessLevel(null, GUEST.id)).toBe("none");
+    expect(store().accessLevel("G1", GUEST.id)).toBe("friend");
   });
 
   test("/thread says why it can't; the rest answer through their own response", async () => {

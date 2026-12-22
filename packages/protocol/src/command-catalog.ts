@@ -85,7 +85,7 @@ export interface CatalogCommand {
   detail?: string;
   /** Composer only: just the desktop app has it (`/ts-serve`). */
   desktopOnly?: boolean;
-  /** Discord: also where only the user installed the app (servers without the bot, group DMs). */
+  /** Discord: also in DMs between people and group DMs, where the bot itself can't be. It must answer through its own response. */
   anywhere?: boolean;
 }
 
@@ -170,6 +170,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     description: "Starts your own session in this channel in its own context",
     level: "chat",
     surfaces: ["discord"],
+    anywhere: true,
     options: [{ name: "off", description: "Back to the channel's shared session", type: "boolean" }],
   },
   {
@@ -177,12 +178,14 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     description: "Copy the channel's session into your own",
     level: "chat",
     surfaces: ["discord"],
+    anywhere: true,
   },
   {
     name: "btw",
     description: "Ask a quick side question (only you see it, out of context)",
     level: "chat",
     surfaces: ["discord"],
+    anywhere: true,
     options: [{ name: "question", description: "What to ask", type: "string", required: true, maxLength: 4000 }],
   },
   {
@@ -190,6 +193,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     description: "The session you talk to here",
     level: "chat",
     surfaces: ["discord"],
+    anywhere: true,
     subcommands: [
       { name: "stop", description: "Stop the running turn", level: "drive" },
       { name: "channel", description: "Your messages here go to the channel's shared session", level: "chat" },
@@ -255,6 +259,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     description: "Set up teacode",
     level: "owner",
     surfaces: ["discord"],
+    anywhere: true,
     groups: [
       {
         name: "access",
@@ -361,6 +366,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     description: "The session's folder: browse it, open files, move, switch branch",
     level: "chat",
     surfaces: ["discord"],
+    anywhere: true,
     subcommands: [
       {
         name: "browse",
@@ -461,9 +467,9 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     ],
   },
   { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message", anywhere: true },
-  { name: "Share", description: "Copy this answer, to /paste it elsewhere", level: "view", surfaces: ["discord"], kind: "message" },
+  { name: "Share", description: "Copy this answer, to /paste it elsewhere", level: "view", surfaces: ["discord"], kind: "message", anywhere: true },
   // A friend's rewrite waits for the owner's review (the Prose lab); the owner's is kept at once.
-  { name: "Fine Tune", description: "Write a better version of this answer", level: "chat", surfaces: ["discord"], kind: "message" },
+  { name: "Fine Tune", description: "Write a better version of this answer", level: "chat", surfaces: ["discord"], kind: "message", anywhere: true },
 ];
 
 const RANK: Record<CommandLevel, number> = { view: 0, chat: 1, drive: 2, owner: 3 };

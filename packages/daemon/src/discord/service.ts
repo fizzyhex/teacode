@@ -1152,6 +1152,8 @@ export class DiscordService {
   private async channelName(r: Running, channelId: string): Promise<string | undefined> {
     const known = r.channels.get(channelId);
     if (known) return known;
+    // A DM between people: the bot can't see it.
+    if (r.store.botAbsent(channelId)) return undefined;
     const channel = (await r.rest.channel(channelId).catch(() => null)) as (APIChannel & { name?: string | null }) | null;
     if (channel?.name) r.channels.set(channelId, channel.name);
     return channel?.name ?? undefined;

@@ -1051,7 +1051,12 @@ export class DiscordStore {
       .run(guildId, kind, subjectId, level, new Date().toISOString());
   }
 
-  /** The grants that apply in a guild (with the everywhere ones), or in DMs. */
+  /** A DM, or a server the bot isn't in: friends from any server are friends here (see accessLevel). */
+  private openPlace(guildId: string | null): boolean {
+    return guildId === null || this.botAbsent(guildId);
+  }
+
+  /** The grants that apply in a guild (with the everywhere ones), or in DMs; friends from other servers too where they count. */
   listAccess(guildId: string | null): AccessRow[] {
     const guilds = guildId ? [guildId, ANY_GUILD] : [ANY_GUILD];
     const rows = this.db
@@ -1059,7 +1064,16 @@ export class DiscordStore {
         `SELECT guild_id, kind, subject_id, level FROM access WHERE guild_id IN (${guilds.map(() => "?").join(",")}) ORDER BY created_at`,
       )
       .all(...guilds) as { guild_id: string; kind: "user" | "role"; subject_id: string; level: DiscordLevel }[];
-    return rows.map((r) => ({ guildId: r.guild_id, kind: r.kind, subjectId: r.subject_id, level: r.level }));
+    const out = rows.map((r): AccessRow => ({ guildId: r.guild_id, kind: r.kind, subjectId: r.subject_id, level: r.level }));
+    if (!this.openPlace(guildId)) return out;
+    const others = this.db
+      .query("SELECT subject_id, MIN(guild_id) AS guild_id FROM access WHERE kind = 'user' AND level = 'friend' GROUP BY subject_id ORDER BY MIN(created_at)")
+      .all() as { subject_id: string; guild_id: string }[];
+    for (const o of others) {
+      if (out.some((r) => r.kind === "user" && r.subjectId === o.subject_id) || this.accessLevel(guildId, o.subject_id) !== "friend") continue;
+      out.push({ guildId: o.guild_id, kind: "user", subjectId: o.subject_id, level: "friend" });
+    }
+    return out;
   }
 
   /** Whether the user is marked an owner (their own other accounts; the app's owners are not in the table). */
@@ -1073,6 +1087,10 @@ export class DiscordStore {
    * A user's level here. Their own row decides (this server's, else the everywhere one;
    * `none` blocks), and only without one do their roles' rows (the best of them) count.
    * Null: no access at all.
+   *
+   * Where the bot isn't a member (DMs, and servers where people only added the app for
+   * themselves) there is no list of its own to keep, so a user who is a friend in some server is
+   * one here too, unless any server blocks them. A server the bot is in has only its own list.
    */
   accessLevel(guildId: string | null, userId: string, roleIds: readonly string[] = []): DiscordLevel | null {
     const rowAt = (guild: string): DiscordLevel | null =>
@@ -1083,6 +1101,11 @@ export class DiscordStore {
       )?.level ?? null;
     const own = (guildId ? rowAt(guildId) : null) ?? rowAt(ANY_GUILD);
     if (own) return own;
+    if (this.openPlace(guildId)) {
+      const elsewhere = this.db.query("SELECT level FROM access WHERE kind = 'user' AND subject_id = ?").all(userId) as { level: DiscordLevel }[];
+      if (elsewhere.some((r) => r.level === "none")) return "none";
+      if (elsewhere.some((r) => r.level === "friend")) return "friend";
+    }
     if (!guildId || roleIds.length === 0) return null;
     const roles = this.db
       .query(`SELECT level FROM access WHERE kind = 'role' AND guild_id = ? AND subject_id IN (${roleIds.map(() => "?").join(",")})`)
