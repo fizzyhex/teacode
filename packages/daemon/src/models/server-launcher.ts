@@ -49,6 +49,8 @@ export const STOP_TIMEOUT_MS = 60_000;
 /** How long the start or stop command itself may take (it only has to launch the server). */
 const COMMAND_TIMEOUT_MS = 120_000;
 const POLL_MS = 1_000;
+/** Polls without an answer after which a server that was loading counts as ended. */
+const GONE_POLLS = 8;
 /** A linked device's turn is not visible here: its server counts as in use this long after its last call. */
 export const REMOTE_LINGER_MS = 60_000;
 
@@ -290,7 +292,13 @@ export class ServerLauncher {
       if (res.exitCode !== 0) throw new Error(`${endpoint.name} didn't start.${tail(output)}`);
     }
     const until = this.now() + START_TIMEOUT_MS;
-    while ((await this.probe(endpoint)) !== "up") {
+    let loading = false;
+    let gone = 0;
+    for (let found = await this.probe(endpoint); found !== "up"; found = await this.probe(endpoint)) {
+      loading ||= found === "loading";
+      gone = found === "down" ? gone + 1 : 0;
+      // It listened, then ended: too little memory, or a file it can't read.
+      if (loading && gone >= GONE_POLLS) throw new Error(`${endpoint.name} ended while it was starting; its log says why.${tail(output)}`);
       if (this.now() >= until) throw new Error(`${endpoint.name} didn't answer within ${START_TIMEOUT_MS / 60_000} minutes of starting.${tail(output)}`);
       await this.sleep(POLL_MS);
     }

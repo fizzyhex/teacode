@@ -19,7 +19,7 @@ const endpoint = (id: string, shares?: string, port = 1): OpenAICompatEndpoint =
 });
 
 /** Two servers that don't fit together, on a clock the test's sleeps move. */
-function machine(opts: { up?: string[]; startFails?: boolean; neverUp?: boolean } = {}) {
+function machine(opts: { up?: string[]; startFails?: boolean; neverUp?: boolean; diesLoading?: boolean } = {}) {
   const probes = new Map<string, ServerProbe>([["a", "down"], ["b", "down"]]);
   for (const id of opts.up ?? []) probes.set(id, "up");
   const commands: string[] = [];
@@ -42,7 +42,7 @@ function machine(opts: { up?: string[]; startFails?: boolean; neverUp?: boolean 
     },
     sleep: async (ms) => {
       clock += ms;
-      for (const [id, p] of probes) if (p === "loading" && !opts.neverUp) probes.set(id, "up");
+      for (const [id, p] of probes) if (p === "loading" && !opts.neverUp) probes.set(id, opts.diesLoading ? "down" : "up");
       if (probes.get("a") !== "down" && probes.get("b") !== "down") together = true;
       await Bun.sleep(0);
     },
@@ -94,6 +94,13 @@ describe("a server teacode starts", () => {
     const silent = machine({ neverUp: true });
     await expect(silent.launcher.acquire("a")).rejects.toThrow("A didn't answer within 10 minutes");
     expect(silent.clock()).toBeGreaterThanOrEqual(START_TIMEOUT_MS);
+  });
+
+  test("a server that ends while it loads is told within seconds", async () => {
+    const m = machine({ diesLoading: true });
+    await expect(m.launcher.acquire("a")).rejects.toThrow("A ended while it was starting; its log says why.");
+    expect(m.clock()).toBeLessThan(15_000);
+    expect(m.launcher.state("a")).toBe("stopped");
   });
 
   test("stopping the turn that waits for it ends the wait at once", async () => {
