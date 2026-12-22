@@ -195,6 +195,29 @@ export async function probeClaudeCode(spec: ProviderSpec, binaryPath: string): P
   };
 }
 
+/** The account's plan limits as Claude Code reads them (`get_usage`); no API turn is spent. */
+export async function readClaudeUsage(binaryPath: string): Promise<Record<string, unknown>> {
+  let usage: Record<string, unknown> | undefined;
+  const proc = new JsonlProcess({
+    argv: [binaryPath, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
+    cwd: resolveCwd(undefined),
+    onMessage: (msg) => {
+      const r = msg.type === "control_response" ? (msg.response as { request_id?: string; response?: Record<string, unknown>; subtype?: string } | undefined) : undefined;
+      if (r?.request_id !== "teacode-usage") return;
+      if (r.subtype !== "error") usage = r.response;
+      proc.endInput();
+    },
+  });
+  proc.send({ type: "control_request", request_id: "teacode-initialize", request: { subtype: "initialize" } });
+  // Without the behaviour stats, which read every past transcript.
+  proc.send({ type: "control_request", request_id: "teacode-usage", request: { subtype: "get_usage", skip_behaviors: true } });
+  const timer = setTimeout(() => proc.kill(), 30_000);
+  await proc.exited;
+  clearTimeout(timer);
+  if (!usage) throw new Error("Claude Code didn't report its usage");
+  return usage;
+}
+
 /** Claude Code's guess at the user's next prompt, for the session's empty composer. */
 export interface ClaudePromptSuggestion {
   sessionId: string;

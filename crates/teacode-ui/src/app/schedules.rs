@@ -1245,16 +1245,17 @@ impl TeaCodeApp {
             trigger_valid.err()
         };
 
+        let float = self.composer_float(pop.anchor.x, self.above_composer(pop.anchor.y), 320.0);
         deferred(
             anchored()
-                .position(point(pop.anchor.x, self.above_composer(pop.anchor.y)))
-                .anchor(Corner::BottomLeft)
+                .position(float.at)
+                .anchor(float.corner())
                 .snap_to_window_with_margin(px(10.0))
                 .child(
                     div()
                         .id(if live { "schedule-popover" } else { "schedule-popover-closing" })
                         .relative()
-                        .top(px((1.0 - presence) * 6.0))
+                        .top(float.drift(presence))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
                         .w(px(scale::PICKER_W))
@@ -1904,12 +1905,12 @@ impl TeaCodeApp {
                             .h(px(scale::CONTROL))
                             .px(px(6.0))
                             .rounded(px(scale::RADIUS))
-                            .when(l.sent, |d| d.bg(tint(colors::ACCENT_LEAF(), 0.10 * (1.0 - e))))
+                            .when(l.sent, |d| d.bg(tint(colors::ACCENT_GREEN(), 0.10 * (1.0 - e))))
                             .opacity(1.0 - e)
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .when(l.sent, |d| d.child(icon(Icon::PaperPlaneRightFill, scale::ICON_SM, colors::ACCENT_LEAF())))
+                            .when(l.sent, |d| d.child(icon(Icon::PaperPlaneRightFill, scale::ICON_SM, colors::ACCENT_GREEN())))
                             .child(
                                 div()
                                     .flex_1()

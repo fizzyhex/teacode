@@ -126,6 +126,10 @@ export const METHOD_RULES = {
   "providers.install": owner,
   "providers.cancelInstall": owner,
   "providers.authenticate": owner,
+  "usage.list": owner,
+  "usage.consumeReset": owner,
+  "reflection.timeline": owner,
+  "reflection.pictures": owner,
   "permission.respond": drive("permission"),
   // Agents' questions: anyone who may chat in the session may answer them.
   "ask.answer": chat("sessionId"),

@@ -16,6 +16,7 @@
 //!   press <x> <y> [left|middle]    (button down and held: later `move`s drag)
 //!   release <x> <y> [left|middle]  (button up)
 //!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
+//!   pan <x> <y> <dy> [steps]  (a touchpad: `dy` px in all, positive = up)
 //!   ctrlscroll <x> <y> <notches>  (a wheel notch with Ctrl held, dispatched in-app: zooms diagrams)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
@@ -24,9 +25,12 @@
 //!   filedrop <x> <y>          (the files are released)
 //!   fileleave                 (the file drag leaves the window)
 //!   shot <path.png>
+//!   burst <n> <ms> <prefix>   (n shots, one every ms, saved as <prefix>-000.png… once all are taken)
+//!   clock <HH:MM[:SS]> [greeting…]  (the home view's time of day, and its greeting)
 //!   iconshot <path.png>       (the window's own icons, big and small, as WM_GETICON returns them)
 //!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
 //!   minimize / restore        (teacode's own window, e.g. to test notifications)
+//!   dpi <percent>  (display scaling, as on another screen)
 //!   resize <w> <h>            (teacode's own window's content size, logical pixels)
 //!   hide                      (teacode's own window, hidden as if closed to the tray)
 //!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
@@ -155,6 +159,21 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     sleep(cx, 40).await;
                 }
             }
+            // `pan x y dy [steps]`: a touchpad's scroll, a step a frame.
+            "pan" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 3).await;
+                let steps = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1u32).max(1);
+                for _ in 0..steps {
+                    let ev = ScrollEvent {
+                        position: to,
+                        delta: ScrollDelta::Pixels(point(px(0.0), px(num(2) / steps as f32))),
+                        ..Default::default()
+                    };
+                    let _ = window.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::Scroll(ev), cx));
+                    sleep(cx, 8).await;
+                }
+            }
             "ctrlscroll" => {
                 let to = point(px(num(0)), px(num(1)));
                 move_to(window, cx, &mut mouse, to, None, 3).await;
@@ -221,6 +240,47 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     Err(e) => eprintln!("[automation] window gone: {e}"),
                 }
             }
+            "burst" => {
+                let (n, every) = (num(0) as usize, Duration::from_millis(num(1) as u64));
+                let prefix = args.get(2).copied().unwrap_or("burst");
+                let started = std::time::Instant::now();
+                let mut frames = Vec::with_capacity(n);
+                for i in 0..n {
+                    let due = every * i as u32;
+                    if let Some(left) = due.checked_sub(started.elapsed()) {
+                        cx.background_executor().timer(left).await;
+                    }
+                    let at = started.elapsed().as_millis();
+                    // Capturing can swallow the frame a running animation has asked for: ask again.
+                    let grabbed = window.update(cx, |_, w, _| {
+                        let frame = capture::grab_window(w);
+                        w.refresh();
+                        frame
+                    });
+                    if let Ok(Ok(frame)) = grabbed {
+                        frames.push((at, frame));
+                    }
+                }
+                for (i, (at, frame)) in frames.iter().enumerate() {
+                    let path = format!("{prefix}-{i:03}.png");
+                    match capture::save(frame, &path) {
+                        Ok(()) => eprintln!("[automation] saved {path} at {at} ms"),
+                        Err(e) => eprintln!("[automation] capture failed: {e}"),
+                    }
+                }
+            }
+            "clock" => {
+                let (at, greeting) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+                let set = window.update(cx, |root, _, cx| {
+                    root.downcast::<crate::app::TeaCodeApp>()
+                        .map(|app| app.update(cx, |app, cx| app.automation_clock(at, greeting.trim(), cx)))
+                        .unwrap_or(false)
+                });
+                cx.update(crate::palette::automation_jump);
+                if !matches!(set, Ok(true)) {
+                    eprintln!("[automation] line {}: `{at}` is not a time", lineno + 1);
+                }
+            }
             "iconshot" => {
                 let path = rest.trim().to_string();
                 match window.update(cx, |_, w, _| capture::capture_window_icon(w, &path)) {
@@ -255,6 +315,10 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             "resize" => {
                 // The window's content size (window_min_size still applies), e.g. to see a narrow composer.
                 let _ = window.update(cx, |_, w, _| w.resize(gpui::size(px(num(0)), px(num(1)))));
+            }
+            "dpi" => {
+                // Another display scale, in percent, as moving to a screen that has it does.
+                let _ = window.update(cx, |_, w, _| capture::set_dpi(w, num(0)));
             }
             "hide" => {
                 // As closing to the tray does: the window is hidden, not minimized.
@@ -461,6 +525,26 @@ mod capture {
         fn ClientToScreen(h: isize, p: *mut Pt) -> i32;
     }
 
+    /// Tells teacode's own window that its screen is scaled by `percent` now.
+    pub fn set_dpi(window: &gpui::Window, percent: f32) {
+        #[repr(C)]
+        struct Rect([i32; 4]);
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+            fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        }
+        let Some(hwnd) = hwnd_of(window) else { return };
+        let dpi = (percent * 0.96).round() as usize;
+        // It carries a pointer, so it can't be posted; and sent from this thread it would come in
+        // the middle of an update.
+        std::thread::spawn(move || unsafe {
+            let mut rect = Rect([0; 4]);
+            GetWindowRect(hwnd, &mut rect);
+            SendMessageW(hwnd, 0x02E0, dpi << 16 | dpi, &rect as *const Rect as isize);
+        });
+    }
+
     /// Posts a wheel message to teacode's own window. Wheel messages carry
     /// screen coordinates, so the client point is converted first.
     pub fn post_wheel(window: &gpui::Window, delta: i32, at: gpui::Point<gpui::Pixels>) {
@@ -567,6 +651,22 @@ mod capture {
     const PW_RENDERFULLCONTENT: u32 = 0x2;
 
     pub fn capture_window(window: &gpui::Window, path: &str) -> Result<(), String> {
+        save(&grab_window(window)?, path)
+    }
+
+    /// Pixels as the window gave them (BGRA), and their size.
+    pub type Grabbed = (u32, u32, Vec<u8>);
+
+    pub fn save((w, h, pixels): &Grabbed, path: &str) -> Result<(), String> {
+        let mut rgba = pixels.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        image::save_buffer(path, &rgba, *w, *h, image::ColorType::Rgba8).map_err(|e| e.to_string())
+    }
+
+    pub fn grab_window(window: &gpui::Window) -> Result<Grabbed, String> {
         let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
         let RawWindowHandle::Win32(h) = handle.as_raw() else {
             return Err("not a win32 window".into());
@@ -603,12 +703,7 @@ mod capture {
             if ok == 0 {
                 return Err("PrintWindow failed".into());
             }
-            for px in buf.chunks_exact_mut(4) {
-                px.swap(0, 2); // BGRA -> RGBA
-                px[3] = 255;
-            }
-            image::save_buffer(path, &buf, w as u32, hgt as u32, image::ColorType::Rgba8)
-                .map_err(|e| e.to_string())
+            Ok((w as u32, hgt as u32, buf))
         }
     }
 }
@@ -617,8 +712,15 @@ mod capture {
 mod capture {
     pub fn post_mouse(_: &gpui::Window, _: u32, _: usize, _: gpui::Point<gpui::Pixels>) {}
     pub fn post_wheel(_: &gpui::Window, _: i32, _: gpui::Point<gpui::Pixels>) {}
+    pub fn set_dpi(_: &gpui::Window, _: f32) {}
     pub fn show_window(_: &gpui::Window, _: i32) {}
     pub fn capture_window(_: &gpui::Window, _: &str) -> Result<(), String> {
+        Err("capture is only implemented on Windows".into())
+    }
+    pub fn grab_window(_: &gpui::Window) -> Result<(), String> {
+        Err("capture is only implemented on Windows".into())
+    }
+    pub fn save(_: &(), _: &str) -> Result<(), String> {
         Err("capture is only implemented on Windows".into())
     }
     pub fn capture_window_icon(_: &gpui::Window, _: &str) -> Result<(), String> {

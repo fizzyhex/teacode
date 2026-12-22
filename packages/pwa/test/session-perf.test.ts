@@ -43,6 +43,15 @@ describe("sessionPerf", () => {
     expect(sessionPerf([turn({ finishedAt: undefined })], KEY)).toBeNull();
   });
 
+  test("Codex turns from before whole turns were counted give no tokens or speed", () => {
+    const CODEX = "mac:codex/gpt";
+    const codex = (wholeTurn?: true) => turn({ model: CODEX, perf: perf({ toolCalls: 2, decodeTps: 40, wholeTurn }) });
+    expect(sessionPerf([codex()], CODEX)).toMatchObject({ turns: 1, toolCalls: 2, inputTokens: 0, outputTokens: 0, series: [null] });
+    expect(sessionPerf([codex(), codex(true)], CODEX)).toMatchObject({ outputTokens: 50, tokensPartial: true, current: 40 });
+    expect(sessionPerf([codex(true)], CODEX)!.tokensPartial).toBe(false);
+    expect(sessionPerf([turn()], KEY)!.tokensPartial).toBe(false);
+  });
+
   test("one turn: current only, no range", () => {
     const s = sessionPerf([turn({ perf: perf({ decodeTps: 212.4, decodeSource: "server", toolCalls: 3 }) })], KEY)!;
     expect(s.turns).toBe(1);

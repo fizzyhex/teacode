@@ -595,8 +595,8 @@ impl TeaCodeApp {
                             .items_center()
                             .gap(px(4.))
                             .text_size(px(10.5))
-                            .text_color(colors::ACCENT_GREEN())
-                            .child(icon(Icon::Check, 12.0, colors::ACCENT_GREEN()))
+                            .text_color(colors::ACCENT_LEAF())
+                            .child(icon(Icon::Check, 12.0, colors::ACCENT_LEAF()))
                             .child("current"),
                     );
                 }
@@ -741,11 +741,12 @@ impl TeaCodeApp {
             "Ctrl+Enter new worktree"
         };
 
+        let float = self.composer_float(picker.anchor.x - px(6.), picker.anchor.y - px(6.), 480.0);
         Some(
             deferred(
                 anchored()
-                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
-                    .anchor(Corner::BottomLeft)
+                    .position(float.at)
+                    .anchor(float.corner())
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         div()
@@ -855,7 +856,7 @@ impl TeaCodeApp {
                             .child(
                                 div()
                                     .id("git-picker-list")
-                                    .max_h(px(320.))
+                                    .max_h(float.list_h(320.0, 160.0))
                                     .overflow_y_scroll()
                                     .scroll_area("git-picker-list")
                                     .py(px(4.))

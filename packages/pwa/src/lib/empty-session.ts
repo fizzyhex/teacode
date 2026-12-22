@@ -53,3 +53,16 @@ export function isEmptySession(f: EmptySessionFacts): boolean {
     !busyOrHasTerminal(d)
   );
 }
+
+/** Whether an open session shows the home view: nothing has been said or done in it yet. */
+export function isHome(d: SessionDetail): boolean {
+  return (
+    d.messages.length === 0 &&
+    d.sections.length === 0 &&
+    d.tools.length === 0 &&
+    d.turns.length === 0 &&
+    d.subagents.length === 0 &&
+    (d.asks?.length ?? 0) === 0 &&
+    !d.activeTurn
+  );
+}

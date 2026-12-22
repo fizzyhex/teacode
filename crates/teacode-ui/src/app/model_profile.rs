@@ -129,11 +129,10 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The banner as SVG: a tinted wash with `logo` (an SVG document) tiled on
-/// a -30° diagonal in `tint`, both fading into `card` toward the bottom.
+/// a -30° diagonal in `tint`, both fading out toward the bottom (into the card it is on).
 /// Without a logo, only the wash.
-pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, card: Rgba, w: f32, h: f32) -> String {
+pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, w: f32, h: f32) -> String {
     let tint = hex(tint);
-    let card = hex(card);
     let mut defs = String::new();
     let mut tiles = String::new();
     if let Some(src) = logo {
@@ -156,7 +155,7 @@ pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, card: Rgba, w: f32, h: 
         ));
         tiles = format!("<rect width=\"{w}\" height=\"{h}\" fill=\"url(#tiles)\" filter=\"url(#tint)\" opacity=\"0.34\"/>");
     }
-    // The wash and the marks fade into the card's own colour toward the bottom,
+    // The wash and the marks fade out toward the bottom, whatever the card's colour is now,
     // with a soft radial spotlight so the banner feels like an ID card header.
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
@@ -164,11 +163,12 @@ pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, card: Rgba, w: f32, h: 
          <radialGradient id=\"glow\" cx=\"0.22\" cy=\"0.15\" r=\"0.85\">\
          <stop offset=\"0\" stop-color=\"{tint}\" stop-opacity=\"0.28\"/><stop offset=\"1\" stop-color=\"{tint}\" stop-opacity=\"0\"/></radialGradient>\
          <linearGradient id=\"fade\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"{h}\" gradientUnits=\"userSpaceOnUse\">\
-         <stop offset=\"0\" stop-color=\"{card}\" stop-opacity=\"0\"/><stop offset=\"0.45\" stop-color=\"{card}\" stop-opacity=\"0.18\"/>\
-         <stop offset=\"1\" stop-color=\"{card}\" stop-opacity=\"1\"/></linearGradient></defs>\
-         <rect width=\"{w}\" height=\"{h}\" fill=\"{card}\"/><rect width=\"{w}\" height=\"{h}\" fill=\"{tint}\" opacity=\"0.10\"/>\
-         <rect width=\"{w}\" height=\"{h}\" fill=\"url(#glow)\"/>{tiles}\
-         <rect width=\"{w}\" height=\"{h}\" fill=\"url(#fade)\"/></svg>"
+         <stop offset=\"0\" stop-color=\"#fff\"/><stop offset=\"0.45\" stop-color=\"#fff\" stop-opacity=\"0.82\"/>\
+         <stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"0\"/></linearGradient>\
+         <mask id=\"out\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" mask-type=\"alpha\">\
+         <rect width=\"{w}\" height=\"{h}\" fill=\"url(#fade)\"/></mask></defs>\
+         <g mask=\"url(#out)\"><rect width=\"{w}\" height=\"{h}\" fill=\"{tint}\" opacity=\"0.10\"/>\
+         <rect width=\"{w}\" height=\"{h}\" fill=\"url(#glow)\"/>{tiles}</g></svg>"
     )
 }
 
@@ -367,7 +367,7 @@ impl TeaCodeApp {
         if let Some(hit) = self.composer_x.banners.images.borrow().get(&cache_key) {
             return hit.clone();
         }
-        let svg = banner_svg(key.as_deref().and_then(Self::logo_svg), tint, colors::BG_POPOVER(), w, h);
+        let svg = banner_svg(key.as_deref().and_then(Self::logo_svg), tint, w, h);
         let image = crate::svg_anim::rasterize_svg_scaled(svg.as_bytes(), scale_factor.max(1.0));
         self.composer_x.banners.images.borrow_mut().insert(cache_key, image.clone());
         image
@@ -430,7 +430,7 @@ impl TeaCodeApp {
                         .text_color(colors::TEXT_PRIMARY())
                         .child(format!("{}/{}", base_provider(&card.provider), card.model)),
                 )
-                .when(id_copied, |d| d.child(icon(Icon::Check, 11.0, colors::ACCENT_LEAF())))
+                .when(id_copied, |d| d.child(icon(Icon::Check, 11.0, colors::ACCENT_GREEN())))
                 .into_any_element(),
         ));
         if let Some(m) = model {
@@ -574,7 +574,7 @@ impl TeaCodeApp {
                                     cx.stop_propagation();
                                 }))
                                 .child(div().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
-                                .when(name_copied, |d| d.child(icon(Icon::Check, 12.0, colors::ACCENT_LEAF()))),
+                                .when(name_copied, |d| d.child(icon(Icon::Check, 12.0, colors::ACCENT_GREEN()))),
                         )
                         .when_some(subtitle, |d, s| d.child(div().truncate().text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(s))),
                 )
@@ -678,7 +678,8 @@ impl TeaCodeApp {
             );
 
         let (position, corner) = if card.above {
-            (point(card.anchor.x - px(8.), self.above_composer(card.anchor.y)), Corner::BottomLeft)
+            let float = self.composer_float(card.anchor.x - px(8.), self.above_composer(card.anchor.y), 360.0);
+            (float.at, float.corner())
         } else {
             (point(card.anchor.x - px(8.), card.anchor.y + px(24.)), Corner::TopLeft)
         };
@@ -745,10 +746,10 @@ mod tests {
     #[test]
     fn banner_svg_tiles_the_logo_and_parses() {
         let logo = r##"<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M2 2h20v20H2z"/></svg>"##;
-        let svg = banner_svg(Some(logo), gpui::rgb(0x336699), gpui::rgb(0x141416), 300.0, 80.0);
+        let svg = banner_svg(Some(logo), gpui::rgb(0x336699), 300.0, 80.0);
         assert!(svg.contains("rotate(-30)") && svg.contains("#336699") && svg.contains("fill-rule=\"evenodd\""));
         assert!(!svg.contains("currentColor"));
         assert!(crate::svg_anim::rasterize_svg_scaled(svg.as_bytes(), 1.0).is_some());
-        assert!(crate::svg_anim::rasterize_svg_scaled(banner_svg(None, gpui::rgb(0x336699), gpui::rgb(0x141416), 300.0, 80.0).as_bytes(), 2.0).is_some());
+        assert!(crate::svg_anim::rasterize_svg_scaled(banner_svg(None, gpui::rgb(0x336699), 300.0, 80.0).as_bytes(), 2.0).is_some());
     }
 }

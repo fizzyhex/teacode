@@ -5,7 +5,10 @@ import { listenForNotificationOpens, startPresenceReporting } from "./lib/presen
 import { activeSession, principal, rpc } from "./state/store.ts";
 import { startAppIconSync } from "./state/app-icon.ts";
 import { startReinstallTracking } from "./state/reinstall.ts";
+import { startTheme } from "./state/theme.ts";
 import "./styles.css";
+
+startTheme();
 
 const root = document.getElementById("app");
 if (root) {

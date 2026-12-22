@@ -140,7 +140,7 @@ impl TeaCodeApp {
             .child(div().w(px(15.)).flex().justify_center().child(icon(Icon::Sparkle, 14.0, colors::ACCENT_BLUE())))
             .child(div().flex_shrink_0().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(hit.label.clone()))
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(hit.title.clone()))
-            .when(hit.running, |d| d.child(div().size(px(5.)).rounded_full().bg(colors::ACCENT_LEAF())))
+            .when(hit.running, |d| d.child(div().size(px(5.)).rounded_full().bg(colors::ACCENT_GREEN())))
             .into_any_element()
     }
 }

@@ -495,7 +495,7 @@ impl TeaCodeApp {
                 Icon::Broadcast,
                 scale::ICON_LG,
                 if snap.status.serve.active || snap.status.share.active {
-                    colors::ACCENT_LEAF()
+                    colors::ACCENT_GREEN()
                 } else {
                     colors::TEXT_SECONDARY()
                 },
@@ -593,7 +593,7 @@ impl TeaCodeApp {
             let selected = snap.focus == which;
             segment(SharedString::from(format!("{id_pfx}-{id}")), selected, live)
                 .flex_1()
-                .when(is_live && !selected, |d| d.text_color(colors::ACCENT_LEAF()))
+                .when(is_live && !selected, |d| d.text_color(colors::ACCENT_GREEN()))
                 .when(live && !selected, |d| {
                     d.on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.remote_ui.focus = which;
@@ -601,7 +601,7 @@ impl TeaCodeApp {
                         cx.notify();
                     }))
                 })
-                .when(is_live, |d| d.child(icon(Icon::Broadcast, scale::ICON_SM, colors::ACCENT_LEAF())))
+                .when(is_live, |d| d.child(icon(Icon::Broadcast, scale::ICON_SM, colors::ACCENT_GREEN())))
                 .child(if is_live { live_label } else { idle_label })
         };
         segmented_track()
@@ -664,7 +664,7 @@ impl TeaCodeApp {
             .rounded(px(scale::RADIUS_CARD))
             .bg(colors::BG_SURFACE())
             .border_1()
-            .border_color(if active { tint(colors::ACCENT_LEAF(), 0.28) } else { colors::BORDER_SUBTLE() })
+            .border_color(if active { tint(colors::ACCENT_GREEN(), 0.28) } else { colors::BORDER_SUBTLE() })
             .flex()
             .flex_col()
             .gap(px(10.0))

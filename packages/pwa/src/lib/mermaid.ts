@@ -3,12 +3,15 @@
 // desktop's (crates/teacode-ui/src/mermaid.rs). The SVG it draws is shown as an
 // image, so nothing in it can run or restyle the page.
 
+import { PAPER, PIGMENT, VOID } from "./palette.ts";
+
 /** Whether a fence's info string asks for a mermaid diagram. */
 export function isMermaidFence(info: string): boolean {
   return info.trim().split(/[\s,{]/)[0]!.toLowerCase() === "mermaid";
 }
 
-const ACCENTS = ["#60a5fa", "#34d399", "#c084fc", "#fbbf24", "#f87171", "#38bdf8", "#a8ffbb", "#a78bfa"];
+// The inks that hold at every hour, as a diagram is drawn once and kept.
+const ACCENTS = [PIGMENT.blue, PIGMENT.green, PIGMENT.purple, PIGMENT.amber, PIGMENT.red, PIGMENT.teal, PIGMENT.peach, PIGMENT.periwinkle];
 const FONT = "Segoe UI, Inter, -apple-system, Helvetica, Arial, sans-serif";
 
 /**
@@ -17,18 +20,18 @@ const FONT = "Segoe UI, Inter, -apple-system, Helvetica, Arial, sans-serif";
  * (the desktop's: mermaid.rs).
  */
 export const PELE_THEME: Readonly<Record<string, string>> = {
-  "--pele-bg": "#050505",
-  "--pele-fg": "#e4e4e7",
-  "--pele-muted": "#a1a1aa",
-  "--pele-line": "#71717a",
-  "--pele-surface": "#141416",
-  "--pele-surface-alt": "#1c1c20",
-  "--pele-border": "#52525b",
-  "--pele-accent": "#60a5fa",
-  "--pele-fg-on-light": "#0a0a0a",
-  "--pele-fg-on-dark": "#e4e4e7",
-  "--pele-critical": "#f87171",
-  "--pele-error": "#f87171",
+  "--pele-bg": VOID,
+  "--pele-fg": PAPER.text,
+  "--pele-muted": PAPER.textSoft,
+  "--pele-line": PAPER.line,
+  "--pele-surface": PAPER.fill,
+  "--pele-surface-alt": PAPER.fillHigh,
+  "--pele-border": PAPER.edge,
+  "--pele-accent": PIGMENT.blue,
+  "--pele-fg-on-light": PAPER.ground,
+  "--pele-fg-on-dark": PAPER.text,
+  "--pele-critical": PIGMENT.red,
+  "--pele-error": PIGMENT.red,
   "--pele-radius": "6px",
   "--pele-font": FONT,
   "--pele-font-mono": "ui-monospace, Cascadia Code, Consolas, monospace",

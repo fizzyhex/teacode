@@ -119,15 +119,16 @@ pub(super) struct ClearUndo {
 }
 
 fn category_color(key: &str) -> Rgba {
+    use crate::palette::pigment;
     match key {
         "tools" => colors::ACCENT_BLUE(),
         "skills" => colors::ACCENT_PURPLE(),
-        "summary" => colors::ACCENT_LEAF(),
+        "summary" => gpui::rgb(pigment::TEAL),
         "user" => colors::ACCENT_GREEN(),
-        "assistant" => gpui::rgb(0x93c5fd),
-        "thinking" => gpui::rgb(0xf0abfc),
+        "assistant" => gpui::rgb(pigment::PERIWINKLE),
+        "thinking" => gpui::rgb(pigment::ROSE),
         "toolResults" => colors::ACCENT_AMBER(),
-        "attachments" => gpui::rgb(0xfda4af),
+        "attachments" => gpui::rgb(pigment::PEACH),
         _ => colors::TEXT_SECONDARY(),
     }
 }
@@ -397,8 +398,8 @@ impl TeaCodeApp {
         let arc = color;
         // Red breathes (unless motion is reduced) so it's seen.
         let pulse = tone == RingTone::High && !crate::theme::reduce_motion();
-        let track = tint(gpui::rgb(0xffffff), 0.14);
-        let center_fill = tint(gpui::rgb(0xffffff), 0.03);
+        let track = tint(colors::TEXT_PRIMARY(), 0.15);
+        let center_fill = tint(colors::TEXT_PRIMARY(), 0.03);
         let open = self.context_ui.card_open();
         Some(
             div()
@@ -709,11 +710,12 @@ impl TeaCodeApp {
                     }),
             );
 
+        let float = self.composer_float(bounds.right() - px(8.0), self.above_composer(bounds.top()), 340.0);
         Some(
             deferred(
                 anchored()
-                    .position(point(bounds.right() - px(8.0), self.above_composer(bounds.top())))
-                    .anchor(Corner::BottomRight)
+                    .position(float.at)
+                    .anchor(float.right_corner())
                     .snap_to_window_with_margin(px(8.))
                     .child(card),
             )

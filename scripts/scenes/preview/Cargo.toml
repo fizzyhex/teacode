@@ -1,0 +1,14 @@
+# Renders a scene the way the app does. Its own workspace, so the app's build never sees it.
+[package]
+name = "scene-preview"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+resvg = "=0.45.1"
+
+[profile.release]
+debug = false
+
+[workspace]

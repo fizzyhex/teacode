@@ -34,7 +34,7 @@ function measuredTokens(e: SessionLogEntry, vendor: boolean, resendsThinking: Th
   if (e.type !== "assistant") return null;
   if (e.context && e.context.tokens > 0) return e.context;
   // Vendor agents report a whole turn's spend here, not the context's size.
-  if (vendor || !e.usage) return null;
+  if (vendor || !e.usage || e.usage.wholeTurn) return null;
   const u = e.usage;
   const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
   const tokens = prompt + resentOutputTokens(e, resendsThinking);

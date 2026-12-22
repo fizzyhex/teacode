@@ -33,6 +33,146 @@ fn automation_offset() -> Option<i64> {
     })
 }
 
+/// Seconds an automation run has moved the clock by (see [`now_wall`]).
+static AUTOMATION_SHIFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The local wall clock now. Dev-only: an automation run may start it at another time of day
+/// (`TEACODE_AUTOMATION_CLOCK=06:12`, or its `clock` command); it still runs on from there.
+pub fn now_wall() -> i64 {
+    static FROM_ENV: std::sync::Once = std::sync::Once::new();
+    FROM_ENV.call_once(|| {
+        if std::env::var_os("TEACODE_AUTOMATION").is_some() {
+            if let Ok(at) = std::env::var("TEACODE_AUTOMATION_CLOCK") {
+                automation_set_clock(&at);
+            }
+        }
+    });
+    to_local_wall(now_unix()) + AUTOMATION_SHIFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Moves [`now_wall`] to `HH:MM` or `HH:MM:SS` today; `false` when it isn't a time.
+pub fn automation_set_clock(at: &str) -> bool {
+    let parts: Vec<i64> = at.trim().split(':').filter_map(|p| p.parse().ok()).collect();
+    let (h, m, s) = match parts[..] {
+        [h, m] => (h, m, 0),
+        [h, m, s] => (h, m, s),
+        _ => return false,
+    };
+    let wall = to_local_wall(now_unix());
+    let shift = h * 3600 + m * 60 + s - wall.rem_euclid(86_400);
+    AUTOMATION_SHIFT.store(shift, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// How the user reads a clock: their OS's short time format, and whether a date names the month
+/// before the day.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockFormat {
+    /// As Windows writes it: `H`/`HH` (24-hour), `h`/`hh` (12-hour), `mm`, `tt` (AM or PM).
+    time: String,
+    am: String,
+    pm: String,
+    month_first: bool,
+}
+
+impl ClockFormat {
+    #[cfg(any(test, not(windows)))]
+    pub fn new(time: &str, month_first: bool) -> Self {
+        Self { time: time.into(), am: "AM".into(), pm: "PM".into(), month_first }
+    }
+
+    /// The user's setting now (cheap to ask, so a change shows at the next minute).
+    pub fn system() -> Self {
+        system_clock_format()
+    }
+
+    /// `16:42` or `4:42 PM`.
+    pub fn time(&self, wall: i64) -> String {
+        let (_, _, _, h, mi, _) = civil_of_wall(wall);
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        let mut out = String::new();
+        let mut chars = self.time.chars().peekable();
+        while let Some(c) = chars.next() {
+            // Quoted text stands for itself (`HH'h'mm`).
+            if c == '\'' {
+                out.extend(chars.by_ref().take_while(|c| *c != '\''));
+                continue;
+            }
+            if !matches!(c, 'h' | 'H' | 'm' | 't') {
+                out.push(c);
+                continue;
+            }
+            let mut n = 1;
+            while chars.next_if_eq(&c).is_some() {
+                n += 1;
+            }
+            let number = |v: u32| if n > 1 { format!("{v:02}") } else { v.to_string() };
+            match c {
+                'H' => out.push_str(&number(h)),
+                'h' => out.push_str(&number(h12)),
+                'm' => out.push_str(&number(mi)),
+                _ => {
+                    let mark = if h < 12 { &self.am } else { &self.pm };
+                    out.extend(mark.chars().take(if n > 1 { usize::MAX } else { 1 }));
+                }
+            }
+        }
+        out.trim().to_string()
+    }
+
+    /// `Tuesday 22 December` or `Tuesday, December 22`.
+    pub fn date(&self, wall: i64) -> String {
+        const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        const MONTHS: [&str; 12] =
+            ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        let (_, m, d, _, _, wd) = civil_of_wall(wall);
+        let (day, month) = (DAYS[wd as usize], MONTHS[(m - 1) as usize]);
+        if self.month_first {
+            format!("{day}, {month} {d}")
+        } else {
+            format!("{day} {d} {month}")
+        }
+    }
+
+    /// `22 Dec` or `Dec 22`.
+    pub fn short_date(&self, wall: i64) -> String {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let (_, m, d, ..) = civil_of_wall(wall);
+        let month = MONTHS[(m - 1) as usize];
+        if self.month_first { format!("{month} {d}") } else { format!("{d} {month}") }
+    }
+}
+
+#[cfg(windows)]
+fn system_clock_format() -> ClockFormat {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocaleInfoEx(locale: *const u16, kind: u32, out: *mut u16, len: i32) -> i32;
+    }
+    // LOCALE_SSHORTTIME, LOCALE_SSHORTDATE, LOCALE_SAM, LOCALE_SPM, for the user's own settings (a null name).
+    let read = |kind: u32| {
+        let mut buf = [0u16; 96];
+        let n = unsafe { GetLocaleInfoEx(std::ptr::null(), kind, buf.as_mut_ptr(), buf.len() as i32) };
+        (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+    };
+    let date = read(0x1F).unwrap_or_default();
+    ClockFormat {
+        time: read(0x79).filter(|t| t.contains(['h', 'H'])).unwrap_or_else(|| "HH:mm".into()),
+        am: read(0x28).unwrap_or_else(|| "AM".into()),
+        pm: read(0x29).unwrap_or_else(|| "PM".into()),
+        month_first: matches!((date.find('M'), date.find('d')), (Some(m), Some(d)) if m < d),
+    }
+}
+
+#[cfg(not(windows))]
+fn system_clock_format() -> ClockFormat {
+    // `en_US.UTF-8`: the few regions that read a 12-hour clock.
+    let locale = ["LC_ALL", "LC_TIME", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
+    let region = locale.split(['.', '@']).next().and_then(|l| l.split_once('_')).map_or("", |(_, r)| r);
+    let twelve = ["US", "CA", "AU", "NZ", "PH", "IN", "PK", "EG", "SA"].contains(&region);
+    ClockFormat::new(if twelve { "h:mm tt" } else { "HH:mm" }, matches!(region, "US" | "PH"))
+}
+
 /// The local wall clock at an instant, as if it were UTC: shift, then read with UTC arithmetic.
 pub fn to_local_wall(unix: i64) -> i64 {
     unix + utc_offset_secs(unix)
@@ -179,6 +319,27 @@ mod tests {
         for off in [0, 3600, -8 * 3600, 5 * 3600 + 1800, 13 * 3600] {
             test_offset::with(off, || assert_eq!(wall_to_unix(to_local_wall(t)), t));
         }
+    }
+
+    #[test]
+    fn a_clock_reads_as_the_user_set_it() {
+        let at = |h, m| wall_of_civil(2026, 12, 22, h, m);
+        let day = ClockFormat::new("HH:mm", false);
+        assert_eq!((day.time(at(6, 5)), day.time(at(16, 42)), day.time(at(0, 0))), ("06:05".into(), "16:42".into(), "00:00".into()));
+        let half = ClockFormat::new("h:mm tt", true);
+        assert_eq!((half.time(at(0, 7)), half.time(at(12, 0)), half.time(at(16, 42))), ("12:07 AM".into(), "12:00 PM".into(), "4:42 PM".into()));
+        // Short, quoted and without an AM/PM name.
+        assert_eq!(ClockFormat::new("H'h'mm", false).time(at(9, 3)), "9h03");
+        assert_eq!(ClockFormat { am: String::new(), pm: String::new(), ..ClockFormat::new("h:mm tt", false) }.time(at(9, 3)), "9:03");
+        assert_eq!(day.date(at(1, 0)), "Tuesday 22 December");
+        assert_eq!(half.date(at(1, 0)), "Tuesday, December 22");
+        assert_eq!((day.short_date(at(1, 0)), half.short_date(at(1, 0))), ("22 Dec".into(), "Dec 22".into()));
+    }
+
+    #[test]
+    fn the_systems_clock_format_reads_a_time() {
+        let shown = ClockFormat::system().time(wall_of_civil(2026, 12, 22, 16, 42));
+        assert!(shown.contains("42") && (shown.contains("16") || shown.contains('4')), "{shown}");
     }
 
     #[test]

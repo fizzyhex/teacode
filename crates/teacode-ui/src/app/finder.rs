@@ -41,7 +41,8 @@ impl TeaCodeApp {
     /// Opens the finder on the conversation in front, seeded with the selection.
     pub(super) fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.active_tab.clone().unwrap_or(ActiveTab::Chat);
-        if !matches!(tab, ActiveTab::Chat | ActiveTab::Subagent(_)) {
+        // Only a conversation, and one with something to find in it.
+        if !matches!(tab, ActiveTab::Chat | ActiveTab::Subagent(_)) || (tab == ActiveTab::Chat && self.home.on()) {
             return;
         }
         let input = self.finder_input(cx);

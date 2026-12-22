@@ -63,7 +63,7 @@ pub(super) struct ProviderUiState {
     pub login_terminals: HashMap<String, String>,
     /// Sign-in runs whose terminal id hasn't come back yet: run key -> provider id.
     pub login_runs: HashMap<String, String>,
-    pub logo_cache: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>>,
+    pub logo_cache: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
 }
 
 fn rgb_hex(color: &str) -> Option<Rgba> {
@@ -72,11 +72,6 @@ fn rgb_hex(color: &str) -> Option<Rgba> {
         return None;
     }
     u32::from_str_radix(hex, 16).ok().map(gpui::rgb)
-}
-
-fn color_key(c: Rgba) -> u32 {
-    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (to(c.r) << 16) | (to(c.g) << 8) | to(c.b)
 }
 
 /// Logo key for API providers that aren't in the native catalog.
@@ -254,15 +249,6 @@ impl TeaCodeApp {
                 }
             }
         }
-        let mut limits: Vec<UsageLimit> = Vec::new();
-        for l in models.iter().filter_map(|m| m.usage_limits.as_ref()).flatten() {
-            if !limits.iter().any(|x| x.label == l.label) {
-                limits.push(l.clone());
-            }
-        }
-        if !limits.is_empty() {
-            self.usage_limits = limits;
-        }
         self.models = models;
         // Aliases and single-word nicknames highlight; pills follow new labels.
         self.after_nickname_change(cx);
@@ -294,15 +280,14 @@ impl TeaCodeApp {
 
     /// The raster of logo `key`; `grey` desaturates it (the "out of focus" form).
     fn logo_image_in(&self, key: &str, grey: bool) -> Option<Arc<RenderImage>> {
-        let fg = colors::TEXT_PRIMARY();
-        let cache_key = (if grey { format!("{key}#grey") } else { key.to_string() }, color_key(fg));
+        let cache_key = if grey { format!("{key}#grey") } else { key.to_string() };
         if let Some(hit) = self.provider_ui.logo_cache.borrow().get(&cache_key) {
             return hit.clone();
         }
         let image = LOGOS.iter().find(|(k, _)| *k == key).and_then(|(_, bytes)| {
-            // Monochrome marks follow the theme's text colour.
+            // Monochrome marks are in one ink at every hour, so they are drawn once.
             let text = std::str::from_utf8(bytes).ok()?;
-            let svg = text.replace("currentColor", &format!("#{:06x}", color_key(fg)));
+            let svg = text.replace("currentColor", &format!("#{:06x}", crate::palette::paper::TEXT));
             if grey {
                 rasterize_svg_at_grey(svg.as_bytes(), LOGO_RASTER_PX)
             } else {

@@ -68,6 +68,16 @@ async function runTurn(threadId: string, params: any): Promise<void> {
     send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
     return;
   }
+  const usage = /USAGE (\[.*\]) END/.exec((params.input as Array<{ text?: string }>).map((i) => i.text ?? "").join(""));
+  if (usage) {
+    // Token usage as a test spells it out: `{ last, total, turnId? }`, one notification each.
+    for (const { turnId: of, ...tokenUsage } of JSON.parse(usage[1]!)) {
+      send({ method: "thread/tokenUsage/updated", params: { threadId, turnId: of ?? turnId, tokenUsage: { modelContextWindow: 258_400, ...tokenUsage } } });
+    }
+    send({ method: "item/agentMessage/delta", params: { threadId, delta: "Done." } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+    return;
+  }
   if (JSON.stringify(params.input).includes("REPORT_INPUT")) {
     const report = await describeInput(params.input);
     send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });

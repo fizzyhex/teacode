@@ -29,9 +29,9 @@ describe("buildPwa", () => {
     const idleSheet = await readFile(path.join(distDir, "terminal", "idle-sheet.svg"), "utf8");
     const runningSheet = await readFile(path.join(distDir, "terminal", "running-sheet.svg"), "utf8");
     expect(idleSheet).toContain('viewBox="0 0 48 24"');
-    expect(idleSheet).toContain("#34d399");
+    expect(idleSheet).toContain("#86ba78");
     expect(runningSheet).toContain('viewBox="0 0 192 24"');
-    expect(runningSheet).toContain("#34d399");
+    expect(runningSheet).toContain("#86ba78");
 
     const assets = await readdir(path.join(distDir, "assets"));
     const html = await readFile(path.join(distDir, "index.html"), "utf8");
@@ -47,7 +47,7 @@ describe("buildPwa", () => {
     expect(assets.some((f) => /^tree-sitter-[0-9a-f]+\.wasm$/.test(f))).toBe(true);
     expect(assets.some((f) => /^hl-python-[0-9a-f]+\.scm$/.test(f))).toBe(true);
     const highlightCss = await readFile(path.join(distDir, "assets", cssFiles[1]!), "utf8");
-    expect(highlightCss).toContain(".hl-keyword{color:#c084fc}");
+    expect(highlightCss).toContain(".hl-keyword{color:#dc96cf}");
 
     // No inline scripts or styles (strict CSP)
     expect(html).not.toMatch(/<style[\s>]/i);

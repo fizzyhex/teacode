@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::palette::Scheme;
+
 /// The command-line flag that starts teacode in the tray with no window.
 pub const BACKGROUND_FLAG: &str = "--background";
 
@@ -28,6 +30,8 @@ pub struct UiPrefs {
     pub notification_sound: bool,
     /// The tray icon and taskbar button flash when an agent finishes (on by default).
     pub flash_on_done: bool,
+    /// The app's colours (crate::palette).
+    pub scheme: Scheme,
 }
 
 impl Default for UiPrefs {
@@ -38,6 +42,7 @@ impl Default for UiPrefs {
             notifications: true,
             notification_sound: true,
             flash_on_done: true,
+            scheme: Scheme::default(),
         }
     }
 }
@@ -423,6 +428,20 @@ mod tests {
         let off = UiPrefs { notifications: false, notification_sound: false, flash_on_done: false, ..old };
         off.save(&path).unwrap();
         assert_eq!(UiPrefs::load(&path), off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_scheme_leaves_the_other_prefs_alone() {
+        let dir = scratch_dir("scheme");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui.json");
+        std::fs::write(&path, r#"{"runInBackground":true,"scheme":"neon"}"#).unwrap();
+        assert_eq!(UiPrefs::load(&path), UiPrefs { run_in_background: true, ..UiPrefs::default() });
+        let adaptive = UiPrefs { scheme: Scheme::Adaptive, ..UiPrefs::default() };
+        adaptive.save(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"scheme\": \"adaptive\""));
+        assert_eq!(UiPrefs::load(&path), adaptive);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

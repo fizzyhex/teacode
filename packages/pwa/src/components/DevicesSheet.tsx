@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { AppIconPicker } from "./AppIconPicker.tsx";
+import { SchemePicker } from "./SchemePicker.tsx";
 import { AvailabilityRow, DeviceSettingsGroups } from "./DeviceSettings.tsx";
 import { MeshConstellation } from "./MeshConstellation.tsx";
 import { pillTarget } from "../lib/device-settings.ts";
@@ -237,6 +238,7 @@ export function DevicesSheet() {
               <DeviceSettingsGroups settings={settings} self={self} peers={allPeers} />
               <section class="mesh-section">
                 <h3 class="mesh-section-label">Appearance</h3>
+                <SchemePicker />
                 <AppIconPicker />
               </section>
             </>

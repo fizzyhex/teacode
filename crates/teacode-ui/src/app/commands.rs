@@ -682,16 +682,17 @@ impl TeaCodeApp {
         }
 
         let query_label = format!("/{}", picker.query);
+        let float = self.composer_float(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y), 356.0);
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y)))
-                .anchor(Corner::BottomLeft)
+                .position(float.at)
+                .anchor(float.corner())
                 .snap_to_window_with_margin(px(8.))
                 .child(
                     div()
                         .id(if live { "command-picker" } else { "command-picker-closing" })
                         .relative()
-                        .top(px((1.0 - presence) * 6.0))
+                        .top(float.drift(presence))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
                         .w(px(scale::PICKER_W))
@@ -715,7 +716,7 @@ impl TeaCodeApp {
                             div()
                                 .id(SharedString::from(format!("{id_pfx}-list")))
                                 .py(px(4.))
-                                .max_h(px(320.))
+                                .max_h(float.list_h(320.0, 36.0))
                                 .overflow_y_scroll()
                                 .scroll_area(format!("{id_pfx}-list"))
                                 .flex()

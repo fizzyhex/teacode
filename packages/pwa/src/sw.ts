@@ -120,7 +120,7 @@ async function handleNavigation(req: Request): Promise<Response> {
     const cached = await matchCachedShell();
     if (cached) return cached;
     return new Response(
-      "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>teacode</title></head><body style='background:#050505;color:#e5e5e5;font-family:system-ui,sans-serif;padding:24px'><h2>Can't reach teacode</h2><p>Check your connection and Tailscale, then reload.</p></body></html>",
+      "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>teacode</title></head><body style='background:#050505;color:#f3ebdd;font-family:system-ui,sans-serif;padding:24px'><h2>Can't reach teacode</h2><p>Check your connection and Tailscale, then reload.</p></body></html>",
       { status: 503, headers: { "Content-Type": "text/html; charset=utf-8" } },
     );
   }

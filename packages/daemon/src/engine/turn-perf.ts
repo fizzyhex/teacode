@@ -30,6 +30,7 @@ export class TurnPerfMeter {
   private cacheRead = 0;
   private cacheWrite = 0;
   private promptTokens: number | undefined;
+  private wholeTurn = false;
   private serverTokens = 0;
   private serverMs = 0;
   private clientTokens = 0;
@@ -103,7 +104,9 @@ export class TurnPerfMeter {
     this.output += s.outputTokens ?? 0;
     this.cacheRead += s.cacheReadTokens ?? 0;
     this.cacheWrite += s.cacheWriteTokens ?? 0;
-    const prompt = (s.inputTokens ?? 0) + (s.cacheReadTokens ?? 0) + (s.cacheWriteTokens ?? 0);
+    if (s.wholeTurn) this.wholeTurn = true;
+    // A whole turn's calls added up are no prompt's size.
+    const prompt = s.wholeTurn ? 0 : (s.inputTokens ?? 0) + (s.cacheReadTokens ?? 0) + (s.cacheWriteTokens ?? 0);
     if (prompt > 0) this.promptTokens = prompt;
     if (u.costUsd && u.costUsd > 0) this.cost += u.costUsd;
     const t = u.timings;
@@ -145,6 +148,7 @@ export class TurnPerfMeter {
       cacheReadTokens: this.cacheRead,
       cacheWriteTokens: this.cacheWrite,
     };
+    if (this.wholeTurn) perf.wholeTurn = true;
     if (this.promptTokens !== undefined) perf.promptTokens = this.promptTokens;
     if (this.serverMs > 0) {
       perf.decodeTps = round1((this.serverTokens * 1000) / this.serverMs);
@@ -184,10 +188,12 @@ export function backfillTurnPerf(entries: readonly SessionLogEntry[]): Map<strin
   let cacheRead = 0;
   let cacheWrite = 0;
   let prompt: number | undefined;
+  let wholeTurn = false;
   const reset = () => {
     model = undefined;
     steps = calls = input = output = cacheRead = cacheWrite = 0;
     prompt = undefined;
+    wholeTurn = false;
     toolStates.clear();
   };
   for (const e of entries) {
@@ -200,7 +206,8 @@ export function backfillTurnPerf(entries: readonly SessionLogEntry[]): Map<strin
         output += e.usage.outputTokens ?? 0;
         cacheRead += e.usage.cacheReadTokens ?? 0;
         cacheWrite += e.usage.cacheWriteTokens ?? 0;
-        const p = (e.usage.inputTokens ?? 0) + (e.usage.cacheReadTokens ?? 0) + (e.usage.cacheWriteTokens ?? 0);
+        if (e.usage.wholeTurn) wholeTurn = true;
+        const p = e.usage.wholeTurn ? 0 : (e.usage.inputTokens ?? 0) + (e.usage.cacheReadTokens ?? 0) + (e.usage.cacheWriteTokens ?? 0);
         if (p > 0) prompt = p;
       }
     } else if (e.type === "tool_state") {
@@ -215,6 +222,7 @@ export function backfillTurnPerf(entries: readonly SessionLogEntry[]): Map<strin
           outputTokens: output,
           cacheReadTokens: cacheRead,
           cacheWriteTokens: cacheWrite,
+          ...(wholeTurn ? { wholeTurn } : {}),
           ...(prompt !== undefined ? { promptTokens: prompt } : {}),
         };
         out.set(e.turnId, { model, perf });

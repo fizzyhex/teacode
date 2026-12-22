@@ -1,8 +1,33 @@
 fn main() {
     // `main.rs` reads it with `option_env!`: a new commit must rebuild.
     println!("cargo:rerun-if-env-changed=TEACODE_BUILD_COMMIT");
+    embed_scenes();
     #[cfg(target_os = "windows")]
     embed_windows_resources();
+}
+
+/// Writes `scenes.rs` for src/scene.rs: the new-session scenes in `assets/scenes`, compiled in.
+/// One that isn't there is `None` (the home view then keeps the plain backdrop), so the art can
+/// change without the code.
+fn embed_scenes() {
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets/scenes");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let rows: String = ["dawn", "forest", "coast", "evening", "dusk", "night"]
+        .iter()
+        .map(|name| {
+            let path = dir.join(format!("{name}.svg"));
+            if path.is_file() {
+                format!("    Some(include_bytes!({:?})),\n", path.display().to_string())
+            } else {
+                println!("cargo:warning=no {name}.svg in assets/scenes: that scene stays blank");
+                "    None,\n".to_string()
+            }
+        })
+        .collect();
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("scenes.rs");
+    std::fs::write(out, format!("static SCENE_SVGS: [Option<&[u8]>; 6] = [\n{rows}];\n")).expect("failed to write scenes.rs");
 }
 
 /// The PE version resource: product name "teacode" and the crate's version, like the

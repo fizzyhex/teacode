@@ -70,6 +70,7 @@ struct SetupView {
 }
 
 pub fn run(start: Start) {
+    crate::palette::start(Default::default());
     gpui::application().with_assets(crate::icons::Assets).run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         crate::theme::sync_reduce_motion(cx);

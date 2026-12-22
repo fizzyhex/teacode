@@ -5,7 +5,8 @@
 //! (packages/pwa/src/lib/highlight.ts), so a block looks the same on both:
 //! - `languages.json`: language names and the fence aliases that pick them;
 //! - `queries/<lang>.scm`: highlight queries (scripts/sync-highlight-queries.ts);
-//! - `palette.json`: which capture names map to which kind, and its colour.
+//! - `palette.json`: which capture names map to which kind, and the phone app's colours. The
+//!   desktop's own are in palette.rs; one is taken from here only for a kind that isn't there.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -116,11 +117,12 @@ fn palette() -> &'static Palette {
         let mut names: Vec<String> = file.captures.keys().cloned().collect();
         names.sort();
         let kinds: Vec<String> = names.iter().map(|n| file.captures[n].clone()).collect();
+        let default = parse_hex(&file.default);
         let colors = kinds
             .iter()
-            .map(|k| file.kinds.get(k).map(|c| parse_hex(c)).unwrap_or_else(|| parse_hex(&file.default)))
+            .map(|k| crate::palette::code::of(k).map(rgb).unwrap_or_else(|| file.kinds.get(k).map_or(default, |c| parse_hex(c))))
             .collect();
-        Palette { names, colors, kinds, default: parse_hex(&file.default) }
+        Palette { names, colors, kinds, default }
     })
 }
 

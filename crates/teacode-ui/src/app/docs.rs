@@ -144,7 +144,7 @@ fn code_look() -> LineLook {
     LineLook {
         font_size: px(13.),
         line_height: px(21.),
-        color: gpui::rgb(0xd4d4d8).into(),
+        color: colors::TEXT_CODE().into(),
         weight: FontWeight::NORMAL,
         mono: true,
     }

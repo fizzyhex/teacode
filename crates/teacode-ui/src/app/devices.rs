@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{canvas, hsla, linear_color_stop, linear_gradient, point, px, size, Bounds, PaintQuad};
+use gpui::{canvas, linear_color_stop, linear_gradient, point, px, size, Bounds, PaintQuad};
 
 use super::device_settings::{mesh_layout, MeshNode, RemoteSettings, RemoteStatus};
 use super::*;
@@ -436,7 +436,7 @@ fn render_mesh_constellation(
                 window.paint_quad(PaintQuad {
                     bounds: Bounds::new(point(px(ox + sx), px(oy + sy)), size(px(1.5), px(1.5))),
                     corner_radii: px(1.0).into(),
-                    background: hsla(0.0, 0.0, 1.0, 0.08).into(),
+                    background: tint(colors::TEXT_PRIMARY(), 0.08).into(),
                     border_widths: Default::default(),
                     border_color: gpui::transparent_black(),
                     border_style: Default::default(),
@@ -477,7 +477,7 @@ fn render_mesh_constellation(
                     };
                     let dot_r = if pulse_boost > 0.25 { 2.0 } else { 1.25 };
                     let color = if is_linked {
-                        mix(colors::ACCENT_LEAF(), health, 0.35)
+                        mix(colors::ACCENT_LEAF(), health, 0.65)
                     } else {
                         health
                     };
@@ -2358,6 +2358,8 @@ impl TeaCodeApp {
                 .child(section_label("Appearance").px(px(2.0)))
                 .child(
                     card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
+                        .child(self.render_scheme_picker(id_pfx, live, cx))
+                        .child(div().h(px(1.0)).my(px(10.0)).bg(colors::BORDER_SUBTLE()))
                         .child(self.render_app_icon_picker(&snap.settings, snap.app_icon_open, id_pfx, live, cx)),
                 )
                 .into_any_element()
@@ -2534,7 +2536,7 @@ impl TeaCodeApp {
                 let status_line = if dev.online {
                     div()
                         .text_size(px(11.0))
-                        .text_color(colors::ACCENT_LEAF())
+                        .text_color(colors::ACCENT_GREEN())
                         .child("Online")
                 } else {
                     let seen = dev
@@ -2674,13 +2676,13 @@ impl TeaCodeApp {
                             .flex_shrink_0()
                             .rounded(px(scale::RADIUS))
                             .bg(if dev.online {
-                                tint(colors::ACCENT_LEAF(), 0.10)
+                                tint(colors::ACCENT_GREEN(), 0.10)
                             } else {
                                 colors::BG_ELEVATED()
                             })
                             .border_1()
                             .border_color(if dev.online {
-                                tint(colors::ACCENT_LEAF(), 0.28)
+                                tint(colors::ACCENT_GREEN(), 0.28)
                             } else {
                                 colors::BORDER_SUBTLE()
                             })
@@ -2691,7 +2693,7 @@ impl TeaCodeApp {
                                 device_icon(dev.kind),
                                 scale::ICON,
                                 if dev.online {
-                                    colors::ACCENT_LEAF()
+                                    colors::ACCENT_GREEN()
                                 } else {
                                     colors::TEXT_MUTED()
                                 },

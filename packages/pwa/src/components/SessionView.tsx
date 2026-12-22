@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { subagentTabMenu, transcriptMenu } from "../lib/context-menus.ts";
 import { followSuspended, lineHoldActive, resumeFollow } from "../lib/line-hold.ts";
+import { isHome } from "../lib/empty-session.ts";
 import { navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
@@ -14,6 +15,7 @@ import {
 import { openSubagentPills } from "../state/subagent-tabs.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
 import { Composer } from "./Composer.tsx";
+import { HomeScene } from "./HomeScene.tsx";
 import { ModelProfileHost } from "./ModelProfile.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
 import { hasTextSelection, useContextMenu } from "./ContextMenu.tsx";
@@ -128,6 +130,7 @@ export function SessionView() {
   if (sessionLoading.value && !session) {
     return (
       <main class="session-pane">
+        <HomeScene key="home" on={false} sessionId="" />
         <div class="empty-state">
           <span class="shimmer-text">Loading session…</span>
         </div>
@@ -138,22 +141,20 @@ export function SessionView() {
   if (!session) {
     return (
       <main class="session-pane session-pane-empty">
-        <div class="empty-state">
-          <Icon name="teacup-fill" class="empty-mark" />
-          <p class="empty-title">Select a session</p>
-          <p class="empty-subtitle">Choose a session from the list or start a new one.</p>
-        </div>
+        <HomeScene key="home" on sessionId="" hint="Choose a session from the list or start a new one." />
       </main>
     );
   }
 
   const problem = connectionProblem();
   const owner = isOwner.value;
+  const home = !subId && isHome(session);
   // Subagents that handed back while not viewed have no pill (their card opens them).
   const pills = openSubagentPills(session, subId);
 
   return (
-    <main class="session-pane">
+    <main class={home ? "session-pane session-pane-home" : "session-pane"}>
+      <HomeScene key="home" on={home} sessionId={session.id} />
       <header class={owner ? "session-header" : "session-header session-header-guest"}>
         <div class="session-header-left">
           {owner && (
@@ -223,6 +224,7 @@ export function SessionView() {
         <div class="transcript-inner">
           <Transcript
             sessionId={session.id}
+            home={home}
             messages={messages}
             sections={sections}
             tools={tools}

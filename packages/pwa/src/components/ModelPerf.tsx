@@ -156,7 +156,7 @@ export function PerfSection({
             {s.ttftMedianMs !== undefined && <Row label="First token">{formatMs(s.ttftMedianMs)} median</Row>}
             {s.prefillMedianTps !== undefined && <Row label="Prefill">{formatTps(s.prefillMedianTps)} tok/s</Row>}
             {s.draftRate !== undefined && <Row label="Drafts">{formatPercent(s.draftRate)} accepted</Row>}
-            {s.inputTokens + s.outputTokens + s.cacheReadTokens > 0 && <Row label="Tokens">{tokens.join(" · ")}</Row>}
+            {s.inputTokens + s.outputTokens + s.cacheReadTokens > 0 && <Row label="Tokens">{(s.tokensPartial ? "at least " : "") + tokens.join(" · ")}</Row>}
             {ctx && <Row label="Context">{ctx}</Row>}
             {s.avgTurnMs !== undefined && <Row label="Avg turn">{formatMs(s.avgTurnMs)}</Row>}
             {s.costUsd !== undefined && <Row label="Cost">{formatUsd(s.costUsd)}</Row>}

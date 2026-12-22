@@ -195,6 +195,7 @@ impl TextLines {
                 point(r.left() - left, r.top() + px(1.)),
                 point(r.right() + right, r.bottom() - px(1.)),
             );
+            // A file's chip: its accent is plain white.
             let neutral = accent.s < 0.05 && accent.l > 0.9;
             let (bg, edge) = match (*dashed, *hot, neutral) {
                 (true, false, _) => (Hsla { a: 0.06, ..*accent }, Hsla { a: 0.36, ..*accent }),
@@ -738,7 +739,7 @@ pub fn chip_text(accent: gpui::Rgba) -> SpanStyle {
 
 /// Text style for a subtle neutral path/file chip.
 pub fn subtle_chip_text() -> SpanStyle {
-    SpanStyle { color: Some(gpui::rgb(0xe4e4e7).into()), weight: Some(FontWeight::MEDIUM), ..Default::default() }
+    SpanStyle { color: Some(colors::TEXT_CODE().into()), weight: Some(FontWeight::MEDIUM), ..Default::default() }
 }
 
 /// Line-number suffix inside a subtle path/file chip.

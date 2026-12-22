@@ -637,6 +637,9 @@ pub struct TextInput {
     field: bool,
     /// No box of its own (it sits inside one, as in the find pill).
     bare: bool,
+    /// How much of its box shows (0..=1), for one that leaves and comes back: unlike `bare`, the
+    /// text stays where it is.
+    pub boxed: f32,
     /// Live inline markdown: styled as typed (markup dimmed, never hidden),
     /// with the doc editor's formatting shortcuts while focused.
     markdown: bool,
@@ -675,6 +678,7 @@ impl TextInput {
             leading_icon: None,
             field: false,
             bare: false,
+            boxed: 1.0,
             markdown: false,
             ghost: None,
             masked: false,
@@ -1103,10 +1107,13 @@ impl TextInput {
                 }
                 // Only a multi-line input whose text overflows it pages its
                 // caret; otherwise PgUp/PgDn scroll the conversation.
-                "pageup" | "pagedown" if self.multiline && self.scroll.max_offset().y > px(0.5) => {
+                // (Out of view over the window's top GPUI measures an overflow that isn't there.)
+                "pageup" | "pagedown" if self.multiline && self.scroll.max_offset().y > px(0.5) && self.scroll.bounds().bottom() > px(0.) => {
                     let page = crate::scroll::page_px(f32::from(self.scroll.bounds().size.height));
                     handled = self.vertical_move_by(key == "pagedown", m.shift, Some(px(page)), cx);
                 }
+                // On the home view (no box) an empty prompt leaves them to the page.
+                "home" | "end" if self.boxed == 0.0 && self.ed.text.is_empty() => handled = false,
                 "home" | "end" => {
                     let lb = self.ed.line_bounds(self.ed.cursor());
                     let t = if key == "home" { lb.start } else { lb.end };
@@ -1348,15 +1355,19 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .min_w_0()
-            .px(px(10.0) - CHIP_PAD_X)
+            .px((px(10.0) - CHIP_PAD_X) * self.boxed)
+            // Without its box the text itself lines up with what stands below it: the border and a
+            // chip's padding go over the edge.
+            .ml(-(px(1.0) + CHIP_PAD_X) * (1.0 - self.boxed))
             // Search-style fields (with a leading glyph) sit in toolbars beside
             // 32px buttons; message fields keep a roomier line.
             .py(px(if self.bare { 2.0 } else if self.leading_icon.is_some() || self.field { 5.0 } else { 7.0 }))
             .when(!self.bare, |d| {
+                let edge = if focused { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() };
                 d.rounded(px(crate::theme::scale::RADIUS))
-                    .bg(colors::BG_SURFACE())
+                    .bg(crate::theme::tint(colors::BG_SURFACE(), self.boxed))
                     .border_1()
-                    .border_color(if focused { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
+                    .border_color(crate::theme::tint(edge, edge.a * self.boxed))
             })
             .when(self.bare, |d| d.px(px(0.)))
             .text_size(px(13.0))
@@ -1364,6 +1375,8 @@ impl Render for TextInput {
             .text_color(colors::TEXT_PRIMARY())
             .flex()
             .items_center()
+            // Given more height than its lines need, the text stays at the top.
+            .when(self.multiline, |d| d.items_start())
             .gap(px(7.0))
             .children(self.leading_icon.map(|ic| icon(ic, 13.0, colors::TEXT_MUTED())))
             .child(
@@ -1420,7 +1433,9 @@ impl Element for InputElement {
 
         let (text, runs): (SharedString, _) = if input.ed.text.is_empty() {
             let ph = input.ghost.clone().filter(|_| input.marked.is_none()).unwrap_or_else(|| input.placeholder.clone());
-            let spans = vec![(0..ph.len(), SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() })];
+            // Without a box around it, it is what says where to write.
+            let color = crate::theme::mix(colors::TEXT_SECONDARY(), colors::TEXT_MUTED(), input.boxed);
+            let spans = vec![(0..ph.len(), SpanStyle { color: Some(color.into()), ..Default::default() })];
             let runs = build_runs(&ph, &style, &spans);
             (ph, runs)
         } else {
@@ -1652,7 +1667,7 @@ fn markdown_runs(text: &str, base: &TextStyle, md: &SourceStyle, overlays: &[(Ra
             Some(LineClass::Quote) | Some(LineClass::Done) => run.color = colors::TEXT_SECONDARY().into(),
             Some(LineClass::Code) => {
                 run.font.family = crate::theme::MONO_FONT.into();
-                run.color = gpui::rgb(0xd4d4d8).into();
+                run.color = colors::TEXT_CODE().into();
             }
             None => {}
         }

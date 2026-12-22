@@ -50,11 +50,11 @@ pub(super) fn mode_icon(mode: ApprovalMode) -> Icon {
     }
 }
 
-/// Quiet for the default; leaf when a reviewer decides; amber when everything waits for you.
+/// Quiet for the default; green when a reviewer decides; amber when everything waits for you.
 pub(super) fn mode_color(mode: ApprovalMode) -> Rgba {
     match mode {
         ApprovalMode::Unrestricted => colors::TEXT_SECONDARY(),
-        ApprovalMode::Auto => colors::ACCENT_LEAF(),
+        ApprovalMode::Auto => colors::ACCENT_GREEN(),
         ApprovalMode::Manual => colors::ACCENT_AMBER(),
     }
 }
@@ -355,18 +355,19 @@ impl TeaCodeApp {
                 rows.into_any_element()
             }
         };
+        let float = self.composer_float(anchor.x - px(6.), self.above_composer(anchor.y), 330.0);
         Some(
             deferred(
                 anchored()
-                    .position(point(anchor.x - px(6.), self.above_composer(anchor.y)))
-                    .anchor(Corner::BottomLeft)
+                    .position(float.at)
+                    .anchor(float.corner())
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         div()
                             .id("approvals-popover")
                             .occlude()
                             .relative()
-                            .top(px((1.0 - presence) * 6.0))
+                            .top(float.drift(presence))
                             .opacity(presence)
                             .w(px(320.))
                             .p(px(4.))

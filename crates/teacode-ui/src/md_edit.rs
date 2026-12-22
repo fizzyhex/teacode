@@ -319,7 +319,7 @@ pub fn apply_flags(run: &mut TextRun, flags: u8, base_weight: FontWeight) {
     if flags & live_md::CODE != 0 {
         run.font.family = MONO_FONT.into();
         run.background_color = Some(colors::BG_ACTIVE().into());
-        run.color = gpui::rgb(0xe4e4e7).into();
+        run.color = colors::TEXT_CODE().into();
     }
     if flags & live_md::STRIKE != 0 {
         run.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(colors::TEXT_SECONDARY().into()) });

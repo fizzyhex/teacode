@@ -10,12 +10,12 @@ const CATEGORY_COLOR: Record<ContextCategoryKey, string> = {
   tools: "var(--accent-blue)",
   other: "var(--text-secondary)",
   skills: "var(--accent-purple)",
-  summary: "var(--accent-leaf)",
+  summary: "var(--accent-teal)",
   user: "var(--accent-green)",
-  assistant: "#93c5fd",
-  thinking: "#f0abfc",
+  assistant: "var(--accent-periwinkle)",
+  thinking: "var(--accent-rose)",
   toolResults: "var(--accent-amber)",
-  attachments: "#fda4af",
+  attachments: "var(--accent-peach)",
 };
 
 const R = 9.5;

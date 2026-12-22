@@ -645,6 +645,52 @@ pub struct UsageLimit {
     pub resets_at: Option<String>,
 }
 
+/// One of an account's usage limits: how much is used and when it starts over.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    #[allow(dead_code)]
+    pub id: String,
+    pub label: String,
+    /// The models it covers, when a provider has separate limits for several sets.
+    pub group: Option<String>,
+    pub used_percent: f64,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UsageFact {
+    pub label: String,
+    pub value: String,
+}
+
+/// Resets the user can spend to clear their limits early.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UsageResets {
+    pub available: u64,
+    /// Soonest to expire first; may be fewer than `available`.
+    pub credits: Vec<UsageResetCredit>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageResetCredit {
+    pub id: String,
+    pub expires_at: Option<String>,
+}
+
+/// A provider account's usage (`usage.list`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsage {
+    pub provider_id: String,
+    pub plan: Option<String>,
+    pub windows: Vec<UsageWindow>,
+    pub facts: Vec<UsageFact>,
+    pub resets: Option<UsageResets>,
+    pub checked_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MacroInfo {
@@ -1123,6 +1169,9 @@ pub struct TurnPerf {
     pub cache_read_tokens: f64,
     #[serde(default)]
     pub cache_write_tokens: f64,
+    /// Codex turns whose tokens are all counted; older ones hold only the last call's.
+    #[serde(default)]
+    pub whole_turn: bool,
     #[serde(default)]
     pub prompt_tokens: Option<f64>,
     #[serde(default)]
@@ -2229,6 +2278,9 @@ pub enum DaemonEvent {
 
     #[serde(rename = "provider.updated")]
     ProviderUpdated { provider: ProviderInfo },
+
+    #[serde(rename = "usage.updated")]
+    UsageUpdated { usage: Vec<ProviderUsage> },
 
     #[serde(rename = "models.updated")]
     ModelsUpdated { models: Vec<ModelInfo> },

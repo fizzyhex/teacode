@@ -186,7 +186,7 @@ interface RunResult {
   stderr: string;
 }
 
-async function git(cwd: string, args: string[], opts: { hardened?: boolean } = {}): Promise<RunResult> {
+async function git(cwd: string, args: string[], opts: { hardened?: boolean; timeoutMs?: number } = {}): Promise<RunResult> {
   try {
     let argv: string[];
     let env: Record<string, string | undefined>;
@@ -208,6 +208,7 @@ async function git(cwd: string, args: string[], opts: { hardened?: boolean } = {
       stdin: "ignore",
       windowsHide: true,
       env,
+      ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}),
     });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -219,6 +220,17 @@ async function git(cwd: string, args: string[], opts: { hardened?: boolean } = {
     // git missing, or cwd does not exist.
     return { ok: false, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/**
+ * Output of a git command that only reads a repository's history, run hardened
+ * wherever it is (see the top of this file): nothing the repository's config
+ * names is started, nothing is fetched and nothing asks. Null when it fails,
+ * takes longer than `timeoutMs`, or git isn't installed.
+ */
+export async function readGitHistory(root: string, args: string[], timeoutMs: number): Promise<string | null> {
+  const r = await git(root, args, { hardened: true, timeoutMs });
+  return r.ok ? r.stdout : null;
 }
 
 async function gitOrThrow(cwd: string, args: string[]): Promise<string> {

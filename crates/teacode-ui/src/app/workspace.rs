@@ -797,7 +797,7 @@ impl TeaCodeApp {
 
         let mut tiles: Vec<AnyElement> = Vec::with_capacity(drawn.len());
         for (tab, rect) in drawn {
-            let content = self.render_tile_content(&tab, composer_host.as_ref() == Some(&tab), term_host.as_deref(), cx);
+            let content = self.render_tile_content(&tab, composer_host.as_ref() == Some(&tab), term_host.as_deref(), split, cx);
             let fade = self.entrance(&format!("tile:{sid}:{}", tab_key(&tab)), Duration::from_millis(240));
             tiles.push(self.tile_frame(&tab, content, rect, fade.unwrap_or(1.0), split, tab == focus, cx));
         }
@@ -869,23 +869,12 @@ impl TeaCodeApp {
         tab: &ActiveTab,
         hosts_composer: bool,
         term_host: Option<&str>,
+        split: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match tab {
             ActiveTab::Chat | ActiveTab::Subagent(_) => {
-                let (view, bar) = self.with_conv_pane(tab, |this| {
-                    let view = this.render_conversation_view(cx);
-                    let bar = hosts_composer.then(|| this.render_chat_bar(cx).into_any_element());
-                    (view, bar)
-                });
-                div()
-                    .size_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().flex_1().min_h_0().min_w_0().flex().child(view))
-                    .children(bar)
-                    .into_any_element()
+                self.render_stage(tab, hosts_composer, split, cx)
             }
             ActiveTab::Terminal(tid) => match self.terminals.iter().find(|t| &t.id == tid) {
                 Some(term) => {
@@ -919,6 +908,8 @@ impl TeaCodeApp {
     ) -> AnyElement {
         let key = tab_key(tab);
         let focus_tab = tab.clone();
+        // The home view's scene lies behind the pane, so the pane's own fill makes way for it.
+        let fill = 0.72 * if *tab == ActiveTab::Chat { 1.0 - self.home.light() } else { 1.0 };
         let inner = div()
             .id(SharedString::from(format!("tile-{key}")))
             .relative()
@@ -933,7 +924,7 @@ impl TeaCodeApp {
             }))
             .when(split, |d| {
                 d.rounded(px(9.0))
-                    .bg(tint(colors::BG_SURFACE(), 0.72))
+                    .bg(tint(colors::BG_SURFACE(), fill))
                     .border_1()
                     .border_color(if focused { tint(colors::ACCENT_LEAF(), 0.30) } else { colors::BORDER_SUBTLE() })
                     .when(focused, |d| d.shadow(vec![leaf_glow(0.07, 22.0, 0.0)]))

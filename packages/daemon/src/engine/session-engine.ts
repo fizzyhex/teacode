@@ -5033,6 +5033,7 @@ export class SessionEngine {
         await this.readNoFollowUpAtTurnEnd(sessionId, opts.subagentId, resolved.model, effectiveRole).catch(() => {});
       }
       if (lastUsageLimits) this.refreshUsageResets();
+      this.registry.providers?.usage.touch(resolved.model.provider);
       const finishedAtMs = Date.now();
       const finishedAt = new Date(finishedAtMs).toISOString();
       const durationMs = Math.max(0, finishedAtMs - startedAtMs);

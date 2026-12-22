@@ -28,6 +28,7 @@ mod prompt_link;
 mod protocol;
 mod protocol_approvals;
 mod rpc;
+mod scene;
 mod scroll;
 mod selection;
 mod setup;
@@ -36,6 +37,7 @@ mod svg_block;
 mod teabag;
 mod tiles;
 mod theme;
+mod thumbs;
 mod user_md;
 mod util;
 mod visual;
@@ -44,6 +46,7 @@ mod widgets;
 mod daemon_supervisor;
 mod notify;
 mod notify_content;
+mod palette;
 mod tray;
 mod ui_prefs;
 
@@ -116,6 +119,7 @@ fn main() {
 
     let prefs_path = UiPrefs::default_path();
     let prefs = prefs_path.as_deref().map(UiPrefs::load).unwrap_or_default();
+    palette::start(prefs.scheme);
     // Keep the OS autostart entry in step with the pref (and with where this exe lives now),
     // but only for the real install: a scratch TEACODE_HOME or an automation run must never
     // rewrite or delete the user's entry.
@@ -182,7 +186,10 @@ fn main() {
         theme::sync_reduce_motion(cx);
         cx.spawn(async move |cx| loop {
             cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
-            cx.update(theme::sync_reduce_motion);
+            cx.update(|cx| {
+                theme::sync_reduce_motion(cx);
+                palette::follow_clock(cx);
+            });
         })
         .detach();
 
@@ -227,6 +234,13 @@ fn open_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
                     traffic_light_position: Some(point(px(14.0), px(13.0))),
                 }),
                 window_min_size: Some(size(px(720.0), px(480.0))),
+                // A window that isn't in front draws at 30 fps at most, except in an automation
+                // run: its window never is, and what it measures should be what a user gets.
+                inactive_frame_interval: WindowOptions::default()
+                    .inactive_frame_interval
+                    .filter(|_| std::env::var_os("TEACODE_AUTOMATION").is_none()),
+                // Nor may an automation run's window catch what the user is typing elsewhere.
+                focus: std::env::var_os("TEACODE_AUTOMATION").is_none(),
                 ..Default::default()
             },
             move |window, cx| {

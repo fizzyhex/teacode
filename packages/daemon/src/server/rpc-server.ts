@@ -49,6 +49,7 @@ import {
   gitSwitch,
 } from "../git/git.ts";
 import { FileSearchIndex } from "../storage/file-search.ts";
+import { ReflectionService } from "../reflection/reflection-service.ts";
 import { memoryRoot } from "../memory/memory-store.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import {
@@ -233,6 +234,7 @@ const OWNER_ONLY_EVENTS = new Set<DaemonEvent["type"]>([
   "peer.install.progress",
   "mcp.updated",
   "tips.updated",
+  "usage.updated",
 ]);
 /** Events that are only ever sent to one connection, never broadcast. */
 const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
@@ -309,6 +311,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   private peerInstaller: PeerInstaller | null = null;
   /** Decisions left for the owner by teacode's own detectors. */
   readonly tips: TipService;
+  private readonly reflection: ReflectionService;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -326,6 +329,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       void this.tips?.refresh();
     };
     this.engine.registry.setLicensingPref(initialSettings.licensing);
+    this.reflection = new ReflectionService({ store: engine.store, home });
     this.tips = new TipService({
       home,
       now,
@@ -1707,6 +1711,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       case "session.delete":
         await this.engine.deleteSession(params.id as string);
+        this.reflection.forget(params.id as string);
         await this.remote.onSessionDeleted(params.id as string);
         return { ok: true };
       case "session.resume":
@@ -1937,6 +1942,22 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: this.requireProviders().cancelInstall(params.providerId as string) };
       case "providers.authenticate":
         return this.requireProviders().authenticate(params.providerId as string, params.methodId as string);
+      case "usage.list": {
+        const providers = this.engine.registry.providers;
+        if (!providers) return [];
+        await providers.ensureDetected();
+        return providers.usage.refresh(params.maxAgeMs as number | undefined);
+      }
+      case "usage.consumeReset":
+        return this.requireProviders().usage.consumeReset(
+          params.providerId as string,
+          params.idempotencyKey as string,
+          params.creditId as string | undefined,
+        );
+      case "reflection.timeline":
+        return this.reflection.timeline({ before: params.before as string | undefined, limit: params.limit as number });
+      case "reflection.pictures":
+        return this.reflection.pictures(params.limit as number);
       case "ask.answer":
       case "ask.dismiss":
       case "ask.list":
@@ -2465,6 +2486,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     // Remove what we configured in Tailscale before the listeners go away.
     this.mesh.stop();
     this.tips.stop();
+    await this.reflection.stop();
     await this.remote.shutdown().catch(() => {});
     for (const kind of ["serve", "share"] as const) this.releaseListener(kind);
     this.detachPush?.();

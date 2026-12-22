@@ -91,7 +91,7 @@ fn status_color(status: McpServerStatus) -> Rgba {
 
 fn source_color(source: &str) -> Rgba {
     match source {
-        "teacode" => colors::ACCENT_LEAF(),
+        "teacode" => colors::ACCENT_GREEN(),
         "claude" | "claude-project" => colors::ACCENT_AMBER(),
         "codex" => colors::ACCENT_BLUE(),
         "project" => colors::ACCENT_PURPLE(),

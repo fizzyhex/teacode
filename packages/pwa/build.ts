@@ -4,6 +4,8 @@ import path from "node:path";
 import LANGUAGES from "../../assets/highlight/languages.json";
 import { fetchGrammars, GRAMMAR_DIR } from "./grammars.ts";
 import { paletteCss } from "./src/lib/highlight.ts";
+import { SCENES } from "./src/lib/palette.ts";
+import { parseScene } from "./src/lib/scene.ts";
 
 const PWA_DIR = import.meta.dir;
 const REPO_ROOT = path.resolve(PWA_DIR, "..", "..");
@@ -11,10 +13,12 @@ const DIST_DIR = path.resolve(PWA_DIR, "dist");
 const ICON_SRC_DIR = path.resolve(REPO_ROOT, "assets", "icon");
 const PROVIDER_LOGO_SRC_DIR = path.resolve(REPO_ROOT, "crates", "teacode-ui", "assets", "providers");
 const TERMINAL_SPRITE_SRC_DIR = path.resolve(REPO_ROOT, "crates", "teacode-ui", "assets", "terminal");
-/** Matches `--text-primary` in styles.css so monochrome vendor SVGs render crisply on dark surfaces. */
-const MONOCHROME_LOGO_FG = "#f4f4f5";
+/** Matches `--text-primary` in Lamplight (src/lib/palette.ts) so monochrome vendor SVGs render crisply on dark surfaces. */
+const MONOCHROME_LOGO_FG = "#f3ebdd";
 /** Matches `--accent-green` in styles.css and `ACCENT_GREEN` in crates/teacode-ui/src/theme.rs. */
-const TERMINAL_ACCENT_GREEN = "#34d399";
+const TERMINAL_ACCENT_GREEN = "#86ba78";
+/** A new session's landscapes: the desktop's art. */
+const SCENE_SRC_DIR = path.resolve(REPO_ROOT, "crates", "teacode-ui", "assets", "scenes");
 const TERMINAL_FRAME_SIZE = 24;
 const HIGHLIGHT_QUERY_DIR = path.resolve(REPO_ROOT, "assets", "highlight", "queries");
 
@@ -44,6 +48,16 @@ async function writeHighlightAssets(): Promise<Record<string, string>> {
     if (!(await bin.exists())) continue;
     urls[wasm] = await writeHashed(wasm.replace(/\.wasm$/, ""), "wasm", new Uint8Array(await bin.arrayBuffer()));
     urls[`${lang}.scm`] = await writeHashed(`hl-${lang}`, "scm", await readFile(path.join(HIGHLIGHT_QUERY_DIR, `${lang}.scm`), "utf8"));
+  }
+  return urls;
+}
+
+/** The scenes as hashed assets, sorted into their groups; the app fetches only the hour's. Returns name → URL. */
+async function writeScenes(): Promise<Record<string, string>> {
+  const urls: Record<string, string> = {};
+  for (const name of SCENES) {
+    const art = parseScene(await readFile(path.join(SCENE_SRC_DIR, `${name}.svg`), "utf8"));
+    urls[name] = await writeHashed(`scene-${name}`, "json", JSON.stringify(art));
   }
   return urls;
 }
@@ -95,6 +109,7 @@ export async function buildPwa(): Promise<string> {
   await mkdir(path.join(DIST_DIR, "terminal"), { recursive: true });
 
   const highlightFiles = await writeHighlightAssets();
+  const scenes = await writeScenes();
   const highlightCss = await writeHashed("highlight", "css", paletteCss());
 
   const appBuild = await Bun.build({
@@ -108,6 +123,7 @@ export async function buildPwa(): Promise<string> {
     define: {
       __TEACODE_HL__: "true",
       __TEACODE_HL_FILES__: JSON.stringify(highlightFiles),
+      __TEACODE_SCENES__: JSON.stringify(scenes),
     },
     plugins: [
       {
@@ -226,7 +242,7 @@ export async function buildPwa(): Promise<string> {
     scope: "/",
     display: "standalone",
     background_color: "#050505",
-    theme_color: "#0a0a0a",
+    theme_color: "#050505",
     icons: ICON_FILES.filter((i) => i.size !== "32x32").map((i) => ({
       src: `/icons/${i.dest}`,
       sizes: i.size,
@@ -248,7 +264,7 @@ export async function buildPwa(): Promise<string> {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#0a0a0a" />
+    <meta name="theme-color" content="#050505" />
     <meta name="color-scheme" content="dark" />
     <meta name="format-detection" content="telephone=no" />
     <meta name="mobile-web-app-capable" content="yes" />

@@ -51,53 +51,75 @@ fn hex(c: u32) -> String {
     format!("#{c:06x}")
 }
 
-/// The renderer's options in teacode's palette (crates/teacode-ui/src/theme.rs).
+/// The renderer's options in teacode's inks (palette.rs): those that hold at every hour, as a
+/// diagram is drawn once and kept.
 fn options() -> RenderOptions {
+    use crate::palette::{paper, pigment};
     let mut t = Theme::dark();
     t.font_family = "Segoe UI, Inter, -apple-system, Helvetica, Arial, sans-serif".into();
     t.font_size = 14.0;
-    let text = hex(0xe4e4e7);
-    let muted = hex(0xa1a1aa);
-    let surface = hex(0x141416);
-    let border = hex(0x3f3f46);
+    let text = hex(paper::TEXT);
+    let muted = hex(paper::TEXT_SOFT);
+    let surface = hex(paper::FILL);
+    let border = hex(paper::EDGE_SOFT);
     t.background = "transparent".into();
     t.primary_color = surface.clone();
     t.primary_text_color = text.clone();
-    t.primary_border_color = hex(0x52525b);
-    t.line_color = hex(0x71717a);
-    t.secondary_color = hex(0x1c1c20);
-    t.tertiary_color = hex(0x18181b);
-    t.edge_label_background = hex(0x0a0a0a);
-    t.cluster_background = hex(0x0d0d10);
+    t.primary_border_color = hex(paper::EDGE);
+    t.line_color = hex(paper::LINE);
+    t.secondary_color = hex(paper::FILL_HIGH);
+    t.tertiary_color = hex(paper::FILL_HIGH);
+    t.edge_label_background = hex(paper::GROUND);
+    t.cluster_background = hex(paper::FILL_LOW);
     t.cluster_border = border.clone();
     t.sequence_actor_fill = surface.clone();
-    t.sequence_actor_border = hex(0x52525b);
+    t.sequence_actor_border = hex(paper::EDGE);
     t.sequence_actor_line = border.clone();
     t.sequence_note_fill = hex(0x1f1a0d);
     t.sequence_note_border = hex(0x5c4a1a);
-    t.sequence_activation_fill = hex(0x1c1c20);
-    t.sequence_activation_border = hex(0x52525b);
+    t.sequence_activation_fill = hex(paper::FILL_HIGH);
+    t.sequence_activation_border = hex(paper::EDGE);
     t.text_color = text.clone();
-    let accents = [0x60a5fa, 0x34d399, 0xc084fc, 0xfbbf24, 0xf87171, 0x38bdf8, 0xa8ffbb, 0xa78bfa];
+    let accents = [
+        pigment::BLUE,
+        pigment::GREEN,
+        pigment::PURPLE,
+        pigment::AMBER,
+        pigment::RED,
+        pigment::TEAL,
+        pigment::PEACH,
+        pigment::PERIWINKLE,
+    ];
     t.git_colors = accents.map(hex);
-    t.git_inv_colors = accents.map(|_| hex(0x0a0a0a));
-    t.git_branch_label_colors = accents.map(|_| hex(0x0a0a0a));
+    t.git_inv_colors = accents.map(|_| hex(paper::GROUND));
+    t.git_branch_label_colors = accents.map(|_| hex(paper::GROUND));
     t.git_commit_label_color = muted.clone();
     t.git_commit_label_background = surface.clone();
     t.git_tag_label_color = text.clone();
     t.git_tag_label_background = surface.clone();
     t.git_tag_label_border = border.clone();
     t.pie_colors = [
-        0x60a5fa, 0x34d399, 0xc084fc, 0xfbbf24, 0xf87171, 0x38bdf8, 0xa8ffbb, 0xa78bfa, 0xf472b6, 0x2dd4bf, 0xfb923c, 0x94a3b8,
+        pigment::BLUE,
+        pigment::GREEN,
+        pigment::PURPLE,
+        pigment::AMBER,
+        pigment::RED,
+        pigment::TEAL,
+        pigment::PEACH,
+        pigment::PERIWINKLE,
+        pigment::ROSE,
+        0xc4d884,
+        0xd8c9a8,
+        paper::TEXT_SOFT,
     ]
     .map(hex);
     t.pie_title_text_color = text.clone();
     t.pie_title_text_size = 16.0;
-    t.pie_section_text_color = hex(0x0a0a0a);
+    t.pie_section_text_color = hex(paper::GROUND);
     t.pie_section_text_size = 13.0;
     t.pie_legend_text_color = muted;
     t.pie_legend_text_size = 13.0;
-    t.pie_stroke_color = hex(0x0a0a0a);
+    t.pie_stroke_color = hex(paper::GROUND);
     t.pie_outer_stroke_color = border;
     t.pie_opacity = 0.9;
     RenderOptions { theme: t, ..RenderOptions::default() }
@@ -231,16 +253,20 @@ pub fn split_labelled_chains(source: &str) -> std::borrow::Cow<'_, str> {
 fn theme_literals(svg: String) -> String {
     // Gantt grid and row lines, and the quadrant chart's light quadrants,
     // borders and near-black text: made for a light page, wrong on teacode's dark.
-    const SWAPS: &[(&str, &str)] = &[
-        ("stroke=\"#E2E8F0\"", "stroke=\"#27272a\""),
-        ("fill=\"#ECECFF\"", "fill=\"#1c1c22\""),
-        ("fill=\"#f1f1ff\"", "fill=\"#18181d\""),
-        ("fill=\"#f6f6ff\"", "fill=\"#141418\""),
-        ("fill=\"#fbfbff\"", "fill=\"#111114\""),
-        ("stroke=\"#c7c7f1\"", "stroke=\"#3f3f46\""),
-        ("fill=\"#131300\"", "fill=\"#a1a1aa\""),
+    use crate::palette::paper;
+    const SWAPS: &[(&str, &str, u32)] = &[
+        ("stroke", "#E2E8F0", paper::RULE),
+        ("fill", "#ECECFF", paper::FILL_HIGH),
+        ("fill", "#f1f1ff", paper::FILL_HIGH),
+        ("fill", "#f6f6ff", paper::FILL),
+        ("fill", "#fbfbff", paper::FILL_LOW),
+        ("stroke", "#c7c7f1", paper::EDGE_SOFT),
+        ("fill", "#131300", paper::TEXT_SOFT),
     ];
-    SWAPS.iter().fold(svg, |s, (from, to)| if s.contains(from) { s.replace(from, to) } else { s })
+    SWAPS.iter().fold(svg, |s, (attr, from, to)| {
+        let from = format!("{attr}=\"{from}\"");
+        if s.contains(&from) { s.replace(&from, &format!("{attr}=\"{}\"", hex(*to))) } else { s }
+    })
 }
 
 /// Renders mermaid source to SVG, or says why it stays source.
@@ -323,7 +349,7 @@ mod tests {
     fn gantt_grid_uses_the_palette() {
         let svg = render_mermaid_svg("gantt\n  title Plan\n  dateFormat YYYY-MM-DD\n  section A\n  Build :a1, 2024-01-01, 3d").unwrap();
         assert!(!svg.to_ascii_uppercase().contains("#E2E8F0"), "light grid colour left in");
-        assert!(svg.contains("stroke=\"#27272a\""));
+        assert!(svg.contains("stroke=\"#2c2723\""));
     }
 
     #[test]

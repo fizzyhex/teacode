@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
-use crate::protocol::{ContextUsage, TurnInfo, UsageLimit};
+use crate::protocol::{ContextUsage, TurnInfo, TurnPerf, UsageLimit};
 
 /// Most bars the chart draws; past it, turns share bars.
 pub(super) const MAX_BARS: usize = 60;
@@ -23,6 +23,8 @@ pub(super) struct PerfSummary {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Some turns' tokens weren't fully recorded, so the counts are "at least".
+    pub tokens_partial: bool,
     /// Decode tok/s per turn, oldest first; None where a turn has no figure.
     pub series: Vec<Option<f64>>,
     pub current: Option<f64>,
@@ -39,6 +41,13 @@ pub(super) struct PerfSummary {
     /// Drafted tokens the model kept, 0..1.
     pub draft_rate: Option<f64>,
     pub cost_usd: Option<f64>,
+}
+
+/// Codex turns from before whole turns were counted recorded only their last
+/// call, so their tokens, and speeds worked out from them, say nothing.
+fn undercounted(key: &str, p: &TurnPerf) -> bool {
+    let provider = key.split('/').next().unwrap_or_default();
+    provider.rsplit(':').next() == Some("codex") && !p.whole_turn
 }
 
 /// The summary for `provider/model`'s finished main-session turns; None without any.
@@ -58,14 +67,19 @@ pub(super) fn session_perf(turns: &[TurnInfo], key: &str) -> Option<PerfSummary>
         if let Some(d) = t.duration_ms.filter(|d| *d > 0) {
             durations.push(d as f64);
         }
-        let tps = t.perf.as_ref().and_then(|p| p.decode_tps).filter(|v| *v > 0.0);
+        let skip = t.perf.as_ref().is_some_and(|p| undercounted(key, p));
+        let tps = t.perf.as_ref().filter(|_| !skip).and_then(|p| p.decode_tps).filter(|v| *v > 0.0);
         s.series.push(tps);
         let Some(p) = &t.perf else { continue };
         s.tool_calls += p.tool_calls as u64;
-        s.input_tokens += p.input_tokens as u64;
-        s.output_tokens += p.output_tokens as u64;
-        s.cache_read_tokens += p.cache_read_tokens as u64;
-        s.cache_write_tokens += p.cache_write_tokens as u64;
+        if skip {
+            s.tokens_partial = true;
+        } else {
+            s.input_tokens += p.input_tokens as u64;
+            s.output_tokens += p.output_tokens as u64;
+            s.cache_read_tokens += p.cache_read_tokens as u64;
+            s.cache_write_tokens += p.cache_write_tokens as u64;
+        }
         if tps.is_some() {
             speeds += 1;
             if p.decode_source.as_deref() == Some("server") {
@@ -75,7 +89,7 @@ pub(super) fn session_perf(turns: &[TurnInfo], key: &str) -> Option<PerfSummary>
         if let Some(v) = p.ttft_ms {
             ttfts.push(v);
         }
-        if let Some(v) = p.prefill_tps.filter(|v| *v > 0.0) {
+        if let Some(v) = p.prefill_tps.filter(|v| !skip && *v > 0.0) {
             prefills.push(v);
         }
         if let Some(d) = p.draft_tokens.filter(|d| *d > 0.0) {
@@ -383,7 +397,7 @@ impl TeaCodeApp {
             if let Some(c) = s.cache_share {
                 t.push(format!("{} cached", format_percent(c)));
             }
-            rows.push(row("Tokens", t.join(" · ")));
+            rows.push(row("Tokens", format!("{}{}", if s.tokens_partial { "at least " } else { "" }, t.join(" · "))));
         }
         if let Some(c) = context_line(self.context_ui.usage.get(&detail.id), &key) {
             rows.push(row("Context", c));
@@ -475,8 +489,6 @@ impl TeaCodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::TurnPerf;
-
     const KEY: &str = "strata/qwen";
 
     fn perf(f: impl FnOnce(&mut TurnPerf)) -> Option<TurnPerf> {
@@ -546,6 +558,22 @@ mod tests {
         assert_eq!(s.output_tokens, 200);
         assert!((s.cache_share.unwrap() - 300.0 / 700.0).abs() < 1e-9);
         assert_eq!(s.avg_turn_ms, Some(30000.0));
+    }
+
+    #[test]
+    fn codex_turns_from_before_whole_turns_were_counted_give_no_tokens() {
+        const CODEX: &str = "mac:codex/gpt";
+        let codex = |i, whole| {
+            let mut t = turn(i, perf(|p| { p.whole_turn = whole; p.tool_calls = 2.0; p.decode_tps = Some(40.0); }));
+            t.model = Some(CODEX.into());
+            t
+        };
+        let old = session_perf(&[codex(1, false)], CODEX).unwrap();
+        assert_eq!((old.turns, old.tool_calls, old.input_tokens, old.output_tokens, old.current), (1, 2, 0, 0, None));
+        let mixed = session_perf(&[codex(1, false), codex(2, true)], CODEX).unwrap();
+        assert_eq!((mixed.output_tokens, mixed.tokens_partial, mixed.current), (50, true, Some(40.0)));
+        assert!(!session_perf(&[codex(2, true)], CODEX).unwrap().tokens_partial);
+        assert!(!session_perf(&[turn(1, perf(|_| {}))], KEY).unwrap().tokens_partial);
     }
 
     #[test]

@@ -165,7 +165,7 @@ describe("mermaid", () => {
     for (const [kind, code] of Object.entries(sources)) {
       const d = await renderMermaid(code);
       expect(d.svg.startsWith("<svg"), kind).toBe(true);
-      expect(d.svg, kind).toContain("--pele-surface:#141416");
+      expect(d.svg, kind).toContain("--pele-surface:#171412");
       expect(d.width, kind).toBeGreaterThan(0);
       expect(d.height, kind).toBeGreaterThan(0);
       expect(d.svg, kind).not.toContain("<script");

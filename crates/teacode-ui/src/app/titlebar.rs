@@ -189,7 +189,7 @@ impl TeaCodeApp {
                     broadcast_live_icon(
                         "remote-live-waves",
                         scale::ICON_LG,
-                        colors::ACCENT_LEAF(),
+                        colors::ACCENT_GREEN(),
                     )
                 } else {
                     icon(
@@ -247,7 +247,7 @@ impl TeaCodeApp {
                     Icon::Laptop,
                     scale::ICON_LG,
                     if online > 0 {
-                        colors::ACCENT_LEAF()
+                        colors::ACCENT_GREEN()
                     } else if active {
                         colors::TEXT_PRIMARY()
                     } else {

@@ -126,6 +126,105 @@ export const UsageLimitSchema = z.object({
 });
 export type UsageLimit = z.infer<typeof UsageLimitSchema>;
 
+/** One of an account's usage limits: how much of it is used and when it starts over. */
+export const UsageWindowSchema = z.object({
+  id: z.string(),
+  /** "5-hour", "Weekly", "Weekly · Opus". */
+  label: z.string(),
+  /** The models it covers, when a provider has separate limits for several sets. */
+  group: z.string().optional(),
+  usedPercent: z.number().min(0).max(100),
+  resetsAt: z.string().optional(),
+});
+export type UsageWindow = z.infer<typeof UsageWindowSchema>;
+
+/** A provider account's usage (`usage.list`), for the owner's clients only. */
+export const ProviderUsageSchema = z.object({
+  providerId: z.string(),
+  plan: z.string().optional(),
+  windows: z.array(UsageWindowSchema),
+  /** Other things the provider says about the account, e.g. credits left. */
+  facts: z.array(z.object({ label: z.string(), value: z.string() })),
+  /** Resets the user can spend to clear their limits early; absent when the provider reports none. */
+  resets: z
+    .object({
+      available: z.number().int().min(0),
+      /** The ones it gave details for, soonest to expire first; may be fewer than `available`. */
+      credits: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string().optional(),
+          description: z.string().optional(),
+          expiresAt: z.string().optional(),
+        }),
+      ),
+    })
+    .optional(),
+  checkedAt: z.string(),
+});
+export type ProviderUsage = z.infer<typeof ProviderUsageSchema>;
+
+/** A picture from a session, for looking back (`reflection.*`). The file was there when the daemon answered. */
+export const ReflectionPictureSchema = z.object({
+  /** Absolute, on the daemon's machine. */
+  path: z.string(),
+  at: z.string(),
+  /** "posted": sent by the user or shown in a reply; "read": an agent looked at it; "made": a capture an agent took. */
+  source: z.enum(["posted", "read", "made"]),
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+});
+export type ReflectionPicture = z.infer<typeof ReflectionPictureSchema>;
+
+/** A commit one of the session's own commands made. */
+export const ReflectionCommitSchema = z.object({
+  hash: z.string(),
+  subject: z.string(),
+  at: z.string(),
+  /** Lines; absent for merges, or when git couldn't say. */
+  additions: z.number().int().min(0).optional(),
+  deletions: z.number().int().min(0).optional(),
+});
+export type ReflectionCommit = z.infer<typeof ReflectionCommitSchema>;
+
+/** What a session came to, for the timeline under a new session (`reflection.timeline`). */
+export const ReflectionSessionSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  cwd: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  /** The main conversation's turns, added up (its subagents work alongside them). */
+  activeMs: z.number().min(0),
+  /** Messages people sent in the main conversation. */
+  prompts: z.number().int().min(0),
+  /**
+   * Subagents' included. `input` is what was read fresh, without `cacheRead`.
+   * Absent when none were recorded; `partial` when some replies' weren't, so
+   * the session used at least this much.
+   */
+  tokens: z
+    .object({ input: z.number().min(0), output: z.number().min(0), cacheRead: z.number().min(0), partial: z.boolean().optional() })
+    .optional(),
+  /** Who replied, in order of appearance. */
+  agents: z.array(z.object({ label: z.string(), provider: z.string() })),
+  /** Newest first. */
+  commits: z.array(ReflectionCommitSchema),
+  /** Newest first. */
+  pictures: z.array(ReflectionPictureSchema).max(6),
+});
+export type ReflectionSession = z.infer<typeof ReflectionSessionSchema>;
+
+export const ReflectionTimelineSchema = z.object({
+  sessions: z.array(ReflectionSessionSchema),
+  /** Ask with this as `before` for the next page; absent at the end. */
+  nextBefore: z.string().optional(),
+});
+export type ReflectionTimeline = z.infer<typeof ReflectionTimelineSchema>;
+
+export const UsageResetOutcomeSchema = z.enum(["reset", "nothingToReset", "noCredit", "alreadyRedeemed"]);
+export type UsageResetOutcome = z.infer<typeof UsageResetOutcomeSchema>;
+
 /**
  * How the daemon talks to a model:
  * - `pi-ai`: direct API calls; TeaCode runs the tool loop.
@@ -413,6 +512,11 @@ export const CacheStatsSchema = z.object({
   cacheHitRate: z.number(), // 0..1
   /** Of `outputTokens`, how many were reasoning, when the provider says (OpenAI `reasoning_tokens`, Anthropic `thinking_tokens`). */
   reasoningTokens: z.number().optional(),
+  /**
+   * Codex: these are all of a turn's model calls added up, not the last one's
+   * size. Codex turns recorded without it hold only their last call.
+   */
+  wholeTurn: z.boolean().optional(),
 });
 export type CacheStats = z.infer<typeof CacheStatsSchema>;
 
@@ -927,6 +1031,8 @@ export const TurnPerfSchema = z.object({
   outputTokens: z.number(),
   cacheReadTokens: z.number(),
   cacheWriteTokens: z.number(),
+  /** Set on Codex turns whose tokens are all counted; older ones hold only the last call's (see CacheStatsSchema). */
+  wholeTurn: z.boolean().optional(),
   /** Prompt size of the turn's last call (input + cache read + cache write). */
   promptTokens: z.number().optional(),
   /** Output tokens per second while generating: the server's figure, else measured first to last token. */
@@ -2340,6 +2446,26 @@ export const RpcMethods = {
     providerId: z.string(),
     methodId: z.string(),
   }),
+  /** Account usage by provider. Asks the ones whose answer is older than `maxAgeMs` (default: all) first. */
+  "usage.list": z.object({
+    maxAgeMs: z.number().min(0).optional(),
+  }),
+  /** Spends one of the account's usage resets. Retrying an attempt must reuse its `idempotencyKey`. */
+  "usage.consumeReset": z.object({
+    providerId: z.string(),
+    creditId: z.string().optional(),
+    idempotencyKey: z.string().min(8).max(100),
+  }),
+  /** This device's sessions looked back on, the latest active first; untouched ones are left out. */
+  "reflection.timeline": z.object({
+    /** Only sessions last active before this. */
+    before: z.string().datetime({ offset: true }).optional(),
+    limit: z.number().int().min(1).max(100).default(30),
+  }),
+  /** The latest pictures from the sessions, each once. */
+  "reflection.pictures": z.object({
+    limit: z.number().int().min(1).max(24).default(8),
+  }),
   "permission.respond": z.object({
     requestId: z.string(),
     /** Chosen option; null cancels the request (the agent treats it as denied). */
@@ -3181,6 +3307,10 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("provider.updated"),
     provider: ProviderInfoSchema,
+  }),
+  z.object({
+    type: z.literal("usage.updated"),
+    usage: z.array(ProviderUsageSchema),
   }),
   z.object({
     type: z.literal("models.updated"),

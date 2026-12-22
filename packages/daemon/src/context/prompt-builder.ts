@@ -161,7 +161,7 @@ export function buildMessagesFromLog(
       const u = e.usage;
       const reasoning = u ? reasoningTokensOf(e) : 0;
       const measured =
-        u && !e.context && !measuredBefore.has(e.id)
+        u && !u.wholeTurn && !e.context && !measuredBefore.has(e.id)
           ? {
               model: e.model,
               input: u.inputTokens ?? 0,

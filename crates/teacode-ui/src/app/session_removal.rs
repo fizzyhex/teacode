@@ -28,6 +28,7 @@ impl TeaCodeApp {
         self.conv_scrolls.remove(id);
         self.terminals.retain(|t| t.session_id != id);
         self.browsers.retain(|b| b.session_id != id);
+        self.past_session_gone(id);
     }
 
     /// The daemon says a session was deleted (by anyone). If it is the one on

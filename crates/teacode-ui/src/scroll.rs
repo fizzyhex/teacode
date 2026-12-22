@@ -10,7 +10,8 @@
 //!   with an ease-out over [`WHEEL_ANIM`]; notches that arrive mid-glide add to
 //!   where the glide is heading. Sub-notch line deltas (high-resolution wheels)
 //!   move at once, and pixel deltas (precision touchpads, touch) are left to
-//!   GPUI untouched. The innermost hovered container that can still move in
+//!   GPUI untouched, unless GPUI doesn't scroll the target itself
+//!   ([`ScrollHook::with_pixels`]). The innermost hovered container that can still move in
 //!   the wheel's direction takes the event; the containers around it don't.
 //! * **Middle button.** A middle click (press and release in place) starts
 //!   autoscroll with an origin marker at the click; the pointer's distance
@@ -491,13 +492,14 @@ pub fn handle_key(ev: &KeyDownEvent, focused: Option<&ScrollCtl>, lines: bool, w
 /// position: it takes no space), or for a virtualized list, as a sibling
 /// drawn after the list.
 pub fn hook(target: impl ScrollTarget, ctl: &ScrollCtl) -> ScrollHook {
-    ScrollHook { target: Rc::new(target), ctl: ctl.clone(), reset_key: None }
+    ScrollHook { target: Rc::new(target), ctl: ctl.clone(), reset_key: None, pixels: false }
 }
 
 pub struct ScrollHook {
     target: Rc<dyn ScrollTarget>,
     ctl: ScrollCtl,
     reset_key: Option<SharedString>,
+    pixels: bool,
 }
 
 impl ScrollHook {
@@ -505,6 +507,13 @@ impl ScrollHook {
     /// frame without it.
     pub fn reset_on_mount(mut self, key: impl Into<SharedString>) -> Self {
         self.reset_key = Some(key.into());
+        self
+    }
+
+    /// Takes a touchpad's pixel deltas too: for a target that is no scroll
+    /// container of GPUI's.
+    pub fn with_pixels(mut self) -> Self {
+        self.pixels = true;
         self
     }
 }
@@ -597,7 +606,7 @@ impl Element for ScrollHook {
         _cx: &mut App,
     ) {
         let Some(hitbox) = hitbox.take() else { return };
-        paint_listeners(self.ctl.clone(), self.target.clone(), hitbox, window);
+        paint_listeners(self.ctl.clone(), self.target.clone(), hitbox, self.pixels, window);
     }
 }
 
@@ -630,7 +639,7 @@ fn step(ctl: &Ctl, t: &dyn ScrollTarget, window: &Window) -> bool {
     more
 }
 
-fn paint_listeners(ctl: ScrollCtl, target: Rc<dyn ScrollTarget>, hitbox: Hitbox, window: &mut Window) {
+fn paint_listeners(ctl: ScrollCtl, target: Rc<dyn ScrollTarget>, hitbox: Hitbox, pixels: bool, window: &mut Window) {
     let id = ctl.id();
     let area = f32::from(hitbox.size.width) * f32::from(hitbox.size.height);
 
@@ -642,11 +651,28 @@ fn paint_listeners(ctl: ScrollCtl, target: Rc<dyn ScrollTarget>, hitbox: Hitbox,
         move |ev: &ScrollEvent, phase, window, cx| {
             let lines = match ev.delta {
                 ScrollDelta::Lines(p) => p.y,
-                ScrollDelta::Pixels(_) => {
+                ScrollDelta::Pixels(p) => {
                     // Touchpads and touch are already smooth: GPUI applies
-                    // them; just don't fight them with a glide.
-                    if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
-                        ctl.cancel();
+                    // them; just don't fight them with a glide. One it
+                    // doesn't scroll gives way to a container inside it.
+                    let dy = f32::from(p.y);
+                    let key = event_key(ev.position, dy, 3.0);
+                    let (at, max) = (f32::from(target.offset_y()), f32::from(target.max_y()).max(0.0));
+                    match phase {
+                        DispatchPhase::Capture if hitbox.should_handle_scroll(window) => {
+                            ctl.cancel();
+                            if (dy > 0.0 && at < -0.5) || (dy < 0.0 && at > -max + 0.5) {
+                                claim(key, id, area);
+                            }
+                        }
+                        // GPUI moves the others itself; the claim goes either way, as the next
+                        // event may well be this one's double.
+                        DispatchPhase::Bubble if take_claim(key, id) && pixels => {
+                            target.set_y(px((at + dy).clamp(-max, 0.0)));
+                            cx.stop_propagation();
+                            ctl.notify(cx);
+                        }
+                        _ => {}
                     }
                     return;
                 }

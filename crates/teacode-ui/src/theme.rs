@@ -13,33 +13,42 @@ use gpui::{
     Render, Context, Styled, StyledText, Window,
 };
 
+/// The app's colours, as functions because most follow the user's scheme and the hour (crate::palette).
 pub mod colors {
-    use gpui::{rgb, rgba, Rgba};
+    use crate::palette::{live, pigment, Ink, VOID};
+    use gpui::{rgb, Rgba};
 
-    pub const BG_VOID: fn() -> Rgba = || rgb(0x050505);
-    pub const BG_SURFACE: fn() -> Rgba = || rgb(0x0a0a0a);
-    pub const BG_ELEVATED: fn() -> Rgba = || rgb(0x111111);
-    pub const BG_HOVER: fn() -> Rgba = || rgb(0x181818);
-    pub const BG_ACTIVE: fn() -> Rgba = || rgb(0x1f1f1f);
+    use super::tint;
 
-    pub const BORDER_SUBTLE: fn() -> Rgba = || rgba(0xffffff12);
-    pub const BORDER_STRONG: fn() -> Rgba = || rgba(0xffffff24);
+    pub const BG_VOID: fn() -> Rgba = || rgb(VOID);
+    pub const BG_SURFACE: fn() -> Rgba = || live(Ink::Surface);
+    pub const BG_ELEVATED: fn() -> Rgba = || live(Ink::Elevated);
+    pub const BG_HOVER: fn() -> Rgba = || live(Ink::Hover);
+    pub const BG_ACTIVE: fn() -> Rgba = || live(Ink::Active);
 
-    pub const TEXT_PRIMARY: fn() -> Rgba = || rgb(0xf4f4f5);
-    pub const TEXT_SECONDARY: fn() -> Rgba = || rgb(0xa1a1aa);
-    pub const TEXT_MUTED: fn() -> Rgba = || rgb(0x63636e);
+    pub const BORDER_SUBTLE: fn() -> Rgba = || tint(live(Ink::Primary), 0.075);
+    pub const BORDER_STRONG: fn() -> Rgba = || tint(live(Ink::Primary), 0.15);
 
-    pub const ACCENT_GREEN: fn() -> Rgba = || rgb(0x34d399);
-    pub const ACCENT_AMBER: fn() -> Rgba = || rgb(0xfbbf24);
-    pub const ACCENT_BLUE: fn() -> Rgba = || rgb(0x60a5fa);
-    pub const ACCENT_RED: fn() -> Rgba = || rgb(0xf87171);
-    pub const ACCENT_PURPLE: fn() -> Rgba = || rgb(0xc084fc);
+    pub const TEXT_PRIMARY: fn() -> Rgba = || live(Ink::Primary);
+    pub const TEXT_SECONDARY: fn() -> Rgba = || live(Ink::Secondary);
+    pub const TEXT_MUTED: fn() -> Rgba = || live(Ink::Muted);
+    /// Code and names set in chips: a little under the primary text.
+    pub const TEXT_CODE: fn() -> Rgba = || live(Ink::Code);
 
-    /// Matcha leaf. Used as light, not paint: glows, rims, the odd live edge.
-    pub const ACCENT_LEAF: fn() -> Rgba = || rgb(0xa8ffbb);
+    // Status: these mean something, so they are the same in every scheme at every hour. Green is
+    // done, live or online; the highlight below never says so.
+    pub const ACCENT_GREEN: fn() -> Rgba = || rgb(pigment::GREEN);
+    pub const ACCENT_AMBER: fn() -> Rgba = || rgb(pigment::AMBER);
+    pub const ACCENT_BLUE: fn() -> Rgba = || rgb(pigment::BLUE);
+    pub const ACCENT_RED: fn() -> Rgba = || rgb(pigment::RED);
+    pub const ACCENT_PURPLE: fn() -> Rgba = || rgb(pigment::PURPLE);
 
-    pub const SELECTION: fn() -> Rgba = || rgba(0x3b82f666);
-    pub const BG_POPOVER: fn() -> Rgba = || rgb(0x141416);
+    /// The highlight: the light of the hour's landscape (once always matcha leaf). Used as light,
+    /// not paint: glows, rims, the odd live edge, and what is chosen.
+    pub const ACCENT_LEAF: fn() -> Rgba = || live(Ink::Light);
+
+    pub const SELECTION: fn() -> Rgba = || tint(rgb(pigment::BLUE), 0.36);
+    pub const BG_POPOVER: fn() -> Rgba = || live(Ink::Popover);
 }
 
 /// The one set of sizes every control, surface and glyph picks from, so the
@@ -259,7 +268,7 @@ fn quad(bounds: Bounds<Pixels>, background: impl Into<gpui::Background>, radius:
     }
 }
 
-/// A soft leaf halo around an element.
+/// A soft halo of the highlight's light around an element.
 pub fn leaf_glow(alpha: f32, blur: f32, spread: f32) -> BoxShadow {
     BoxShadow {
         color: tint(colors::ACCENT_LEAF(), alpha).into(),
@@ -272,7 +281,7 @@ pub fn leaf_glow(alpha: f32, blur: f32, spread: f32) -> BoxShadow {
 
 /// Layered drop shadow for anything floating over the void (menus, popovers,
 /// the composer): a wide ambient falloff and a tight contact shadow. Purely
-/// dark: leaf green is reserved for glows.
+/// dark: the highlight is reserved for glows.
 pub fn float_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
@@ -295,8 +304,8 @@ pub fn float_shadow() -> Vec<BoxShadow> {
 /// A 1px rim of light along the top edge of a surface, brightest at its
 /// centre, as if lit from above. Place inside a `relative()` parent.
 pub fn rim_light(alpha: f32) -> impl IntoElement {
-    let lit = tint(gpui::rgb(0xffffff), alpha);
-    let dark = tint(gpui::rgb(0xffffff), 0.0);
+    let lit = tint(colors::TEXT_PRIMARY(), alpha);
+    let dark = tint(lit, 0.0);
     div()
         .absolute()
         .top_0()
@@ -308,7 +317,7 @@ pub fn rim_light(alpha: f32) -> impl IntoElement {
         .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(lit, 0.), linear_color_stop(dark, 1.))))
 }
 
-/// Text with a slow band of leaf light sweeping across it on loop. Replaces
+/// Text with a slow band of the highlight's light sweeping across it on loop. Replaces
 /// status lights: the words themselves show the work is alive.
 pub fn shimmer_text(id: impl Into<ElementId>, text: impl Into<SharedString>, base: Rgba) -> impl IntoElement {
     let text: SharedString = text.into();
@@ -351,63 +360,64 @@ const GRID_STEP: f32 = 32.0;
 /// cached view ([`BackdropGrid`]) and is redrawn only on resize; the light
 /// the pointer casts on it is a separate layer ([`PointerGlow`]).
 pub fn backdrop_grid() -> impl IntoElement {
-    canvas(
-        |_bounds, _window, _cx| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let white = gpui::rgb(0xffffff);
-
-            // Key light from above: lines are brighter near the top and sink
-            // into the void toward the bottom.
-            let v_grad = linear_gradient(
-                180.,
-                linear_color_stop(tint(white, 0.042), 0.),
-                linear_color_stop(tint(white, 0.012), 1.),
-            );
-            let mut x = 0.0_f32;
-            while x < width {
-                window.paint_quad(quad(
-                    Bounds::new(point(px(ox + x), px(oy)), size(px(1.), bounds.size.height)),
-                    v_grad,
-                    0.,
-                ));
-                x += GRID_STEP;
-            }
-            let mut y = 0.0_f32;
-            while y < height {
-                let a = 0.040 - 0.028 * (y / height.max(1.));
-                window.paint_quad(quad(
-                    Bounds::new(point(px(ox), px(oy + y)), size(bounds.size.width, px(1.))),
-                    hsla(0., 0., 1., a),
-                    0.,
-                ));
-                y += GRID_STEP;
-            }
-
-            // Grain.
-            let mut seed: u32 = 0x9e37_79b9;
-            let count = ((width * height) / 14_000.0).min(180.0) as usize;
-            for _ in 0..count {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let nx = (seed & 0xffff) as f32 / 65535.0 * width;
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let ny = (seed & 0xffff) as f32 / 65535.0 * height;
-                window.paint_quad(quad(
-                    Bounds::new(point(px(ox + nx), px(oy + ny)), size(px(1.5), px(1.5))),
-                    hsla(0., 0., 1., 0.022),
-                    0.,
-                ));
-            }
-        },
-    )
-    .absolute()
-    .size_full()
+    canvas(|_, _, _| {}, |bounds: Bounds<Pixels>, _, window: &mut Window, _| paint_backdrop_grid(bounds, 1.0, window))
+        .absolute()
+        .size_full()
 }
 
-/// The pointer's leaf-green light on the backdrop grid: nearby lines catch it
+/// The grid on its own, `strength` (0..=1) of it: a new session's scene covers it and hands back
+/// to it as it fades.
+pub fn paint_backdrop_grid(bounds: Bounds<Pixels>, strength: f32, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let white = colors::TEXT_PRIMARY();
+
+    // Key light from above: lines are brighter near the top and sink
+    // into the void toward the bottom.
+    let v_grad = linear_gradient(
+        180.,
+        linear_color_stop(tint(white, 0.042 * strength), 0.),
+        linear_color_stop(tint(white, 0.012 * strength), 1.),
+    );
+    let mut x = 0.0_f32;
+    while x < width {
+        window.paint_quad(quad(
+            Bounds::new(point(px(ox + x), px(oy)), size(px(1.), bounds.size.height)),
+            v_grad,
+            0.,
+        ));
+        x += GRID_STEP;
+    }
+    let mut y = 0.0_f32;
+    while y < height {
+        let a = 0.040 - 0.028 * (y / height.max(1.));
+        window.paint_quad(quad(
+            Bounds::new(point(px(ox), px(oy + y)), size(bounds.size.width, px(1.))),
+            tint(white, a * strength),
+            0.,
+        ));
+        y += GRID_STEP;
+    }
+
+    // Grain.
+    let mut seed: u32 = 0x9e37_79b9;
+    let count = ((width * height) / 14_000.0).min(180.0) as usize;
+    for _ in 0..count {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let nx = (seed & 0xffff) as f32 / 65535.0 * width;
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let ny = (seed & 0xffff) as f32 / 65535.0 * height;
+        window.paint_quad(quad(
+            Bounds::new(point(px(ox + nx), px(oy + ny)), size(px(1.5), px(1.5))),
+            tint(white, 0.022 * strength),
+            0.,
+        ));
+    }
+}
+
+/// The pointer's light, in the highlight's colour, on the backdrop grid: nearby lines catch it
 /// and nodes glint. `lit_from` is the top-left corner of the area where the
 /// grid is visible (panels cover the rest); the pointer only lights the grid
 /// inside it. Paint it in its own view ([`PointerGlow`]): pointer movement
@@ -570,7 +580,7 @@ pub fn sidebar_grain() -> impl IntoElement {
             }
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
-            let white = gpui::rgb(0xffffff);
+            let white = colors::TEXT_PRIMARY();
             let glow_h = height.min(220.);
             window.paint_quad(quad(
                 Bounds::new(bounds.origin, size(bounds.size.width, px(glow_h))),

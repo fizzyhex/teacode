@@ -13,13 +13,15 @@ import type {
   UsageLimit,
 } from "@teacode/protocol";
 import { AcpAgent, AcpProviderAdapter, AuthRequiredError } from "../models/native/acp.ts";
-import { ClaudeCodeAdapter, claudeTranscriptTip, probeClaudeCode } from "../models/native/claude-code.ts";
+import { ClaudeCodeAdapter, claudeTranscriptTip, probeClaudeCode, readClaudeUsage } from "../models/native/claude-code.ts";
 import { AgentCommandCatalog } from "../models/native/command-catalog.ts";
 import { CodexAppServerAdapter } from "../models/native/codex.ts";
 import { NativeSessionBindings, defaultBindingsFile, teacodeHome } from "../models/native/common.ts";
 import type { PermissionBroker } from "../models/native/permissions.ts";
 import type { ModelProviderAdapter } from "../models/types.ts";
 import type { ClaudeSandboxHook, CodexSandboxHook } from "../sandbox/vendor-host.ts";
+import { assertVendorSpawnAllowed } from "../vendor-guard.ts";
+import { UsageTracker, agyUsage, claudeUsage, codexUsage, type UsageSource } from "./usage.ts";
 import { PROVIDER_CATALOG, currentPlatformKey, type InstallSpec, type ProviderSpec } from "./catalog.ts";
 import {
   InstallCancelledError,
@@ -118,6 +120,8 @@ export class ProviderManager {
   readonly acp: AcpProviderAdapter;
   private readonly claude: ClaudeCodeAdapter | null;
   private readonly codex: CodexAppServerAdapter | null;
+  /** Each signed-in account's usage, for the providers that report it. */
+  readonly usage: UsageTracker;
   private detectedOnce: Promise<void> | null = null;
   private progressTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -139,6 +143,11 @@ export class ProviderManager {
     const codexSpec = catalog.find((s) => s.protocol === "codex-app-server");
     this.claude = claudeSpec ? new ClaudeCodeAdapter(claudeSpec, source, permissions, this.bindings, this.commands) : null;
     this.codex = codexSpec ? new CodexAppServerAdapter(codexSpec, source, permissions, this.bindings) : null;
+    this.usage = new UsageTracker(
+      (id) => this.usageSource(id),
+      catalog.filter((s) => ["claude-code", "codex-app-server", "agy-acp"].includes(s.protocol)).map((s) => s.id),
+      (usage) => this.emit({ type: "usage.updated", usage }),
+    );
   }
 
   onEvent(listener: (event: DaemonEvent) => void): () => void {
@@ -180,6 +189,27 @@ export class ProviderManager {
     if (spec?.protocol === "claude-code") return this.claude?.getUsageLimits() ?? [];
     if (spec?.protocol === "codex-app-server") return this.codex?.getUsageLimits() ?? [];
     return [];
+  }
+
+  private usageSource(id: string): UsageSource | null {
+    const state = this.states.get(id);
+    if (state?.status !== "ready" || !state.binaryPath) return null;
+    const bin = state.binaryPath;
+    switch (state.spec.protocol) {
+      case "claude-code":
+        return { read: async () => claudeUsage(await readClaudeUsage(bin)) };
+      case "codex-app-server": {
+        const codex = this.codex!;
+        return {
+          read: async () => codexUsage(await codex.readUsage()),
+          consumeReset: (key, creditId) => codex.consumeUsageReset(key, creditId),
+        };
+      }
+      case "agy-acp":
+        return { read: async () => agyUsage(await readAgyUsage(bin)) };
+      default:
+        return null;
+    }
   }
 
   /** Detects every provider once; later calls return the same promise. */
@@ -585,6 +615,7 @@ export class ProviderManager {
   }
 
   shutdown(): void {
+    this.usage.stop();
     for (const a of this.agents.values()) a.stop();
     this.claude?.shutdown();
     this.codex?.shutdown();
@@ -675,6 +706,13 @@ export class ProviderManager {
     this.modelListeners.add(listener);
     return () => this.modelListeners.delete(listener);
   }
+}
+
+async function readAgyUsage(binaryPath: string): Promise<Record<string, unknown>> {
+  const argv = [binaryPath, "usage", "--json"];
+  assertVendorSpawnAllowed(argv);
+  const proc = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true, timeout: 30_000 });
+  return JSON.parse(await new Response(proc.stdout).text()) as Record<string, unknown>;
 }
 
 /** Newest copy that reports a version (PATH order breaks ties); else the first found. */

@@ -48,7 +48,7 @@ use crate::protocol::{
     MediaAttachment, MemoryUndo, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
     ScheduledMessage, SectionAuthor, session_folder, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
     ToolRunStatus, TurnInfo,
-    UsageLimit, UserMessage,
+    UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{
@@ -93,6 +93,7 @@ mod command_replies;
 mod commands;
 mod composer_menu;
 mod context_ring;
+mod usage;
 mod device_pills;
 mod device_settings;
 mod devices;
@@ -103,6 +104,9 @@ mod files;
 mod finder;
 pub(crate) mod ghost_text;
 mod git_switcher;
+mod home;
+mod home_page;
+mod home_stage;
 mod instance_pills;
 mod mcp;
 mod tips;
@@ -113,9 +117,11 @@ mod mesh_demo;
 mod message_actions;
 mod model_pills;
 mod model_profile;
+mod pocket;
 mod providers;
 mod qr;
 mod read_rows;
+mod reflection;
 mod remote;
 mod reply_groups;
 mod rich_code;
@@ -123,6 +129,7 @@ mod svg_stream;
 mod run_on;
 mod running_tasks;
 mod schedules;
+mod scheme_picker;
 mod session_files;
 mod session_list;
 mod session_perf;
@@ -131,6 +138,7 @@ mod session_rename;
 mod site_chips;
 mod session_status;
 mod subagent_tabs;
+mod timeline;
 mod titlebar;
 mod turn_tools;
 mod user_md;
@@ -165,6 +173,34 @@ const SIDEBAR_W: f32 = 260.0;
 const TAB_FALL: Duration = Duration::from_millis(260);
 pub(crate) const MENU_IN: Duration = Duration::from_millis(160);
 pub(crate) const MENU_OUT: Duration = Duration::from_millis(130);
+
+/// Where one of the composer's pickers or popovers opens (see `TeaCodeApp::composer_float`).
+pub(crate) struct ComposerFloat {
+    at: Point<Pixels>,
+    below: bool,
+    /// The height it has there.
+    room: f32,
+}
+
+impl ComposerFloat {
+    fn corner(&self) -> Corner {
+        if self.below { Corner::TopLeft } else { Corner::BottomLeft }
+    }
+
+    fn right_corner(&self) -> Corner {
+        if self.below { Corner::TopRight } else { Corner::BottomRight }
+    }
+
+    /// How far it still has to drift into place, away from the composer.
+    fn drift(&self, presence: f32) -> Pixels {
+        px((1.0 - presence) * if self.below { -6.0 } else { 6.0 })
+    }
+
+    /// The tallest its list may be: `most`, or what is left beside its `rest` (header, footer).
+    fn list_h(&self, most: f32, rest: f32) -> Pixels {
+        px((self.room - rest).min(most).max(96.0))
+    }
+}
 
 /// Remembers the last rendered state of a floating surface so that when it
 /// closes (or is replaced by a freshly opened one), the outgoing surface
@@ -301,6 +337,8 @@ struct ImageLightbox {
     mime_type: Option<String>,
     size_bytes: Option<u64>,
     tool_id: Option<String>,
+    /// The session it is from (id and title), when it was opened somewhere else.
+    session: Option<(String, String)>,
     zoom: f32,
     natural_size: Option<(u32, u32)>,
     pan: Point<Pixels>,
@@ -530,6 +568,8 @@ struct ConvStamp {
     session: String,
     subagent: Option<String>,
     details_rev: u64,
+    /// The first prompt is shown before the daemon has it (home.rs).
+    sending: bool,
     streaming: bool,
     streaming_ids: Vec<String>,
     thinking: bool,
@@ -990,6 +1030,7 @@ pub struct TeaCodeApp {
     /// Decisions left for the owner (tips.rs).
     tips_ui: tips::TipsUi,
     context_ui: context_ring::ContextUiState,
+    usage_ui: usage::UsageUiState,
     /// Which ended turns' tool calls are open (turn_tools.rs).
     turn_tools: turn_tools::TurnToolsUi,
     run_on_ui: RunOnUiState,
@@ -1005,7 +1046,6 @@ pub struct TeaCodeApp {
     /// The session title being edited in place (sidebar row or chat tab).
     session_rename: SessionRename,
     macros: Vec<MacroInfo>,
-    usage_limits: Vec<UsageLimit>,
 
     sessions: Vec<SessionSummary>,
     pub(crate) active_session_id: Option<String>,
@@ -1188,6 +1228,8 @@ pub struct TeaCodeApp {
     lightbox_track: PopoverTrack<ImageLightbox>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
     composer_glow: std::cell::Cell<Fade>,
+    /// What a session with nothing in it yet shows (app/home.rs).
+    home: home::HomeUi,
 }
 
 impl TeaCodeApp {
@@ -1460,6 +1502,7 @@ impl TeaCodeApp {
             discord_ui,
             tips_ui: Default::default(),
             context_ui: Default::default(),
+            usage_ui: Default::default(),
             turn_tools: Default::default(),
             run_on_ui: RunOnUiState::new(run_on_cwd_input),
             session_device_filter: None,
@@ -1469,7 +1512,6 @@ impl TeaCodeApp {
             session_status: SessionStatusState::load(),
             session_rename: SessionRename::new(session_rename_input),
             macros: Vec::new(),
-            usage_limits: Vec::new(),
             sessions: initial_sessions,
             active_session_id: None,
             session_details: HashMap::new(),
@@ -1602,6 +1644,7 @@ impl TeaCodeApp {
             run_on_track: PopoverTrack::default(),
             lightbox_track: PopoverTrack::default(),
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
+            home: Default::default(),
             window_title: String::new(),
             did_initial_focus: false,
         }
@@ -1709,6 +1752,12 @@ impl TeaCodeApp {
         }
 
         if self.profile_key(key, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "escape" && self.usage_panel_open() {
+            self.usage_escape(cx);
             cx.stop_propagation();
             return;
         }
@@ -2080,7 +2129,8 @@ impl TeaCodeApp {
         // PgUp/PgDn/Home/End (and arrows when nothing else has focus) scroll
         // the hovered list or the conversation; inputs keep the ones they use.
         let lines = self.focus_handle.is_focused(window);
-        if crate::scroll::handle_key(ev, Some(&self.chat_smooth), lines, window, cx) {
+        let page = if self.home.on() { &self.home.scroll } else { &self.chat_smooth };
+        if crate::scroll::handle_key(ev, Some(page), lines, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -2296,15 +2346,18 @@ impl TeaCodeApp {
                 for live in self.live_sessions.values_mut() {
                     live.awaiting_reply = false;
                 }
+                self.home_send_failed(None, cx);
             }
             RpcInbox::Connected => {
                 self.connected = true;
+                self.home.connected();
                 crate::frame_stats::milestone("connected");
                 presence::reset();
                 self.auth_error = None;
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
                 self.client.call("providers.list", "providers.list", json!({}));
+                self.start_usage(cx);
                 self.client.call("composer.commands", "agentCommands.list", json!({}));
                 self.refresh_macros();
                 self.git_status_key = None;
@@ -2333,6 +2386,7 @@ impl TeaCodeApp {
                 for live in self.live_sessions.values_mut() {
                     live.awaiting_reply = false;
                 }
+                self.home_send_failed(None, cx);
             }
             // Presence reports need no answer, and an older daemon refusing one is no news.
             RpcInbox::Response { tag, .. } if tag == "client.presence" => {}
@@ -2369,6 +2423,9 @@ impl TeaCodeApp {
             RpcInbox::Response { tag, result } if tag.starts_with("composer.") => {
                 self.handle_composer_response(&tag, result, cx);
             }
+            RpcInbox::Response { tag, result } if tag.starts_with("reflection.") => {
+                self.handle_reflection_response(&tag, result, cx);
+            }
             RpcInbox::Response { tag, result } if tag.starts_with("discord.") => {
                 self.handle_discord_response(&tag, result, cx);
             }
@@ -2387,6 +2444,9 @@ impl TeaCodeApp {
             }
             RpcInbox::Response { tag, result } if tag == "tips.list" || tag.starts_with("tip.") => {
                 self.handle_tips_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("usage.") => {
+                self.handle_usage_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
                 self.handle_mcp_response(&tag, result, cx);
@@ -2435,6 +2495,7 @@ impl TeaCodeApp {
                                 }
                             }
                             self.sessions = list;
+                            self.home.listed = true;
                             crate::frame_stats::milestone_next_frame("sessions shown");
                             self.session_status.forget_unlisted(&self.sessions);
                             if self.active_session_id.is_none() {
@@ -2451,6 +2512,10 @@ impl TeaCodeApp {
                             self.sessions.retain(|s| s.id != id);
                             self.sessions.insert(0, summary);
                             self.select_session(id, cx);
+                            // Enter was pressed before there was a session: now it goes.
+                            if let Some(no_follow_up) = self.home.send_when_created.take() {
+                                self.send_draft(no_follow_up, cx);
+                            }
                         }
                     }
                     "terminal.open" | "terminal.open.tab" => {
@@ -2576,6 +2641,11 @@ impl TeaCodeApp {
                     }
                     if let Some(live) = tag.strip_prefix("chat.send:").and_then(|k| self.live_sessions.get_mut(k)) {
                         live.awaiting_reply = false;
+                    }
+                    if let Some(session) = tag.strip_prefix("chat.send:") {
+                        self.home_send_failed(Some(session), cx);
+                    } else if tag == "session.create" {
+                        self.home.send_when_created = None;
                     }
                     let lower = err.to_ascii_lowercase();
                     if lower.contains("not implemented") || lower.contains("-32010") {
@@ -3071,7 +3141,7 @@ impl TeaCodeApp {
                 usage_percent,
                 usage_label,
                 cache_stats,
-                usage_limits,
+                usage_limits: _,
                 error,
                 subagent_id,
                 model,
@@ -3147,11 +3217,6 @@ impl TeaCodeApp {
                 }
 
                 if subagent_id.is_none() {
-                    if let Some(limits) = usage_limits {
-                        if !limits.is_empty() {
-                            self.usage_limits = limits;
-                        }
-                    }
                     if self.is_active(&session_id) {
                         if let Some(stats) = cache_stats {
                             self.last_cache_stats = Some(stats);
@@ -3208,6 +3273,9 @@ impl TeaCodeApp {
             }
             DaemonEvent::ProviderUpdated { provider } => {
                 self.upsert_provider(provider);
+            }
+            DaemonEvent::UsageUpdated { usage } => {
+                self.set_usage(usage);
             }
             DaemonEvent::ModelsUpdated { models } => {
                 self.apply_models(models, cx);
@@ -3351,6 +3419,11 @@ impl TeaCodeApp {
                     self.draft_attachments.insert(prev.clone(), cur_attachments);
                 }
                 self.stash_file_mentions(prev);
+            } else if !self.drafts.contains_key(&id) && self.newly_created_sessions.contains(&id) {
+                // Typed with no session open: it goes along into the one made for it.
+                self.drafts.insert(id.clone(), self.chat_input.read(cx).canonical_value());
+                self.draft_attachments.insert(id.clone(), std::mem::take(&mut self.pending_attachments));
+                self.stash_file_mentions(id.clone());
             }
             self.restore_file_mentions(&id, cx);
             let next_draft = self.drafts.get(&id).cloned().unwrap_or_default();
@@ -3709,13 +3782,15 @@ impl TeaCodeApp {
             return false;
         }
         let Some(session_id) = self.active_session_id.clone() else {
-            self.create_session(cx);
-            self.toast("Created a new session — press Enter again to send", false, cx);
+            if self.home.send_when_created.replace(no_follow_up).is_none() {
+                self.create_session(cx);
+            }
             return false;
         };
         // Leading pills name who answers (the daemon reads handles in the text too).
         let mut mentions = self.pill_mentions(&text);
         mentions.extend(self.extract_mentions_from_input(&text));
+        let file_mentions = self.file_mentions.clone();
         let files = self.take_file_mentions(&text, cx);
         let edited = self.take_edited_sections(&session_id, cx);
         let pending = std::mem::take(&mut self.pending_attachments);
@@ -3775,6 +3850,9 @@ impl TeaCodeApp {
         // Sent without follow-up, no reply is coming.
         if !is_scheduled && !no_follow_up && !self.is_active_streaming() {
             self.live_sessions.entry(live_key.clone()).or_default().awaiting_reply = true;
+        }
+        if !is_scheduled && self.active_subagent_id().is_none() {
+            self.home_sending(&session_id, &text, pending, file_mentions);
         }
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
@@ -4720,6 +4798,23 @@ impl TeaCodeApp {
     pub(crate) fn above_composer(&self, y: Pixels) -> Pixels {
         let top = self.composer_bounds.get().map(|b| b.top()).unwrap_or(y);
         y.min(top) - px(scale::FLOAT_GAP)
+    }
+
+    /// Where a surface the composer opens goes: above it when there is room for `want` px, else
+    /// on the side with more (on the home view the composer stands mid-page). `over` is its bottom
+    /// edge when it opens upward, as [`Self::above_composer`] gives it.
+    pub(crate) fn composer_float(&self, x: Pixels, over: Pixels, want: f32) -> ComposerFloat {
+        const EDGE: f32 = 8.0;
+        // Opened as the home page glided back to its top: the composer has moved down since.
+        let top = self.composer_bounds.get().filter(|_| self.home.on()).map(|b| b.top() - px(scale::FLOAT_GAP));
+        let over = top.map_or(over, |top| over.max(top));
+        let above = f32::from(over) - TITLE_BAR_H - EDGE;
+        let under = self.composer_bounds.get().map(|b| b.bottom() + px(scale::FLOAT_GAP));
+        let below = under.map_or(0.0, |y| self.viewport_h.get() - f32::from(y) - EDGE);
+        match under {
+            Some(y) if above < want && below > above => ComposerFloat { at: point(x, y), below: true, room: below },
+            _ => ComposerFloat { at: point(x, over), below: false, room: above },
+        }
     }
 
     fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, input: Option<Entity<TextInput>>, cx: &mut Context<Self>) {
@@ -6539,6 +6634,7 @@ impl TeaCodeApp {
             mime_type,
             size_bytes: resolved_size,
             tool_id,
+            session: None,
             zoom: 1.0,
             natural_size,
             pan: point(px(0.), px(0.)),
@@ -8307,7 +8403,7 @@ impl TeaCodeApp {
                     .font_family(MONO_FONT)
                     .text_size(px(12.5))
                     .line_height(px(19.5))
-                    .text_color(rgb_hsla(0xe4e4e7))
+                    .text_color(colors::TEXT_CODE())
                     .whitespace_nowrap()
                     .child(div().flex().child(div().flex_none().child(st))),
             )
@@ -10579,63 +10675,7 @@ impl TeaCodeApp {
                             .into_any_element()
                     })),
             )
-            .child(
-                div()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .border_t_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .id("models-count")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_SECONDARY())
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                            .when(self.picker.is_none(), |d| d.tooltip(tooltip("Models", Some("@"))))
-                            .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(icon(Icon::Sparkle, 12.0, colors::TEXT_MUTED()))
-                                    .child(format!("{} models", self.models.iter().filter(|m| !m.placeholder).count())),
-                            )
-                            .child(icon(Icon::At, 12.0, colors::TEXT_MUTED())),
-                    )
-                    .children(self.usage_limits.iter().take(3).map(|u| {
-                        let pct = u.remaining_percent.unwrap_or(100.0).clamp(0.0, 100.0) as f32;
-                        let color = if pct < 15.0 { colors::ACCENT_RED() } else if pct < 40.0 { colors::ACCENT_AMBER() } else { colors::ACCENT_BLUE() };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_size(px(10.5))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .child(u.label.clone())
-                                    .child(format!("{}%", pct.round() as i32)),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(3.))
-                                    .rounded_full()
-                                    .bg(colors::BG_ACTIVE())
-                                    .child(div().h_full().rounded_full().bg(color).w(relative_px(pct / 100.0))),
-                            )
-                    })),
-            )
+            .children(self.render_usage_bar(cx))
             .into_any_element()
     }
 
@@ -11269,61 +11309,9 @@ impl TeaCodeApp {
             .children(self.render_window_controls(window))
     }
 
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let suggestions: Vec<String> = unique_aliases(&self.models)
-            .into_iter()
-            .take(3)
-            .zip(["summarise this repo", "find risky code paths", "write a test plan"])
-            .map(|(a, s)| format!("@{a} {s}"))
-            .collect();
-        div()
-            .w_full()
-            .pt(px(88.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .absolute()
-                            .w(px(150.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .shadow(vec![leaf_glow(0.07, 90.0, 6.0)]),
-                    )
-                    .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode")),
-            )
-            .when(!suggestions.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().justify_center().gap(px(8.0)).children(suggestions.into_iter().enumerate().map(|(i, s)| {
-                    let text = s.clone();
-                    div()
-                        .id(SharedString::from(format!("suggest-{i}")))
-                        .px(px(12.))
-                        .py(px(7.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors::BORDER_SUBTLE())
-                        .bg(colors::BG_SURFACE())
-                        .hover(|st| st.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(colors::TEXT_SECONDARY())
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                            this.chat_input.update(cx, |i, cx| i.set_value(&text, cx));
-                            this.focus_composer(window, cx);
-                        }))
-                        .child(s)
-                })))
-            })
-    }
-
-    fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The composer, and the cards that stand over it (sign-in, permissions, set-up, scheduled
+    /// messages, running tasks, a command's card). `home_stage` places the two.
+    fn render_chat_bar(&self, cx: &mut Context<Self>) -> (Option<AnyElement>, AnyElement) {
         let draft = self.chat_input.read(cx).value().to_string();
         let canonical_draft = self.chat_input.read(cx).canonical_value();
         self.composer_x.ghost.note_shown(self.active_session_id.as_deref());
@@ -11336,43 +11324,63 @@ impl TeaCodeApp {
         let target_model = self.target_model_for_composer(&canonical_draft);
         let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
         let permission_cards = self.render_permission_cards(cx);
-        let auth_banner = self.render_auth_banner();
-        let schedule_tray = self.render_schedule_tray(cx);
-        let running_tasks = self.render_running_tasks(cx);
-        let command_card = self.render_command_card(cx);
+        let cards: Vec<AnyElement> = self
+            .render_auth_banner()
+            .into_iter()
+            .chain(permission_cards)
+            .chain(setup_card)
+            .chain(self.render_schedule_tray(cx))
+            .chain(self.render_running_tasks(cx))
+            // The slash command's card sits right over the composer; the pills stay above it.
+            .chain(self.render_command_card(cx))
+            .collect();
+        let above = (!cards.is_empty()).then(|| {
+            div().w_full().px(px(16.0)).pt(px(6.0)).pb(px(2.0)).flex().flex_col().items_center().gap(px(8.0)).children(cards).into_any_element()
+        });
+        let collapse = self.composer_collapse();
+        // On the home view it has no box: its words stand on the ground (home.rs).
+        let boxed = self.composer_box();
+        self.chat_input.update(cx, |input, _| input.boxed = boxed);
 
-        div()
+        let composer = div()
             .w_full()
-            .flex_shrink_0()
             .px(px(16.0))
             .pb(px(14.0))
             .pt(px(6.0))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.0))
-            .children(auth_banner)
-            .children(permission_cards)
-            .children(setup_card)
-            .children(schedule_tray)
-            .children(running_tasks)
-            // The slash command's card sits right over the composer; the pills stay above it.
-            .children(command_card)
             .child(
                 div()
                     .w_full()
                     .max_w(px(CHAT_MAX_W + 40.))
                     .min_w_0()
+                    .when_some(collapse, |d, h| d.min_h(px(h)))
+                    // On a click, not on the press: the button under it would move away.
+                    .when(self.home.on(), |d| {
+                        d.capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                            if ev.button == MouseButton::Left {
+                                this.home.to_top();
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .relative()
                     .p(px(8.0))
                     .rounded(px(12.0))
-                    .bg(colors::BG_ELEVATED())
+                    .bg(tint(colors::BG_ELEVATED(), boxed))
                     .border_1()
-                    .border_color(mix(colors::BORDER_STRONG(), tint(colors::ACCENT_LEAF(), 0.24), lit))
+                    .border_color({
+                        let edge = mix(colors::BORDER_STRONG(), tint(colors::ACCENT_LEAF(), 0.24), lit);
+                        tint(edge, edge.a * boxed)
+                    })
                     .shadow({
                         let mut sh = float_shadow();
                         if lit > 0.001 {
                             sh.push(leaf_glow(0.07 * lit, 36.0, 0.0));
+                        }
+                        for s in &mut sh {
+                            s.color.a *= boxed;
                         }
                         sh
                     })
@@ -11396,7 +11404,7 @@ impl TeaCodeApp {
                         .absolute()
                         .inset_0()
                     })
-                    .child(rim_light(0.07 + 0.05 * lit))
+                    .child(rim_light((0.07 + 0.05 * lit) * boxed))
                     .when(!draft_colors.is_empty(), |d| {
                         let chips: Vec<AnyElement> = draft_colors
                             .iter()
@@ -11733,6 +11741,9 @@ impl TeaCodeApp {
                         div()
                             .w_full()
                             .min_w_0()
+                            // Fills the box while it closes around an emptied draft.
+                            .flex_grow(1.0)
+                            .flex()
                             .child(self.chat_input.clone()),
                     )
                     .child(
@@ -11950,7 +11961,8 @@ impl TeaCodeApp {
                                     )
                             }),
                     ),
-            )
+            );
+        (above, composer.into_any_element())
     }
 
     fn render_cwd_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -12053,7 +12065,7 @@ impl TeaCodeApp {
                                     .child(entry.path.clone()),
                             ),
                     )
-                    .when(is_current, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
+                    .when(is_current, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_LEAF())))
                     .when(live && entry.is_recent, |d| {
                         d.child(
                             div()
@@ -12126,16 +12138,17 @@ impl TeaCodeApp {
                 .into_any_element()
         };
 
+        let float = self.composer_float(picker.anchor.x - px(6.), picker.anchor.y - px(6.), 390.0);
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
-                .anchor(Corner::BottomLeft)
+                .position(float.at)
+                .anchor(float.corner())
                 .snap_to_window_with_margin(px(8.))
                 .child(
                     div()
                         .id(if live { "cwd-picker" } else { "cwd-picker-closing" })
                         .relative()
-                        .top(px((1.0 - presence) * 6.0))
+                        .top(float.drift(presence))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
                         .w(px(420.))
@@ -12223,7 +12236,7 @@ impl TeaCodeApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_pfx}-picker-list")))
-                                .max_h(px(260.))
+                                .max_h(float.list_h(260.0, 130.0))
                                 .overflow_y_scroll()
                                 .scroll_area(format!("{id_pfx}-picker-list"))
                                 .py(px(4.))
@@ -12405,16 +12418,17 @@ impl TeaCodeApp {
             .collect();
 
         let query_label = format!("${}", picker.query);
+        let float = self.composer_float(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y), 296.0);
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y)))
-                .anchor(Corner::BottomLeft)
+                .position(float.at)
+                .anchor(float.corner())
                 .snap_to_window_with_margin(px(8.))
                 .child(
                     div()
                         .id(if live { "macro-picker" } else { "macro-picker-closing" })
                         .relative()
-                        .top(px((1.0 - presence) * 6.0))
+                        .top(float.drift(presence))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
                         .w(px(scale::PICKER_W))
@@ -12437,7 +12451,7 @@ impl TeaCodeApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_pfx}-picker-list")))
-                                .max_h(px(260.))
+                                .max_h(float.list_h(260.0, 36.0))
                                 .overflow_y_scroll()
                                 .scroll_area(format!("{id_pfx}-picker-list"))
                                 .py(px(4.))
@@ -12751,7 +12765,7 @@ impl TeaCodeApp {
                         }
                     })
                     .when_some(badge_level.filter(|_| !m.placeholder), |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
-                    .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
+                    .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_LEAF())))
                     .when(in_draft(m, entry.reasoning), |d| d.child(draft_check()))
                     .into_any_element(),
             );
@@ -12911,16 +12925,17 @@ impl TeaCodeApp {
             PickerMode::Edit { .. } | PickerMode::LicensingPref => None,
         };
 
+        let float = self.composer_float(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y), 380.0);
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y)))
-                .anchor(Corner::BottomLeft)
+                .position(float.at)
+                .anchor(float.corner())
                 .snap_to_window_with_margin(px(8.))
                 .child(
                     div()
                         .id(if live { "model-picker" } else { "model-picker-closing" })
                         .relative()
-                        .top(px((1.0 - presence) * 6.0))
+                        .top(float.drift(presence))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
                         .w(px(scale::PICKER_W))
@@ -12943,7 +12958,7 @@ impl TeaCodeApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_pfx}-model-picker-list")))
-                                .max_h(px(300.))
+                                .max_h(float.list_h(300.0, 80.0))
                                 .overflow_y_scroll()
                                 .scroll_area(format!("{id_pfx}-model-picker-list"))
                                 .py(px(4.))
@@ -13549,6 +13564,25 @@ impl TeaCodeApp {
                                         .child(dim_label),
                                 )
                             })
+                            .when_some(lb.session.clone(), |d, (id, title)| {
+                                d.child(
+                                    div()
+                                        .id("lb-session")
+                                        .max_w(px(260.0))
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(colors::TEXT_SECONDARY())
+                                        .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                        .tooltip(tooltip("Open its session", None))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.lightbox = None;
+                                            this.select_session(id.clone(), cx);
+                                            cx.notify();
+                                        }))
+                                        .child(if title.is_empty() { "Open its session".to_string() } else { title }),
+                                )
+                            })
                             .child(div().w(px(1.0)).h(px(16.0)).bg(colors::BORDER_SUBTLE()))
                             .child(
                                 toolbar_button("lb-zoom-out", "−")
@@ -13685,7 +13719,8 @@ impl TeaCodeApp {
                     // After the list, so it sees each wheel event before it.
                     .child(crate::scroll::hook(self.chat_scroll.clone(), &self.chat_smooth)),
             )
-            .child(chat_bottom_fade())
+            // It is the page's own black: not before the home view's scene has gone.
+            .child(div().absolute().inset_0().opacity(1.0 - self.home.light()).child(chat_bottom_fade()))
             .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
             .children(find_bar)
             .when(!at_bottom, |d| {
@@ -13729,6 +13764,7 @@ impl TeaCodeApp {
             session: self.active_session_id.clone().unwrap_or_default(),
             subagent: self.active_subagent_id().map(str::to_string),
             details_rev: self.details_rev,
+            sending: self.home.sending_in(self.active_session_id.as_deref()),
             streaming,
             streaming_ids: self.active_streaming_sections().iter().map(|s| s.0.clone()).collect(),
             thinking: streaming && !self.active_thinking_text().trim().is_empty(),
@@ -13772,7 +13808,8 @@ impl TeaCodeApp {
         // a tool call keeps its bar on hover, as a reply followed by one did.
         let latest_ix = rows
             .iter()
-            .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(..)))
+            // One still on its way to the daemon has nothing to act on yet.
+            .rposition(|r| matches!(r, ConvRow::User(m) if m.id != home::ON_ITS_WAY) || matches!(r, ConvRow::Section(..)))
             .filter(|&ix| {
                 rows[ix + 1..]
                     .iter()
@@ -13846,6 +13883,8 @@ impl TeaCodeApp {
         let streaming_sections = self.active_streaming_sections();
         let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
 
+        // The first prompt shows as it is sent (home.rs).
+        let on_its_way = if active_sub.is_none() && user_messages.is_empty() { self.home_echo() } else { None };
         let session_cwd = detail.and_then(|d| d.folder());
         let tool_ids: std::collections::HashSet<&str> = tools.iter().map(|t| t.id.as_str()).collect();
         let mut children_by_parent: HashMap<String, Vec<ToolRunInfo>> = HashMap::new();
@@ -13866,7 +13905,7 @@ impl TeaCodeApp {
         );
 
         let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len() + turns.len() + 1);
-        timeline.extend(user_messages.iter().cloned().map(TimelineItem::User));
+        timeline.extend(user_messages.iter().cloned().chain(on_its_way).map(TimelineItem::User));
         timeline.extend(sections.iter().cloned().map(TimelineItem::Section));
         timeline.extend(arranged_tools.into_iter().map(TimelineItem::Tool));
         for turn in turns {
@@ -14053,7 +14092,8 @@ impl TeaCodeApp {
                     )
                     .into_any_element()
             }
-            ConvRow::Empty => self.render_empty_state(cx).into_any_element(),
+            // A session still loading, or a subagent with nothing to show; a new session has the home view.
+            ConvRow::Empty => div().into_any_element(),
             ConvRow::Images(images) => {
                 let images: Vec<(&ToolRunInfo, PathBuf)> = images.iter().map(|(t, p)| (t, p.clone())).collect();
                 let el = self.render_image_row(&images, cx);
@@ -14258,7 +14298,7 @@ impl TeaCodeApp {
                                         .text_size(px(12.5))
                                         .text_color(colors::BG_VOID())
                                         .when(live, |d| {
-                                            d.hover(|s| s.bg(gpui::rgb(0xef4444)))
+                                            d.hover(|s| s.bg(mix(colors::ACCENT_RED(), colors::TEXT_PRIMARY(), 0.14)))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                                     this.delete_session(id.clone(), cx);
@@ -14481,6 +14521,7 @@ impl Render for TeaCodeApp {
         self.process_pending_browser_commands(window, cx);
         self.settle_drag_state(cx);
         self.reconcile_tiles();
+        self.sync_home(window, cx);
         self.sync_doc_focus(window, cx);
         self.sync_browser_visibility(cx);
 
@@ -14507,6 +14548,7 @@ impl Render for TeaCodeApp {
         let command_picker = self.render_command_picker(cx);
         let model_profile = self.render_model_profile(window, cx);
         let context_card = self.render_context_card(cx);
+        let usage_panel = self.render_usage_panel(cx);
         let closing_schedule_popover = self.render_closing_schedule_popover(cx);
         let schedule_popover = self.render_schedule_popover(cx);
         let closing_cwd_picker = self.render_closing_cwd_picker(cx);
@@ -14591,6 +14633,7 @@ impl Render for TeaCodeApp {
             .flex_col()
             .child(views.grid.cached(StyleRefinement::default().absolute().size_full()))
             .child(views.glow.cached(StyleRefinement::default().absolute().size_full()))
+            .children(self.render_scene())
             .child(drag_tracker(self.selection.clone(), Some(self.chat_scroll.clone())))
             .child(title_bar)
             .child(
@@ -14664,6 +14707,7 @@ impl Render for TeaCodeApp {
             .children(command_picker)
             .children(model_profile)
             .children(context_card)
+            .children(usage_panel)
             .children(closing_schedule_popover)
             .children(schedule_popover)
             .children(closing_cwd_picker)
@@ -14964,7 +15008,7 @@ fn flatten_inlines(
                 style(items, r, Some(SpanStyle {
                     mono: true,
                     background: Some(colors::BG_ACTIVE().into()),
-                    color: Some(rgb_hsla(0xe4e4e7)),
+                    color: Some(colors::TEXT_CODE().into()),
                     weight,
                     ..Default::default()
                 }));

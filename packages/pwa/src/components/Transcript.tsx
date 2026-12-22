@@ -659,6 +659,7 @@ export function buildTimeline(
 
 export function Transcript({
   sessionId,
+  home = false,
   messages,
   sections,
   tools,
@@ -666,6 +667,8 @@ export function Transcript({
   turns = [],
 }: {
   sessionId: string;
+  /** A new session: its greeting stands in for the empty state. */
+  home?: boolean;
   messages: UserMessage[];
   sections: ChatSection[];
   tools: ToolRunInfo[];
@@ -746,6 +749,8 @@ export function Transcript({
   };
 
   if (items.length === 0 && !active) {
+    // A new session has its own greeting (HomeScene.tsx).
+    if (home) return null;
     return (
       <div class="transcript-empty">
         <Icon name="teacup-fill" class="empty-mark" />

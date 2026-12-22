@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
-import type { ModelInfo, PermissionOption, ReasoningLevel, ToolReview, UsageLimit } from "@teacode/protocol";
+import { UsageResetOutcomeSchema, type ModelInfo, type PermissionOption, type ReasoningLevel, type ToolReview, type UsageLimit, type UsageResetOutcome } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { codexImportedServerNames } from "../../mcp/mcp-config.ts";
+import { codexTokens, CodexTurnUsage, NO_TOKENS, type CodexTokens } from "./codex-usage.ts";
 import { inlineImagesNote, latestUserImages, prepareImageFile } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
 import type { CanonicalMessage, ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "../types.ts";
@@ -182,7 +183,7 @@ interface CodexTurn {
   cwd: string;
   cards: Map<string, CodexCard>;
   limits: UsageLimit[];
-  usage?: { input: number; cached: number; output: number };
+  usage: CodexTurnUsage;
   /** `last.totalTokens`: the context's size (Orca: "measures context, including after compaction"). */
   contextTokens?: number;
   contextWindow?: number;
@@ -301,6 +302,8 @@ class CodexServer {
   generation = 0;
   version?: string;
   readonly turns = new Map<string, CodexTurn>();
+  /** Each thread's total usage as last heard, which its next turn starts from. */
+  readonly threadTotals = new Map<string, CodexTokens>();
   lastLimits: UsageLimit[] = [];
 
   constructor(
@@ -433,6 +436,11 @@ class CodexServer {
     }
     const threadId = typeof params.threadId === "string" ? params.threadId : "";
     const turn = this.turns.get(threadId);
+    if (method === "thread/tokenUsage/updated") {
+      // Also between turns: a resumed thread says where it left off.
+      const total = codexTokens((params.tokenUsage as { total?: unknown } | undefined)?.total);
+      if (total) this.threadTotals.set(threadId, total);
+    }
     if (!turn) return;
 
     switch (method) {
@@ -530,17 +538,14 @@ class CodexServer {
         this.compacted(turn);
         break;
       case "thread/tokenUsage/updated": {
-        const tu = params.tokenUsage as { last?: Record<string, number>; modelContextWindow?: number } | undefined;
+        const tu = params.tokenUsage as { last?: Record<string, number>; total?: Record<string, number>; modelContextWindow?: number } | undefined;
         const usage = tu?.last;
         if (typeof usage?.totalTokens === "number" && usage.totalTokens > 0) turn.contextTokens = usage.totalTokens;
         if (typeof tu?.modelContextWindow === "number" && tu.modelContextWindow > 0) turn.contextWindow = tu.modelContextWindow;
-        if (usage) {
-          turn.usage = {
-            input: (usage.inputTokens ?? 0) - (usage.cachedInputTokens ?? 0),
-            cached: usage.cachedInputTokens ?? 0,
-            output: (usage.outputTokens ?? 0) + (usage.reasoningOutputTokens ?? 0),
-          };
-        }
+        const total = codexTokens(tu?.total);
+        // An earlier turn's figures, after a resume: where this one starts.
+        const earlier = typeof params.turnId === "string" && params.turnId !== turn.turnId;
+        if (tu && !(earlier && total && turn.usage.startFrom(total))) turn.usage.add(tu);
         break;
       }
       case "error": {
@@ -581,16 +586,18 @@ class CodexServer {
         this.emitCard(turn, id, card);
       }
     }
-    const u = turn.usage ?? { input: 0, cached: 0, output: 0 };
-    const totalIn = u.input + u.cached;
+    const u = turn.usage.spent;
+    const totalIn = u ? u.input + u.cached + u.written : 0;
     turn.queue.push({
       type: "usage",
       cacheStats: {
-        inputTokens: u.input,
-        outputTokens: u.output,
-        cacheReadTokens: u.cached,
-        cacheWriteTokens: 0,
-        cacheHitRate: totalIn > 0 ? u.cached / totalIn : 0,
+        inputTokens: u?.input ?? 0,
+        outputTokens: u?.output ?? 0,
+        cacheReadTokens: u?.cached ?? 0,
+        cacheWriteTokens: u?.written ?? 0,
+        cacheHitRate: u && totalIn > 0 ? u.cached / totalIn : 0,
+        ...(u?.reasoning ? { reasoningTokens: u.reasoning } : {}),
+        ...(u ? { wholeTurn: true } : {}),
       },
       usageLimits: turn.limits.length > 0 ? turn.limits : this.lastLimits.length > 0 ? this.lastLimits : undefined,
       contextTokens: turn.contextTokens,
@@ -705,6 +712,17 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
 
   getUsageLimits(): UsageLimit[] {
     return this.server ? [...this.server.lastLimits] : [];
+  }
+
+  /** The account's limits, credits and usage resets. */
+  readUsage(): Promise<Record<string, unknown>> {
+    return this.srv.request("account/rateLimits/read", {}, 20_000);
+  }
+
+  /** Spends a usage reset; the same key never spends two. */
+  async consumeUsageReset(idempotencyKey: string, creditId?: string): Promise<UsageResetOutcome> {
+    const res = await this.srv.request("account/rateLimitResetCredit/consume", { idempotencyKey, ...(creditId ? { creditId } : {}) }, 45_000);
+    return UsageResetOutcomeSchema.parse(res.outcome);
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
@@ -1003,6 +1021,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
       cwd: resolveCwd(req.cwd),
       cards: new Map(),
       limits: [],
+      usage: new CodexTurnUsage(server.threadTotals.get(threadId) ?? (fresh ? NO_TOKENS : undefined)),
       errored: false,
     };
     server.turns.set(threadId, turn);
@@ -1120,6 +1139,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         cwd: resolveCwd(req.cwd),
         cards: new Map(),
         limits: [],
+        usage: new CodexTurnUsage(server.threadTotals.get(threadId)),
         errored: false,
         compacting: true,
       };

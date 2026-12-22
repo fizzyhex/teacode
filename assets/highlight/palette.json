@@ -1,6 +1,7 @@
 {
   "//": [
-    "Syntax colours for code in the desktop app and the phone app: the one place they are set.",
+    "Syntax highlighting in the desktop app and the phone app: the kinds, and the phone's colours.",
+    "The desktop's are in crates/teacode-ui/src/palette.rs; packages/pwa/test/palette.test.ts keeps them the same.",
     "Both highlight with Tree-sitter and the queries in queries/<lang>.scm. A query names each",
     "token with a capture (@keyword.function, @string.special, ...). Of the names in `captures`",
     "whose dot-separated parts all appear in the capture's, the one with the most parts gives",
@@ -9,20 +10,20 @@
     "Desktop: crates/teacode-ui/src/highlight.rs. Phone: packages/pwa/src/lib/highlight.ts",
     "(kind names) and packages/pwa/build.ts (writes the .hl-<kind> CSS from this file)."
   ],
-  "default": "#d4d4d8",
+  "default": "#ddd4c5",
   "kinds": {
-    "comment": "#63636e",
-    "keyword": "#c084fc",
-    "string": "#34d399",
-    "number": "#fbbf24",
-    "function": "#60a5fa",
-    "type": "#38bdf8",
-    "property": "#a78bfa",
-    "punct": "#9ca3af",
-    "tag": "#f87171",
-    "heading": "#60a5fa",
-    "added": "#34d399",
-    "removed": "#f87171"
+    "comment": "#857b70",
+    "keyword": "#dc96cf",
+    "string": "#9dcb85",
+    "number": "#ecbc5e",
+    "function": "#78bbec",
+    "type": "#6fd0c2",
+    "property": "#b3aff7",
+    "punct": "#a0978b",
+    "tag": "#f07f6f",
+    "heading": "#78bbec",
+    "added": "#9dcb85",
+    "removed": "#f07f6f"
   },
   "captures": {
     "attribute": "property",

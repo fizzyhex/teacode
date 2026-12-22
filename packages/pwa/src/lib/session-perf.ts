@@ -1,7 +1,7 @@
 // The model profile's Performance section: one model's turns in the open
 // session, folded into a few figures and a speed series. Mirrors
 // crates/teacode-ui/src/app/session_perf.rs (keep the two in step).
-import type { ContextUsage, TurnInfo, UsageLimit } from "./protocol.ts";
+import type { ContextUsage, TurnInfo, TurnPerf, UsageLimit } from "./protocol.ts";
 
 export interface PerfSummary {
   turns: number;
@@ -11,6 +11,8 @@ export interface PerfSummary {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Some turns' tokens weren't fully recorded, so the counts are "at least". */
+  tokensPartial: boolean;
   /** Decode tok/s per turn, oldest first; null where a turn has no figure. */
   series: Array<number | null>;
   current?: number;
@@ -29,6 +31,12 @@ export interface PerfSummary {
   costUsd?: number;
 }
 
+/**
+ * Codex turns from before whole turns were counted recorded only their last
+ * call, so their tokens, and speeds worked out from them, say nothing.
+ */
+const undercounted = (key: string, p: TurnPerf) => key.split("/")[0]!.split(":").at(-1) === "codex" && !p.wholeTurn;
+
 /** The summary for `provider/model`'s main-session turns; null when it has none. */
 export function sessionPerf(turns: readonly TurnInfo[], key: string): PerfSummary | null {
   const mine = turns.filter((t) => !t.subagentId && t.model === key && t.finishedAt);
@@ -41,6 +49,7 @@ export function sessionPerf(turns: readonly TurnInfo[], key: string): PerfSummar
     outputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
+    tokensPartial: false,
     series: [],
     serverReported: false,
   };
@@ -54,21 +63,26 @@ export function sessionPerf(turns: readonly TurnInfo[], key: string): PerfSummar
   let speeds = 0;
   for (const t of mine) {
     const p = t.perf;
+    const skip = p !== undefined && undercounted(key, p);
     if (t.error) s.failedTurns++;
     if (t.durationMs !== undefined && t.durationMs > 0) durations.push(t.durationMs);
-    s.series.push(p?.decodeTps !== undefined && p.decodeTps > 0 ? p.decodeTps : null);
+    const tps = !skip && p?.decodeTps !== undefined && p.decodeTps > 0 ? p.decodeTps : null;
+    s.series.push(tps);
     if (!p) continue;
     s.toolCalls += p.toolCalls;
-    s.inputTokens += p.inputTokens;
-    s.outputTokens += p.outputTokens;
-    s.cacheReadTokens += p.cacheReadTokens;
-    s.cacheWriteTokens += p.cacheWriteTokens;
-    if (p.decodeTps !== undefined && p.decodeTps > 0) {
+    if (skip) s.tokensPartial = true;
+    else {
+      s.inputTokens += p.inputTokens;
+      s.outputTokens += p.outputTokens;
+      s.cacheReadTokens += p.cacheReadTokens;
+      s.cacheWriteTokens += p.cacheWriteTokens;
+    }
+    if (tps !== null) {
       speeds++;
       if (p.decodeSource === "server") server++;
     }
     if (p.ttftMs !== undefined) ttfts.push(p.ttftMs);
-    if (p.prefillTps !== undefined && p.prefillTps > 0) prefills.push(p.prefillTps);
+    if (!skip && p.prefillTps !== undefined && p.prefillTps > 0) prefills.push(p.prefillTps);
     if (p.draftTokens) {
       draft += p.draftTokens;
       accepted += p.draftAccepted ?? 0;
