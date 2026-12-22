@@ -128,6 +128,7 @@ export async function toWireRequest(req: StreamRequest, peerProvider: string): P
     reasoning: req.reasoning,
     sessionKey: req.sessionKey,
     role: req.role,
+    ...(req.adapters ? { adapters: req.adapters } : {}),
   };
 }
 

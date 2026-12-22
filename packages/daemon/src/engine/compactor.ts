@@ -14,13 +14,14 @@
  *    start a fresh native session at their next turn (resetNativeAfterClear),
  *    which leaves room to undo the clear until then.
  */
-import type { CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import type { AdapterScales, CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
 import type { SessionLogEntry, SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk, ThinkingReplay } from "../models/types.ts";
 import { activeContext, compactionInfoOf, isClearEntry, latestBoundaryIndex } from "../context/active-context.ts";
 import { autoCompactPolicy } from "../context/auto-compact.ts";
 import { activeEntries, estimateEntryTokens, planCompaction, summarizeEntries } from "../context/compaction.ts";
+import { sessionAdapters } from "./adapters.ts";
 import { computeContextUsage, measuredOverEstimate } from "../context/context-usage.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 
@@ -138,6 +139,12 @@ export class SessionCompactor {
     return model ? (this.deps.registry.resendsThinking?.(model) ?? true) : true;
   }
 
+  /** The session's strengths for this model's adapters, so a summary is written by the model as it answers. */
+  private async adaptersOf(sessionId: string, model: ModelInfo | null): Promise<AdapterScales | undefined> {
+    if (!model?.adapters?.length) return undefined;
+    return sessionAdapters((await this.deps.store.loadMeta(sessionId).catch(() => null))?.adapters, model);
+  }
+
   /** The model sits on a `/v1` endpoint teacode sizes replies for (not Ollama, not a cloud model). */
   private servedOverV1(model: ModelInfo | null): boolean {
     return Boolean(model && this.deps.registry.openAICompat?.sizesReplies(model.provider));
@@ -224,7 +231,7 @@ export class SessionCompactor {
 
     // Only kept results to shorten: the summary stays as it is.
     const summary =
-      foldsNothing && prevSummary ? prevSummary.summary : await summarizeEntries(toCompact, model, this.deps.registry, instructions);
+      foldsNothing && prevSummary ? prevSummary.summary : await summarizeEntries(toCompact, model, this.deps.registry, instructions, await this.adaptersOf(sessionId, model));
     const last = toCompact[toCompact.length - 1];
     // A summary folded into the next one still points past everything it covered.
     const upTo = !last

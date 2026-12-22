@@ -309,6 +309,9 @@ export function autostartDetector(deps: {
       const endpoints = deps.endpoints();
       for (const e of endpoints) {
         if (!e.autostart) continue;
+        // Of the servers that can't run side by side one starts at sign-in; teacode starts the others when they're used.
+        const beside = e.launch?.shares ? endpoints.filter((o) => o.id !== e.id && o.autostart && o.launch?.shares === e.launch!.shares) : [];
+        if ((await Promise.all(beside.map((o) => AUTOSTART_KINDS[o.autostart!.kind].enabled(o.autostart!.name, host)))).includes(true)) continue;
         const tip = await check({ id: e.id, label: e.name, baseUrl: e.baseUrl, apiKey: e.apiKey }, e.autostart);
         if (tip) tips.push(tip);
       }

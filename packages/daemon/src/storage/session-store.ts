@@ -18,6 +18,7 @@ import type {
   ReasoningLevel,
   SectionAuthor,
   SignedThinking,
+  SessionAdapters,
   SessionDetail,
   SessionSummary,
   SubagentDetail,
@@ -324,6 +325,8 @@ export interface SessionMeta {
   lastCacheStats?: CacheStats;
   /** This session's approval mode, over the agent's and the default (owner only; see approvals/). */
   approvalMode?: ApprovalMode;
+  /** The model adapters turned on in this session (`session.setAdapters`). Unset: all off. */
+  adapters?: SessionAdapters;
   /** This session's reviewer for Auto review, over the agent's and the default. */
   reviewer?: ReviewerConfig;
   /**
@@ -874,6 +877,8 @@ export class SessionStore {
   /** The latest rename's revision per session (this run), see `SessionMeta.titleRev`. */
   /** The latest rename per session, so a save of an older copy keeps it. */
   private readonly titleRevs = new Map<string, { rev: number; title: string; userTitle: boolean }>();
+  /** What each session's adapters were last set to, for saves of a copy loaded before (see setAdapters). */
+  private readonly adapterChoices = new Map<string, { adapters: SessionAdapters | undefined }>();
   /** Each session's meta writes, chained so they land in the order they were issued. */
   private readonly metaWrites = new Map<string, Promise<void>>();
   /**
@@ -916,7 +921,20 @@ export class SessionStore {
     return meta;
   }
 
+  /** Sets the session's adapters. A turn under way holds an older copy of the meta; its saves keep these. */
+  async setAdapters(sessionId: string, change: (now: SessionAdapters | undefined) => SessionAdapters | undefined): Promise<SessionMeta | null> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return null;
+    const latest = this.adapterChoices.get(sessionId);
+    this.adapterChoices.set(sessionId, { adapters: change(latest ? latest.adapters : meta.adapters) });
+    await this.saveMeta(meta);
+    return meta;
+  }
+
   async saveMeta(meta: SessionMeta): Promise<void> {
+    const choice = this.adapterChoices.get(meta.id);
+    if (choice?.adapters) meta.adapters = choice.adapters;
+    else if (choice) delete meta.adapters;
     const latest = this.titleRevs.get(meta.id);
     if (latest && (meta.titleRev ?? 0) < latest.rev) {
       // A rename landed after this copy was loaded: keep its title.
@@ -968,6 +986,7 @@ export class SessionStore {
 
   async deleteSession(sessionId: string): Promise<void> {
     this.titleRevs.delete(sessionId);
+    this.adapterChoices.delete(sessionId);
     this.sandboxFlags.delete(sessionId);
     await rm(getSessionChatDir(this.paths, sessionId), { recursive: true, force: true });
     await rm(getSessionTmpDir(this.paths, sessionId), { recursive: true, force: true });
@@ -1023,6 +1042,7 @@ export class SessionStore {
       // The session's own override; the engine replaces it with the mode that applies.
       ...(meta.approvalMode ? { approvalMode: meta.approvalMode } : {}),
       ...(meta.sandbox?.enabled ? { sandboxed: true } : {}),
+      ...(meta.adapters ? { adapters: meta.adapters } : {}),
     };
   }
 

@@ -24,9 +24,10 @@ import { canRunSandboxed, sandboxModelRefusal } from "../sandbox/models.ts";
 import { isTestRun } from "../vendor-guard.ts";
 import { buildSyntheticLicensingModels } from "./licensing.ts";
 import { PermissionBroker } from "./native/permissions.ts";
-import { OpenAICompatDiscovery } from "./openai-compat.ts";
+import { OpenAICompatDiscovery, type RememberedModels } from "./openai-compat.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
+import { ServerLauncher, type RunningTurn } from "./server-launcher.ts";
 import type { ModelProviderAdapter, SteerRequest, SteerResult, StreamChunk, StreamRequest, ThinkingReplay, VendorEvent } from "./types.ts";
 
 export interface ModelRegistryOptions {
@@ -93,6 +94,9 @@ export class ModelRegistry {
   private readonly customAdapters: Map<string, ModelProviderAdapter>;
   private readonly enableAgyProbe: boolean;
   readonly openAICompat: OpenAICompatDiscovery | null;
+  /** Starts and stops the owner's servers that have a `launch` in settings.json. */
+  readonly launcher: ServerLauncher;
+  private turnsNow: () => readonly RunningTurn[] = () => [];
   readonly permissions: PermissionBroker;
   readonly providers: ProviderManager | null;
   private readonly listeners = new Set<(event: DaemonEvent) => void>();
@@ -136,6 +140,14 @@ export class ModelRegistry {
     // Requests to the `/v1` servers it found are sized by teacode, not pi-ai's 4,096-token margin.
     const compat = this.openAICompat;
     if (compat) this.piAdapter.setReplySizing((m) => compat.sizesReplies(m.provider));
+    if (compat) this.piAdapter.setAdapterScaling((m, scales) => compat.loraFor(m.provider, m.id, scales));
+    this.launcher = new ServerLauncher({
+      endpoints: () => compat?.currentEndpoints() ?? [],
+      turns: () => this.turnsNow(),
+      onState: () => this.applyServerStates(),
+      onServers: (ids) => this.refreshOpenAICompat(ids),
+    });
+    compat?.setServerStates((id) => this.launcher.state(id));
     // Ollama chose a model's window (or another one): the row, and so the budget, follows.
     this.openAICompat?.onContextChange((change) => this.applyLearnedContext(change));
     this.permissions = new PermissionBroker();
@@ -456,6 +468,45 @@ export class ModelRegistry {
     this.emit({ type: "models.updated", models: this.all });
   }
 
+  /** The turns running now, so no server is stopped under one (see server-launcher.ts). */
+  setRunningTurns(turns: () => readonly RunningTurn[]): void {
+    this.turnsNow = turns;
+  }
+
+  /** Where the models of the servers teacode starts itself are remembered while they are down. */
+  setServerMemory(memory: RememberedModels): void {
+    this.openAICompat?.setMemory(memory);
+  }
+
+  /** A server teacode starts is starting, waiting or stopped: its rows say so. */
+  private applyServerStates(): void {
+    const compat = this.openAICompat;
+    if (!compat) return;
+    let changed = false;
+    this.concrete = this.concrete.map((m) => {
+      if (!this.launcher.manages(m.provider)) return m;
+      const next = compat.decorate(m);
+      // Not up yet, or on its way down, whatever the last probe saw.
+      const state = this.launcher.state(m.provider) ?? next.serverState;
+      if (state === m.serverState) return m;
+      changed = true;
+      const { serverState: _old, ...rest } = m;
+      return state ? { ...rest, serverState: state } : rest;
+    });
+    if (!changed) return;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /**
+   * Before a step of teacode's own loop: the model's server is up, started if it wasn't (which
+   * may first wait for turns on a model it can't run beside). Throws when it can't be.
+   */
+  async ready(model: ModelInfo, sessionId: string, signal?: AbortSignal): Promise<void> {
+    if (!this.launcher.manages(model.provider)) return;
+    (await this.launcher.acquire(model.provider, { sessionId, signal })).release();
+  }
+
   /** The background re-probe of endpoints that didn't answer (see scheduleOpenAICompatRetry). */
   private compatRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private compatRetryAt: number | null = null;
@@ -745,7 +796,8 @@ export class ModelRegistry {
     if (custom) return custom.sideCall ? custom.sideCall(clean) : custom.stream(clean);
     const reason = this.unavailableReason(clean.model);
     if (reason) return singleError(reason);
-    if (clean.model.transport === "pi-ai") return this.piAdapter.stream(clean);
+    // Someone asked for this answer: its model's server starts for it.
+    if (clean.model.transport === "pi-ai") return this.onServer(clean, true);
     if (isNativeAgentTransport(clean.model.transport)) {
       const adapter = this.providers?.adapterFor(clean.model.transport);
       if (!adapter) return singleError(`${clean.model.displayName} is not available.`);
@@ -762,7 +814,32 @@ export class ModelRegistry {
       const adapter = this.providers?.adapterFor(req.model.transport);
       return adapter ? adapter.stream(req) : singleError(`${req.model.displayName} is not available.`);
     }
-    return this.piAdapter.stream(req);
+    return this.onServer(req);
+  }
+
+  /** The pi-ai loop's call, holding the model's server up while it runs where teacode starts it. */
+  private onServer(req: StreamRequest, wake = req.wake ?? req.sessionId !== undefined): AsyncIterable<StreamChunk> {
+    if (!this.launcher.manages(req.model.provider)) return this.piAdapter.stream(req);
+    const { launcher, piAdapter } = this;
+    return (async function* () {
+      let lease;
+      try {
+        lease = await launcher.acquire(req.model.provider, {
+          sessionId: req.sessionId,
+          wake: wake !== false,
+          remote: wake === "remote",
+          signal: req.signal,
+        });
+      } catch (err) {
+        yield { type: "error" as const, message: err instanceof Error ? err.message : String(err) };
+        return;
+      }
+      try {
+        yield* piAdapter.stream(req);
+      } finally {
+        lease.release();
+      }
+    })();
   }
 
   private steerAdapter(model: ModelInfo): ModelProviderAdapter | null | undefined {

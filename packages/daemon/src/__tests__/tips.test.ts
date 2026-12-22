@@ -375,6 +375,24 @@ describe("tips: autostart detector", () => {
     ]);
   });
 
+  test("of two servers that share the GPU, only one is offered a start at sign-in", async () => {
+    const launch = { start: ["start"], stop: ["stop"], shares: "gpu" };
+    const detect = (other: string) =>
+      endpointsOnly({
+        endpoints: () => [
+          { id: "one", name: "One", baseUrl: "http://127.0.0.1:9000/v1", autostart: { kind: "run-key", name: "one" }, launch },
+          { id: "two", name: "Two", baseUrl: "http://127.0.0.1:9001/v1", autostart: { kind: "run-key", name: "two" }, launch },
+        ],
+        reachable: async (s) => s.id === "one",
+        ...regExec({ run: [["one", "C:\\one.exe"], ["two", "C:\\two.exe"]], approved: { one: OFF, two: other } }),
+        exists: () => true,
+        env: { APPDATA },
+        platform: "win32",
+      }).detect();
+    expect((await detect(OFF)).map((t) => t.key)).toEqual(["autostart:one"]);
+    expect(await detect(ON)).toEqual([]);
+  });
+
   test("settings.json keeps an endpoint's autostart across edits that don't mention it", () => {
     writeSettings(root, { endpoints: [strata] });
     expect(readSettings(root).endpoints[0]!.autostart).toEqual(strata.autostart);

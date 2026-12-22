@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // Subpath, not the root: the root's `export *` skips this module's init in `bun build --compile`.
 import { parseStreamingJson } from "@earendil-works/pi-ai/utils/json-parse";
 import type {
+  AdapterScales,
   AgentRole,
   Author,
   BrowserTabInfo,
@@ -83,6 +84,7 @@ import { OpenverseClient } from "../magic-images/openverse.ts";
 import { hasMagicImageSyntax, magicImagesFailureNote, resolveMagicImages } from "../magic-images/resolver.ts";
 import { detectWebSearchAvailability } from "../dependencies/dependencies.ts";
 import { locateAgentBrowser } from "../browser/agent-browser.ts";
+import { sessionAdapters, withAdapters } from "./adapters.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
 import {
@@ -543,6 +545,12 @@ export class SessionEngine {
     );
     this.registry = opts.registry ?? new ModelRegistry();
     // Provider install progress, model-catalog changes and approval prompts.
+    this.registry.setRunningTurns(() =>
+      [...this.activeTurns.keys()].flatMap((key) => {
+        const provider = this.activeModels.get(key)?.model.provider;
+        return provider ? [{ sessionId: key.split(":")[0]!, provider }] : [];
+      }),
+    );
     this.registry.onEvent((event) => {
       this.emit(event);
       // Usage limits may have changed: a usageReset time may be known now.
@@ -2553,6 +2561,18 @@ export class SessionEngine {
     return summary;
   }
 
+  /** How strongly `model`'s adapters apply in the session, from its next model call on (`session.setAdapters`). */
+  async setSessionAdapters(sessionId: string, model: { provider: string; id: string }, scales: AdapterScales): Promise<SessionSummary> {
+    const info = this.registry.list().find((m) => m.provider === model.provider && m.id === model.id);
+    if (!info) throw new Error(`Model ${model.provider}/${model.id} isn't available`);
+    if (!info.adapters?.length) throw new Error(`${info.displayName} has no adapters`);
+    const meta = await this.store.setAdapters(sessionId, (now) => withAdapters(now, info, scales));
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0), this.isBusy(sessionId));
+    this.emit({ type: "session.updated", session: summary });
+    return summary;
+  }
+
   /**
    * A new session's default folder, made now: `<sessionsRoot>/<date>-<words of the
    * first message>-<id>` (just `<id>` without words), set as the session's cwd. No-op
@@ -4491,6 +4511,9 @@ export class SessionEngine {
         if (!nativeAgent) {
           // A model whose window the server chooses (Ollama without num_ctx): the one it runs with now.
           resolved = { ...resolved, model: await this.registry.withRuntimeContext(resolved.model, abortController.signal) };
+          // A model whose server teacode starts itself: up before anything is asked of it.
+          await this.registry.ready(resolved.model, sessionId, abortController.signal);
+          if (abortController.signal.aborted) break;
         }
         if (!opts.subagentId && !nativeAgent) {
           await this.compactor.autoCompact(sessionId, resolved.model);
@@ -4565,6 +4588,7 @@ export class SessionEngine {
         let stepStopReason: string | undefined;
         const statsBefore = lastCacheStats;
         perfMeter.beginStep();
+        const adapters = sessionAdapters(freshMeta.adapters, resolved.model);
         const stream = this.registry.stream({
           sessionKey: turnKey,
           sessionId,
@@ -4576,6 +4600,7 @@ export class SessionEngine {
           messages,
           tools,
           reasoning: resolved.reasoning,
+          ...(adapters ? { adapters } : {}),
           cwd: freshMeta.cwd,
           surface,
           ...(prose !== undefined ? { prose } : {}),

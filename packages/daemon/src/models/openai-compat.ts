@@ -8,7 +8,7 @@ import {
   type Provider,
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import type { ModelInfo, OpenAICompatEndpoint, ReasoningLevel } from "@teacode/protocol";
+import type { AdapterScales, ModelAdapter, ModelInfo, ModelServerState, OpenAICompatEndpoint, ReasoningLevel } from "@teacode/protocol";
 import { OLLAMA_CHAT_API, ollamaChatApi, ollamaRootUrl, type OllamaThinkMap } from "./ollama-chat.ts";
 import { localOutputLimit, maxTokensFor } from "./reply-sizing.ts";
 import {
@@ -48,6 +48,10 @@ export interface OpenAICompatSource {
   /** Ends in `/v1`. */
   baseUrl: string;
   apiKey?: string;
+  /** The efforts the owner says its models take, the default first (settings.json `reasoningEfforts`). */
+  reasoningEfforts?: string[];
+  /** teacode starts it when needed (settings.json `launch`): its models stay listed while it is down. */
+  launchable?: boolean;
 }
 
 /** Default ports of the usual local servers, probed on 127.0.0.1. */
@@ -101,6 +105,8 @@ export function endpointSources(endpoints: readonly OpenAICompatEndpoint[]): Ope
     kind: "custom" as const,
     baseUrl: normalizeBaseUrl(e.baseUrl),
     apiKey: e.apiKey || undefined,
+    ...(e.reasoningEfforts?.length ? { reasoningEfforts: e.reasoningEfforts } : {}),
+    ...(e.launch ? { launchable: true } : {}),
   }));
 }
 
@@ -118,6 +124,22 @@ export function displayNameForModelId(id: string): string {
   let base = path.slice(path.lastIndexOf("/") + 1) || path;
   base = base.replace(/[-_.]gguf$/i, "");
   return tag && tag !== "latest" ? `${base}:${tag}` : base;
+}
+
+/** One entry of `GET /lora-adapters` (llama.cpp's llama-server, NInfer). */
+export interface LoadedAdapter extends ModelAdapter {
+  id: number;
+}
+
+/**
+ * What an adapter file is called and shown as: its name without folder and extension, and for
+ * people only what follows the base model's name and size, where it has them
+ * ("Muse-Glimmer-1.5-30B-OpenUncensored.gguf" -> "OpenUncensored").
+ */
+export function adapterFromPath(path: string): ModelAdapter {
+  const name = (path.split(/[\\/]/).pop() || path).replace(/\.(gguf|safetensors|bin)$/i, "").slice(0, 200) || "adapter";
+  const rest = /^.*\d+(?:\.\d+)?B(?:-A\d+(?:\.\d+)?B)?[-_.](.+)$/i.exec(name)?.[1];
+  return { name, label: (rest ?? name).replace(/[-_.]lora$/i, "").replace(/_/g, " ") || name };
 }
 
 export interface DiscoveredModel {
@@ -140,6 +162,8 @@ export interface DiscoveredModel {
    * learned from the template `/props` returns. Present exactly when `reasoning` is.
    */
   templateThinking?: TemplateThinking;
+  /** The LoRA adapters the server scales per request, with the ids its `lora` field takes. */
+  adapters?: LoadedAdapter[];
   /** The server keeps the prompt prefix cached between requests (Ollama, llama.cpp-style servers). */
   promptCache?: boolean;
 }
@@ -381,6 +405,23 @@ async function serverProps(source: OpenAICompatSource, id: string, opts: ProbeOp
   };
 }
 
+/** The adapters a llama.cpp-style server has loaded; none when it has no such route. */
+async function serverAdapters(source: OpenAICompatSource, opts: ProbeOptions): Promise<LoadedAdapter[]> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (source.apiKey) headers.authorization = `Bearer ${source.apiKey}`;
+  const body = await fetchJson(`${source.baseUrl.replace(/\/v\d+[a-z]*$/i, "")}/lora-adapters`, opts, { headers });
+  if (!Array.isArray(body)) return [];
+  const out: LoadedAdapter[] = [];
+  for (const row of body as Array<{ id?: unknown; path?: unknown } | null>) {
+    if (!row || typeof row !== "object" || !Number.isInteger(row.id) || typeof row.path !== "string") continue;
+    const adapter = adapterFromPath(row.path);
+    // Two files of one name in different folders still need a key each.
+    if (out.some((a) => a.name === adapter.name)) adapter.name = `${adapter.name}#${String(row.id)}`;
+    out.push({ id: row.id as number, ...adapter });
+  }
+  return out;
+}
+
 /** OpenRouter-style `architecture.input_modalities` of a `/v1/models` row (OpenRouter, Strata). */
 function rowTakesImages(row: Record<string, unknown>): boolean {
   const arch = row.architecture as { input_modalities?: unknown } | undefined;
@@ -390,14 +431,16 @@ function rowTakesImages(row: Record<string, unknown>): boolean {
 /** pi-ai's view of a model's levels: which exist (the values are only names; ollama-chat sends `think`). */
 function thinkingLevelMapFor(reasoning: LocalReasoning): NonNullable<Model<Api>["thinkingLevelMap"]> {
   const has = (l: ReasoningLevel) => reasoning.levels.includes(l);
+  /** What the model calls the level ("max" for xhigh). */
+  const word = (l: ReasoningLevel) => (typeof reasoning.think[l] === "string" ? (reasoning.think[l] as string) : l);
   return {
     off: has("none") ? "none" : null,
     minimal: null,
-    low: has("low") ? "low" : null,
-    medium: has("medium") ? "medium" : null,
-    high: has("high") ? "high" : null,
+    low: has("low") ? word("low") : null,
+    medium: has("medium") ? word("medium") : null,
+    high: has("high") ? word("high") : null,
     // pi-ai only offers xhigh when it is mapped explicitly.
-    ...(has("xhigh") ? { xhigh: "xhigh" } : {}),
+    ...(has("xhigh") ? { xhigh: word("xhigh") } : {}),
   };
 }
 
@@ -563,6 +606,7 @@ export async function listServerModels(
   const rows = data.filter(
     (d): d is Record<string, unknown> => Boolean(d) && typeof d === "object" && typeof (d as { id?: unknown }).id === "string",
   );
+  let loadedAdapters: Promise<LoadedAdapter[]> | undefined;
   // `/api/ps` is asked once, and only for a model whose own context isn't set.
   let loadedContexts: Promise<Map<string, number>> | undefined;
   const out = await Promise.all(
@@ -587,6 +631,7 @@ export async function listServerModels(
       let promptCache = false;
       let contextBasis: ContextBasis | undefined;
       let trainedContext: number | undefined;
+      let adapters: LoadedAdapter[] = [];
       if (source.kind !== "ollama" && !/embed|rerank/i.test(id.slice(id.lastIndexOf("/") + 1))) {
         // llama.cpp-style servers (llama-server, Strata) say more on /props: the chat template, vision, the window.
         const props = await serverProps(source, id, probe);
@@ -600,6 +645,13 @@ export async function listServerModels(
             reasoning = found.reasoning;
             templateThinking = found.thinking;
           }
+          loadedAdapters ??= serverAdapters(source, probe);
+          adapters = await loadedAdapters;
+        }
+        // A server that keeps its template to itself (NInfer): what the owner says it takes.
+        if (!reasoning && source.reasoningEfforts?.length) {
+          reasoning = reasoningFromThinkingInfo({ values: source.reasoningEfforts, default: source.reasoningEfforts[0]! });
+          if (reasoning) templateThinking = { enableThinking: false, reasoningEffort: true };
         }
       }
       if (source.kind === "ollama") {
@@ -634,6 +686,7 @@ export async function listServerModels(
         ...(templateThinking ? { templateThinking } : {}),
         ...(contextBasis ? { contextBasis, trainedContext } : {}),
         ...(promptCache ? { promptCache } : {}),
+        ...(adapters.length > 0 ? { adapters } : {}),
       };
     }),
   );
@@ -784,7 +837,17 @@ interface SourceHealth {
   key: string;
 }
 
-const sourceKey = (s: OpenAICompatSource) => `${s.kind}\n${s.baseUrl}\n${s.apiKey ?? ""}`;
+const sourceKey = (s: OpenAICompatSource) =>
+  `${s.kind}\n${s.baseUrl}\n${s.apiKey ?? ""}\n${s.reasoningEfforts?.join() ?? ""}\n${s.launchable ? "launch" : ""}`;
+
+/**
+ * The models each server teacode starts itself had when it last ran, by provider id: listed,
+ * so they can be picked, while it is down. Kept over restarts (`<home>/model-servers.json`).
+ */
+export interface RememberedModels {
+  load(): Record<string, DiscoveredModel[]>;
+  save(models: Record<string, DiscoveredModel[]>): void;
+}
 
 /**
  * Finds reachable OpenAI-compatible servers and keeps one pi-ai provider per
@@ -805,6 +868,11 @@ export class OpenAICompatDiscovery {
   private readonly health = new Map<string, SourceHealth>();
   /** The models of each registered server (by provider id), kept current as Ollama's chosen windows are learned. */
   private readonly served = new Map<string, DiscoveredModel[]>();
+  /** Servers listed from memory: they are down, and start when used. */
+  private readonly asleep = new Set<string>();
+  private remembered: Record<string, DiscoveredModel[]> = {};
+  private memory: RememberedModels | null = null;
+  private stateOf: (providerId: string) => ModelServerState | null = () => null;
   private readonly contextListeners = new Set<(change: ContextChange & { maxTokens: number }) => void>();
   /** What Ollama runs its models with when their Modelfile doesn't say (see ollama-context.ts). */
   private readonly contexts: OllamaContextTracker;
@@ -889,6 +957,41 @@ export class OpenAICompatDiscovery {
 
   setEndpoints(endpoints: readonly OpenAICompatEndpoint[]): void {
     this.endpoints = endpoints;
+  }
+
+  currentEndpoints(): readonly OpenAICompatEndpoint[] {
+    return this.endpoints;
+  }
+
+  /** Where the models of the servers teacode starts are kept (see RememberedModels). */
+  setMemory(memory: RememberedModels): void {
+    this.memory = memory;
+    this.remembered = memory.load();
+  }
+
+  /** What the launcher knows about a server that isn't up (see server-launcher.ts). */
+  setServerStates(stateOf: (providerId: string) => ModelServerState | null): void {
+    this.stateOf = stateOf;
+  }
+
+  private remember(id: string, models: DiscoveredModel[]): void {
+    if (JSON.stringify(this.remembered[id]) === JSON.stringify(models)) return;
+    this.remembered = { ...this.remembered, [id]: models };
+    this.memory?.save(this.remembered);
+  }
+
+  /**
+   * The `lora` field of a request to this model: every adapter with a strength above 0, the
+   * others off. Undefined for a model without adapters. Always sent, since a server applies its
+   * own startup strengths to a request without the field.
+   */
+  loraFor(providerId: string, modelId: string, scales: AdapterScales | undefined): Array<{ id: number; scale: number }> | undefined {
+    const adapters = this.served.get(providerId)?.find((m) => m.id === modelId)?.adapters;
+    if (!adapters?.length) return undefined;
+    return adapters.flatMap((a) => {
+      const scale = Math.min(1, Math.max(0, scales?.[a.name] ?? 0));
+      return scale > 0 ? [{ id: a.id, scale }] : [];
+    });
   }
 
   /** Provider ids registered by the last refresh. */
@@ -1008,11 +1111,13 @@ export class OpenAICompatDiscovery {
         this.registered.delete(id);
       }
       this.served.delete(id);
+      this.asleep.delete(id);
       this.silentTruncation.delete(id);
       for (const k of [...this.reasoning.keys()]) if (k.startsWith(`${id}\n`)) this.reasoning.delete(k);
     };
-    for (const { source, models, version } of found) {
+    for (const { source, models: listed, version } of found) {
       const id = source.providerId;
+      let models = listed;
       const before = this.health.get(id);
       // A server that answers with no chat models is up; it is re-read like any other after the TTL.
       const reachable = models !== null;
@@ -1024,10 +1129,17 @@ export class OpenAICompatDiscovery {
         dueAt: now + (reachable ? (this.opts.liveTtlMs ?? LIVE_TTL_MS) : retryDelay(failures, this.opts.retryBackoff)),
         key: sourceKey(source),
       });
+      if (source.launchable) {
+        if (models?.length) this.remember(id, models);
+        // Down (or still reading its model): listed as it last was, and started when used.
+        else if (!models) models = this.remembered[id] ?? null;
+      }
       if (!models || models.length === 0) {
         drop(id);
         continue;
       }
+      if (reachable) this.asleep.delete(id);
+      else this.asleep.add(id);
       // Still there: its learned windows stay; what it says about its models is replaced.
       this.silentTruncation.delete(id);
       for (const k of [...this.reasoning.keys()]) if (k.startsWith(`${id}\n`)) this.reasoning.delete(k);
@@ -1097,6 +1209,8 @@ export class OpenAICompatDiscovery {
       // Ollama and llama.cpp-style servers reuse the longest matching prompt prefix by themselves; the others vary.
       supportsPromptCache: Boolean(row?.promptCache),
       description: `${source.label} at ${host}`,
+      ...(row?.adapters?.length ? { adapters: row.adapters.map(({ name, label }) => ({ name, label })) } : {}),
+      ...(this.asleep.has(info.provider) ? { serverState: this.stateOf(info.provider) ?? "stopped" } : {}),
       // The levels the model itself accepts, not pi-ai's generic ladder.
       ...(reasoning
         ? {

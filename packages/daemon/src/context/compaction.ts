@@ -1,4 +1,4 @@
-import type { ModelInfo } from "@teacode/protocol";
+import type { AdapterScales, ModelInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { ModelRegistry } from "../models/registry.ts";
 import type { ThinkingReplay } from "../models/types.ts";
@@ -262,6 +262,7 @@ export async function summarizeEntries(
   model: ModelInfo | null,
   registry: ModelRegistry | null,
   instructions?: string,
+  adapters?: AdapterScales,
 ): Promise<string> {
   if (model && registry) {
     const systemPrompt = "You produce concise, lossless technical session summaries for context compaction.";
@@ -287,6 +288,9 @@ export async function summarizeEntries(
         messages: [{ role: "user", content: prompt }],
         tools: [],
         reasoning: "none",
+        // The session's own model, as the session runs it.
+        ...(adapters ? { adapters } : {}),
+        wake: true,
       })) {
         if (chunk.type === "text_delta") summary += chunk.delta;
         // A vendor agent's next message: kept apart, not glued on.

@@ -18,7 +18,7 @@ import {
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { ModelInfo, ReasoningLevel, ServerTimings } from "@teacode/protocol";
+import type { AdapterScales, ModelInfo, ReasoningLevel, ServerTimings } from "@teacode/protocol";
 import { withPlainUserTurn } from "../context/context-overflow.ts";
 import { prepareImageForModel } from "./image-prep.ts";
 import { inferModelModalities } from "./modalities.ts";
@@ -297,6 +297,13 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
     this.sizesReplies = predicate;
   }
 
+  private loraFor: (model: Model<Api>, scales: AdapterScales | undefined) => Array<{ id: number; scale: number }> | undefined = () => undefined;
+
+  /** How a request to a server with LoRA adapters says which apply, and how strongly (`lora`). */
+  setAdapterScaling(lora: (model: Model<Api>, scales: AdapterScales | undefined) => Array<{ id: number; scale: number }> | undefined): void {
+    this.loraFor = lora;
+  }
+
   /** Which earlier thinking `model`'s API gets back (`replaysThinking`); all of it when the model is unknown. */
   resendsThinking(model: Pick<ModelInfo, "provider" | "id">): ThinkingReplay {
     const piModel = this.models.getModel(model.provider, model.id);
@@ -429,7 +436,14 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
             return { ...obj, tools: existingTools };
           }
         : undefined;
-    const onPayload = local ? withMaxTokens(piModel, local.maxTokens, researchPayload) : researchPayload;
+    const lora = this.loraFor(piModel, req.adapters);
+    const sized = local ? withMaxTokens(piModel, local.maxTokens, researchPayload) : researchPayload;
+    const onPayload = lora
+      ? (payload: unknown) => {
+          const out = sized ? sized(payload) : payload;
+          return out && typeof out === "object" ? { ...out, lora } : out;
+        }
+      : sized;
     // A local server's own speed figures ride on its last raw event (server-timings.ts).
     let timings: ServerTimings | undefined;
     const eventStream = this.models.streamSimple(piModel, context, {

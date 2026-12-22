@@ -565,7 +565,8 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
  * made from its name, unique among the endpoints and not one of `reserved`
  * (the built-in servers' ids, which an endpoint would replace). An entry
  * without `apiKey` keeps the saved key; `apiKey: ""` clears it. `autostart`
- * likewise: left out keeps the saved one, `null` clears it.
+ * likewise: left out keeps the saved one, `null` clears it. `launch` and
+ * `reasoningEfforts` always stay as saved.
  */
 export function mergeEndpointKeys(
   saved: readonly OpenAICompatEndpoint[],
@@ -593,7 +594,16 @@ export function mergeEndpointKeys(
       const prev = byId.get(id);
       const apiKey = e.apiKey === undefined ? prev?.apiKey : e.apiKey || undefined;
       const autostart = e.autostart === undefined ? prev?.autostart : e.autostart;
-      return { id, name: e.name, baseUrl: e.baseUrl, ...(apiKey ? { apiKey } : {}), ...(autostart ? { autostart } : {}) };
+      return {
+        id,
+        name: e.name,
+        baseUrl: e.baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        ...(autostart ? { autostart } : {}),
+        // Only settings.json sets these (`launch` runs commands): whatever a client sends is ignored.
+        ...(prev?.launch ? { launch: prev.launch } : {}),
+        ...(prev?.reasoningEfforts ? { reasoningEfforts: prev.reasoningEfforts } : {}),
+      };
     }),
   );
 }

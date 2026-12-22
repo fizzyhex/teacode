@@ -1,5 +1,6 @@
 import type { SessionSurface } from "../context/system-prompt.ts";
 import type {
+  AdapterScales,
   AgentRole,
   CacheStats,
   MediaKind,
@@ -167,6 +168,13 @@ export interface StreamRequest {
   messages: CanonicalMessage[];
   tools: ToolDefinition[];
   reasoning: ReasoningLevel;
+  /** The strength of the model's adapters (`ModelInfo.adapters`), by name; left out or 0 is off. */
+  adapters?: AdapterScales;
+  /**
+   * Start the model's server when it is down (server-launcher.ts). Default: only for a session's
+   * own turn. A linked device's call is "remote".
+   */
+  wake?: boolean | "remote";
   cwd?: string;
   /**
    * The session's surface, for a main chat's default agent only (see

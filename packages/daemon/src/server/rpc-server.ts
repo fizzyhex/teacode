@@ -40,6 +40,7 @@ import {
   type ScheduleTrigger,
   type SessionAgentSummary,
   appIconId,
+  AdapterScales,
 } from "@teacode/protocol";
 import type { SessionEngine, UiCommandEvent, UiCommandRouter } from "../engine/session-engine.ts";
 import {
@@ -77,6 +78,7 @@ import { HandoffManager } from "../auth/handoff.ts";
 import { HostPolicy } from "../auth/host-policy.ts";
 import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
 import { ownerName } from "../auth/principal.ts";
+import { serverMemoryIn } from "../models/server-memory.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { LOCAL_OPENAI_SERVERS } from "../models/openai-compat.ts";
 import {
@@ -353,6 +355,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.engine.registry.setNicknames(initialSettings.nicknames);
     this.engine.registry.setModelBehaviors(initialSettings.modelBehaviors);
     this.engine.registry.setDefaultModel(initialSettings.defaultModel ?? null);
+    this.engine.registry.setServerMemory(serverMemoryIn(home));
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
     this.engine.mcp.setDevice(this.device);
@@ -1749,6 +1752,12 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.engine.setSessionCwd(
           params.sessionId as string,
           (params.cwd as string | null) ?? null,
+        );
+      case "session.setAdapters":
+        return this.engine.setSessionAdapters(
+          params.sessionId as string,
+          { provider: params.provider as string, id: params.model as string },
+          params.adapters as AdapterScales,
         );
       case "session.rename":
         return this.engine.renameSession(params.id as string, params.title as string);

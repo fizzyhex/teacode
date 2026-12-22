@@ -1020,6 +1020,8 @@ export class MeshService {
           reasoning: wire.reasoning,
           sessionKey: wire.sessionKey ? `mesh:${wire.sessionKey}` : undefined,
           role: wire.role,
+          ...(wire.adapters ? { adapters: wire.adapters } : {}),
+          wake: "remote",
           signal: ctrl.signal,
         })) {
           if (ctrl.signal.aborted) break;

@@ -3,6 +3,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import type { Server } from "bun";
 import {
   OpenAICompatDiscovery,
+  adapterFromPath,
   displayNameForModelId,
   listServerModels,
   normalizeBaseUrl,
@@ -21,7 +22,7 @@ import { CONTEXT_CHECK_TTL_MS, CONTEXT_LOAD_RETRY_MS, OllamaContextTracker } fro
 import { PiAiProviderAdapter } from "../models/pi-provider.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk } from "../models/types.ts";
-import type { ModelInfo } from "@teacode/protocol";
+import type { AdapterScales, ModelInfo, OpenAICompatEndpoint } from "@teacode/protocol";
 
 const HF_ID = "hf.co/mradermacher/Qwen3.5-9B-heretic-GGUF:Q4_K_M";
 
@@ -775,6 +776,8 @@ describe("llama.cpp-style servers (/props)", () => {
     row: Record<string, unknown>;
     /** The /props answer; undefined: 404. */
     props?: Record<string, unknown>;
+    /** The /lora-adapters answer; undefined: 404. */
+    lora?: unknown;
   }
 
   /** A llama-server / Strata: /v1/models, /props and a streamed /v1/chat/completions. */
@@ -789,6 +792,7 @@ describe("llama.cpp-style servers (/props)", () => {
         seen.push({ path: url.pathname + url.search, auth: req.headers.get("authorization"), body });
         if (url.pathname === "/v1/models") return Response.json({ object: "list", data: [{ id, object: "model", ...spec.row }] });
         if (url.pathname === "/props" && spec.props) return Response.json(spec.props);
+        if (url.pathname === "/lora-adapters" && spec.lora) return Response.json(spec.lora);
         if (url.pathname === "/v1/chat/completions") {
           const chunk = (delta: Record<string, unknown>, finish: string | null = null, extra: object = {}) =>
             `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 0, model: id, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`;
@@ -813,22 +817,22 @@ describe("llama.cpp-style servers (/props)", () => {
     for (const s of servers.splice(0)) s.stop(true);
   });
 
-  async function registryFor(id: string, spec: PropsServer) {
+  async function registryFor(id: string, spec: PropsServer, endpoint: Partial<OpenAICompatEndpoint> = {}) {
     const fakeProps = propsServer(id, spec);
     servers.push(fakeProps.server);
     const pi = new PiAiProviderAdapter(createModels());
     const discovery = new OpenAICompatDiscovery(pi.models, { probeLocal: false, timeoutMs: 1_000 });
     const registry = new ModelRegistry({ enableAgyProbe: false, enableNativeProviders: false, piAdapter: pi, openAICompat: discovery });
     await registry.detect();
-    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: `http://127.0.0.1:${fakeProps.server.port}/v1` }]);
+    await registry.setOpenAICompatEndpoints([{ id: "strata", name: "strata", baseUrl: `http://127.0.0.1:${fakeProps.server.port}/v1`, ...endpoint }]);
     const model = registry.list().find((m) => m.provider === "strata" && m.id === id)!;
     return { registry, model, seen: fakeProps.seen };
   }
 
-  async function sentBody(registry: ModelRegistry, model: ModelInfo, seen: Seen[], reasoning: Effort) {
+  async function sentBody(registry: ModelRegistry, model: ModelInfo, seen: Seen[], reasoning: Effort, adapters?: AdapterScales) {
     seen.length = 0;
     const chunks: StreamChunk[] = [];
-    for await (const c of registry.stream({ model, systemPrompt: "s", messages: [{ role: "user", content: "hi" }], tools: [], reasoning })) {
+    for await (const c of registry.stream({ model, systemPrompt: "s", messages: [{ role: "user", content: "hi" }], tools: [], reasoning, adapters })) {
       chunks.push(c);
     }
     expect(chunks.some((c) => c.type === "error")).toBe(false);
@@ -899,6 +903,39 @@ describe("llama.cpp-style servers (/props)", () => {
     const bare = await registryFor("some-model", { row: { owned_by: "vllm", max_model_len: 65_536 } });
     expect(bare.model).toMatchObject({ contextWindow: 65_536, supportsReasoning: false, supportsPromptCache: false });
     expect(bare.model.inputModalities).not.toContain("image");
+  });
+
+  const nano: PropsServer = {
+    row: { max_model_len: 131_072, architecture: { input_modalities: ["text", "image"] } },
+    // It keeps its chat template to itself.
+    props: { default_generation_settings: { n_ctx: 131_072 }, modalities: { vision: true } },
+    lora: [{ id: 0, path: "C:\\models\\Muse-Glimmer-1.5-30B-OpenUncensored.gguf", scale: 1 }],
+  };
+
+  test("the server's adapters: listed, off unless asked for, and always said", async () => {
+    const { registry, model, seen } = await registryFor("nano", nano);
+    const name = "Muse-Glimmer-1.5-30B-OpenUncensored";
+    expect(model.adapters).toEqual([{ name, label: "OpenUncensored" }]);
+    // The server would apply its startup strength to a request without the field.
+    expect((await sentBody(registry, model, seen, "none")).body.lora).toEqual([]);
+    expect((await sentBody(registry, model, seen, "none", { [name]: 0.5 })).body.lora).toEqual([{ id: 0, scale: 0.5 }]);
+    expect((await sentBody(registry, model, seen, "none", { [name]: 0 })).body.lora).toEqual([]);
+    expect((await sentBody(registry, model, seen, "none", { other: 1 })).body.lora).toEqual([]);
+    const plain = await registryFor(STRATA_ID, strata);
+    expect(plain.model.adapters).toBeUndefined();
+    expect((await sentBody(plain.registry, plain.model, plain.seen, "none", { [name]: 1 })).body).not.toHaveProperty("lora");
+  });
+
+  test("efforts the owner names, for a server that doesn't publish its template", async () => {
+    const { registry, model, seen } = await registryFor("nano", nano, { reasoningEfforts: ["high", "low", "max"] });
+    expect(model).toMatchObject({ supportsReasoning: true, defaultReasoning: "high", supportedReasoningLevels: ["low", "high", "xhigh"] });
+    expect(JSON.stringify((await sentBody(registry, model, seen, "xhigh")).body)).toContain('"reasoning_effort":"max"');
+    expect(JSON.stringify((await sentBody(registry, model, seen, "low")).body)).toContain('"reasoning_effort":"low"');
+  });
+
+  test("adapterFromPath", () => {
+    expect(adapterFromPath("/m/Some-95B-A7B-Terse_Style-lora.gguf")).toEqual({ name: "Some-95B-A7B-Terse_Style-lora", label: "Terse Style" });
+    expect(adapterFromPath("style.gguf")).toEqual({ name: "style", label: "style" });
   });
 
   test("templateReasoning", () => {

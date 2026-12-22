@@ -78,6 +78,30 @@ export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 export const ReasoningLevelSchema = z.enum(["none", "low", "medium", "high", "xhigh"]);
 export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>;
 
+/**
+ * How strongly each of a model's adapters applies, by adapter name (`ModelAdapter.name`):
+ * 0 is off, 1 the adapter's full strength. An adapter left out is off.
+ */
+export const AdapterScalesSchema = z.record(z.string().min(1).max(200), z.number().min(0).max(1));
+export type AdapterScales = z.infer<typeof AdapterScalesSchema>;
+
+/** A session's adapter strengths for each model it set any for, by `provider/id`. */
+export const SessionAdaptersSchema = z.record(z.string(), AdapterScalesSchema);
+export type SessionAdapters = z.infer<typeof SessionAdaptersSchema>;
+
+/** A LoRA adapter a model's server has loaded and scales per request (`GET /lora-adapters`). */
+export const ModelAdapterSchema = z.object({
+  /** What scales are kept under: the adapter file's name, without its extension. */
+  name: z.string(),
+  /** What people see. */
+  label: z.string(),
+});
+export type ModelAdapter = z.infer<typeof ModelAdapterSchema>;
+
+/** A model server teacode starts itself (`OpenAICompatEndpoint.launch`), while it isn't up. */
+export const ModelServerStateSchema = z.enum(["stopped", "waiting", "starting"]);
+export type ModelServerState = z.infer<typeof ModelServerStateSchema>;
+
 export const AgentRoleSchema = z.enum(["default", "researcher", "licensing"]);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
 
@@ -314,6 +338,13 @@ export const ModelInfoSchema = z.object({
    * Absent: not the default.
    */
   isDefault: z.boolean().optional(),
+  /** Adapters its server applies per request; a session sets their strength (`session.setAdapters`). Absent: none. */
+  adapters: z.array(ModelAdapterSchema).optional(),
+  /**
+   * Its server isn't up: "stopped" (teacode starts it when the model is used), "waiting" (for a
+   * turn on the model that has the machine now) or "starting". Absent: up, or not teacode's to start.
+   */
+  serverState: ModelServerStateSchema.optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
 
@@ -837,6 +868,8 @@ export const SessionSummarySchema = z.object({
   offline: z.boolean().optional(),
   /** The session runs sandboxed (its agents' shell commands run in srt). Read-only: absent means unsandboxed. */
   sandboxed: z.boolean().optional(),
+  /** The adapters turned on in this session (`session.setAdapters`). Absent: none. */
+  adapters: SessionAdaptersSchema.optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -1443,6 +1476,8 @@ export const WireStreamRequestSchema = z.object({
   /** Stable per caller session/agent, for provider-side prompt caching. */
   sessionKey: z.string().optional(),
   role: AgentRoleSchema.optional(),
+  /** The strength of the model's adapters (an older peer ignores it). */
+  adapters: AdapterScalesSchema.optional(),
 });
 export type WireStreamRequest = z.infer<typeof WireStreamRequestSchema>;
 
@@ -1594,6 +1629,23 @@ export const EndpointAutostartSchema = z.object({
 });
 export type EndpointAutostart = z.infer<typeof EndpointAutostartSchema>;
 
+/**
+ * How teacode starts and stops a local model server, so a model can be picked while its server is
+ * down. Set in settings.json only: `settings.set` never takes or changes it (it runs commands).
+ */
+export const EndpointLaunchSchema = z.object({
+  /** The command that starts it, as program and arguments. It may return before the server answers. */
+  start: z.array(z.string().min(1)).min(1).max(40),
+  /** The command that stops it and frees its memory. */
+  stop: z.array(z.string().min(1)).min(1).max(40),
+  /**
+   * What it needs to itself, e.g. "gpu": of the endpoints naming the same thing only one runs, and
+   * starting one stops the other, once no turn is using it.
+   */
+  shares: z.string().min(1).max(40).optional(),
+});
+export type EndpointLaunch = z.infer<typeof EndpointLaunchSchema>;
+
 /** An endpoint's id: letters, digits, `.`, `_`, `-`, up to 40. */
 export const ENDPOINT_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
 export const ENDPOINT_NAME_MAX = 40;
@@ -1624,6 +1676,13 @@ export const OpenAICompatEndpointSchema = z.object({
    * keeps the saved one and `null` clears it.
    */
   autostart: EndpointAutostartSchema.nullish(),
+  /** How teacode starts and stops it (settings.json only). */
+  launch: EndpointLaunchSchema.optional(),
+  /**
+   * The reasoning efforts its models take, in the server's own words and the default first
+   * (["high", "low", "max"]), for a server that doesn't publish its chat template (settings.json only).
+   */
+  reasoningEfforts: z.array(z.string().min(1).max(20)).min(1).max(8).optional(),
 });
 export type OpenAICompatEndpoint = z.infer<typeof OpenAICompatEndpointSchema>;
 
@@ -1637,7 +1696,7 @@ export const OpenAICompatEndpointInputSchema = OpenAICompatEndpointSchema.extend
 export type OpenAICompatEndpointInput = z.infer<typeof OpenAICompatEndpointInputSchema>;
 
 /** An endpoint as clients see it: the key never leaves the daemon. */
-export const OpenAICompatEndpointInfoSchema = OpenAICompatEndpointSchema.omit({ apiKey: true }).extend({
+export const OpenAICompatEndpointInfoSchema = OpenAICompatEndpointSchema.omit({ apiKey: true, launch: true, reasoningEfforts: true }).extend({
   hasApiKey: z.boolean(),
 });
 export type OpenAICompatEndpointInfo = z.infer<typeof OpenAICompatEndpointInfoSchema>;
@@ -2272,6 +2331,17 @@ export const RpcMethods = {
   "session.setCwd": z.object({
     sessionId: SessionRefSchema,
     cwd: z.string().nullable(),
+  }),
+  /**
+   * How strongly a model's adapters (`ModelInfo.adapters`) apply in this session, from its next
+   * model call on. Replaces what the session had for that model; `{}` turns them all off. Every
+   * session starts with them off. Answers with the updated summary and broadcasts `session.updated`.
+   */
+  "session.setAdapters": z.object({
+    sessionId: SessionRefSchema,
+    provider: z.string().max(200),
+    model: z.string().max(300),
+    adapters: AdapterScalesSchema,
   }),
   /**
    * Names a session. The title sticks: automatic titling never overwrites it.
@@ -2943,6 +3013,7 @@ export const SESSION_REF_PARAMS = {
   "session.subscribe": "id",
   "session.unsubscribe": "id",
   "session.setCwd": "sessionId",
+  "session.setAdapters": "sessionId",
   "session.rename": "id",
   "chat.send": "sessionId",
   "chat.stop": "sessionId",
