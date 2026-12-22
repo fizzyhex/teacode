@@ -897,6 +897,21 @@ export class MeshService {
     }
   }
 
+  /**
+   * `/media/<sessionId>/<path>` of a session on a linked peer (a picture sent
+   * with a message there), asked of that peer; null when it can't be reached.
+   * `path` is URL-encoded already (server/web.ts `peerMediaRequest`).
+   */
+  async fetchPeerMedia(deviceId: string, sessionId: string, path: string, method: "GET" | "HEAD"): Promise<Response | null> {
+    const link = this.store.get(deviceId) ? this.links.get(deviceId) : undefined;
+    if (!link?.isOpen || !SAFE_ID_RE.test(sessionId)) return null;
+    try {
+      return await link.fetchHttp(`/media/${sessionId}/${path}`, { method, signal: AbortSignal.timeout(300_000) });
+    } catch {
+      return null;
+    }
+  }
+
   /** A site's favicon from a linked device's daemon (`GET /favicon/<host>` there); null when it has none or can't be reached. */
   async fetchPeerFavicon(deviceId: string, host: string): Promise<Uint8Array | null> {
     const link = this.store.get(deviceId) ? this.links.get(deviceId) : undefined;

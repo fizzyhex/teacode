@@ -844,10 +844,34 @@ export function peerFileRequest(
   return ref ? { deviceId: ref.deviceId, sessionId: ref.sessionId, ref: m[2]! } : null;
 }
 
-/** Headers of a linked device's /files answer passed on as they are. */
+/**
+ * A `/media/` request for a namespaced session id (`@<deviceId>/<id>`, as
+ * written or URL-encoded): where it goes, as `peerFileRequest`. `path` is the
+ * media path, checked and URL-encoded again. Null for anything else, or a path
+ * that isn't media (see mediaLocation).
+ */
+export function peerMediaRequest(
+  pathname: string,
+  selfDeviceId: string,
+): { deviceId: string | null; sessionId: string; path: string } | null {
+  const m = /^\/media\/(@[^/]+\/[^/]+|%40[^/]+)\/(.+)$/i.exec(pathname);
+  if (!m) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(m[1]!);
+  } catch {
+    return null;
+  }
+  const ref = localizeSessionRef(id, selfDeviceId);
+  const segments = safeSegments(m[2]!);
+  if (!ref || !segments || !mediaLocation(segments)) return null;
+  return { deviceId: ref.deviceId, sessionId: ref.sessionId, path: segments.map(encodeURIComponent).join("/") };
+}
+
+/** Headers of a linked device's /files or /media answer passed on as they are. */
 const RELAYED_FILE_HEADERS = ["Content-Type", "Content-Length", "Content-Disposition", FILE_REFUSAL_HEADER];
 
-/** A linked device's /files answer, as this daemon's own: its status, body and file headers, and our policy headers. */
+/** A linked device's /files or /media answer, as this daemon's own: its status, body and file headers, and our policy headers. */
 export function relayPeerFile(res: Response): Response {
   const headers = new Headers({
     "Cache-Control": "no-store",

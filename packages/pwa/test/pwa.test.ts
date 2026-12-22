@@ -144,6 +144,10 @@ describe("routing and formatting", () => {
       extractMediaRelativePath("sess1", "C:\\tmp\\chat\\sess1\\screenshots\\cap.png"),
     ).toBe("screenshots/cap.png");
     expect(extractMediaRelativePath("sess1", "media/photo.jpg")).toBe("media/photo.jpg");
+    // A linked device's session: its paths don't say `@<device>/`.
+    expect(extractMediaRelativePath("@dev-a/sess1", "~/.chat/sess1/sub-12/media/image-1.png")).toBe(
+      "sub-12/media/image-1.png",
+    );
   });
 });
 

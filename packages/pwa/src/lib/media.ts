@@ -1,3 +1,4 @@
+import { parseSessionRef } from "@teacode/protocol/session-ref";
 import { resolveDaemonEndpoints } from "./routing.ts";
 
 export function extractMediaRelativePath(sessionId: string, rawPath?: string): string | null {
@@ -5,7 +6,8 @@ export function extractMediaRelativePath(sessionId: string, rawPath?: string): s
   const norm = rawPath.replaceAll("\\", "/").trim();
   if (!norm) return null;
 
-  const marker = `/${sessionId}/`;
+  // Paths name a session as its own device does, without `@<device>/`.
+  const marker = `/${parseSessionRef(sessionId)?.sessionId ?? sessionId}/`;
   const idx = norm.lastIndexOf(marker);
   if (idx !== -1) {
     const rel = norm.slice(idx + marker.length).replace(/^\/+/, "");

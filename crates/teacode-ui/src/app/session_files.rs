@@ -6,6 +6,8 @@
 //! `serveSessionFile`), which asks the device that holds them. Each file is
 //! fetched once, in the background, into a scratch folder, and from then on
 //! shows like a local one. The PWA does the same (packages/pwa/src/lib/files.ts).
+//! Pictures, video and sound sent with a message come from `/media/<session>/…`
+//! instead (packages/pwa/src/lib/media.ts): no transcript text links them.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -94,6 +96,38 @@ fn path_there(norm: &str, cwd: Option<&str>) -> String {
 /// first time it's asked about (and again a while after it couldn't be had).
 pub(super) fn look_up(session_id: &str, raw: &str, cwd: Option<&str>) -> FileLook {
     let norm = normalise(raw);
+    let request = format!("/files/{}/{}", encode_component(session_id), file_ref_id(&norm));
+    look_up_at(session_id, norm, cwd, request)
+}
+
+/// `look_up` for a file sent with a message of a remote session, or `None`
+/// when `raw` isn't in the session's own media folder: a first prompt on its
+/// way out still names the file on this computer.
+pub(super) fn look_up_upload(session_id: &str, raw: &str) -> Option<FileLook> {
+    let norm = normalise(raw);
+    let rel: Vec<String> = upload_path(session_id, &norm)?.split('/').map(encode_component).collect();
+    let request = format!("/media/{}/{}", encode_component(session_id), rel.join("/"));
+    Some(look_up_at(session_id, norm, None, request))
+}
+
+/// Whether `raw` is a file sent with a message of this session, on the session's own device.
+pub(super) fn is_upload(session_id: &str, raw: &str) -> bool {
+    upload_path(session_id, &normalise(raw)).is_some()
+}
+
+/// `[sub-<id>/]media/<file>` of an upload's path, in the session's folder on its own device.
+fn upload_path<'a>(session_id: &str, norm: &'a str) -> Option<&'a str> {
+    let folder = format!("/{}/", crate::protocol::parse_session_ref(session_id)?.session_id);
+    let rel = &norm[norm.rfind(&folder)? + folder.len()..];
+    let file = match rel.split_once('/') {
+        Some((sub, rest)) if sub.starts_with("sub-") => rest,
+        _ => rel,
+    };
+    let name = file.strip_prefix("media/")?;
+    (!name.is_empty() && !name.contains('/')).then_some(rel)
+}
+
+fn look_up_at(session_id: &str, norm: String, cwd: Option<&str>, request: String) -> FileLook {
     let full = path_there(&norm, cwd);
     let display = display_path(&full, cwd, None, None);
     let key = (session_id.to_string(), norm.clone());
@@ -113,7 +147,7 @@ pub(super) fn look_up(session_id: &str, raw: &str, cwd: Option<&str>) -> FileLoo
             map.insert(key.clone(), Fetched::Loading);
             let (session, path) = key;
             std::thread::spawn(move || {
-                let got = fetch(&session, &path);
+                let got = fetch(&session, &path, &request);
                 let mut map = fetched().lock().unwrap_or_else(|e| e.into_inner());
                 map.insert((session, path), got.map(Fetched::Ready).unwrap_or_else(|| Fetched::Unavailable(Instant::now())));
                 CHANGED.store(true, Ordering::Release);
@@ -162,9 +196,9 @@ fn safe_file_name(norm: &str) -> String {
     if name.is_empty() { "file".into() } else { name }
 }
 
-/// The file's bytes from the daemon, saved in a scratch folder, or `None`
+/// The file's bytes from the daemon (`GET request`), saved in a scratch folder, or `None`
 /// when it won't hand them out (or can't be reached).
-fn fetch(session_id: &str, norm: &str) -> Option<PathBuf> {
+fn fetch(session_id: &str, norm: &str, request: &str) -> Option<PathBuf> {
     let url = daemon_url()?;
     let scheme = url.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_else(|| "ws".into());
     // Plain HTTP only: the daemon's own listener, here or on the tailnet.
@@ -173,8 +207,7 @@ fn fetch(session_id: &str, norm: &str) -> Option<PathBuf> {
     }
     let (host, port) = crate::daemon_supervisor::host_port(&url)?;
     let token = crate::rpc::resolve_token(&url)?;
-    let path = format!("/files/{}/{}", encode_component(session_id), file_ref_id(norm));
-    let body = http_get(&host, port, &path, &token).ok()?;
+    let body = http_get(&host, port, request, &token).ok()?;
     use sha2::{Digest, Sha256};
     let tag: String = Sha256::digest(format!("{session_id}\0{norm}").as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join("teacode-ui-files").join(tag);
@@ -292,6 +325,19 @@ mod tests {
     fn linked_device_sessions_are_remote() {
         assert!(is_remote_session("@dev-29d9d2d9b3ae/90f067f4"));
         assert_eq!(encode_component("@dev-29d9d2d9b3ae/90f067f4"), "%40dev-29d9d2d9b3ae%2F90f067f4");
+    }
+
+    #[test]
+    fn uploads_are_found_in_their_sessions_media_folder() {
+        let there = "C:/Users/me/.chat/15fd27a6/media/image-1.png";
+        assert_eq!(upload_path("@dev-a/15fd27a6", there), Some("media/image-1.png"));
+        assert_eq!(upload_path("15fd27a6", there), Some("media/image-1.png"));
+        assert_eq!(upload_path("@dev-a/15fd27a6", "/home/me/.chat/15fd27a6/sub-1/media/a b.png"), Some("sub-1/media/a b.png"));
+        // Another session's, the session's records, and a prompt's own file still on its way.
+        assert_eq!(upload_path("@dev-a/other", there), None);
+        assert_eq!(upload_path("@dev-a/15fd27a6", "C:/Users/me/.chat/15fd27a6/meta.json"), None);
+        assert_eq!(upload_path("@dev-a/15fd27a6", "C:/Users/me/Pictures/cat.png"), None);
+        assert!(look_up_upload("@dev-a/15fd27a6", "C:\\Users\\me\\Pictures\\cat.png").is_none());
     }
 
     #[test]

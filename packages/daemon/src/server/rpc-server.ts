@@ -107,6 +107,7 @@ import {
   isWebSocketUpgrade,
   notFound,
   peerFileRequest,
+  peerMediaRequest,
   PwaAssets,
   relayPeerFile,
   serveMedia,
@@ -661,6 +662,28 @@ export class DaemonRpcServer implements UiCommandRouter {
     return null;
   }
 
+  /** A file of a linked device's session, asked of that device by `ask`. For the owner alone, as peer sessions are. */
+  private async relayFromPeer(
+    req: Request,
+    server: Server<ClientState>,
+    gateway: Gateway,
+    ask: (method: "GET" | "HEAD") => Promise<Response | null>,
+  ): Promise<Response> {
+    const principal = this.principalForToken(bearerToken(req), gateway);
+    if (principal?.kind !== "owner") {
+      return principal ? notFound() : new Response("Sign in to see this file.", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+    }
+    server.timeout(req, 0);
+    const res = await ask(req.method);
+    if (!res) {
+      return Response.json({ reason: "unreachable" }, { status: 502, headers: { "Cache-Control": "no-store" } });
+    }
+    return relayPeerFile(res);
+  }
+
   /** Who a bearer token belongs to, for /media. On the share gateway only invites to the shared session count. */
   private principalForToken(token: string, gateway: Gateway): Principal | null {
     const match = this.access.match(token);
@@ -768,7 +791,14 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
 
     if (url.pathname.startsWith("/media/")) {
-      return serveMedia(req, url.pathname, {
+      // A linked device's session: its uploads are on that device's disk, so it answers (as for /files below).
+      const peer = peerMediaRequest(url.pathname, this.device.id);
+      if (peer?.deviceId) {
+        return this.relayFromPeer(req, server, gateway, (method) =>
+          this.mesh.fetchPeerMedia(peer.deviceId!, peer.sessionId, peer.path, method),
+        );
+      }
+      return serveMedia(req, peer ? `/media/${peer.sessionId}/${peer.path}` : url.pathname, {
         paths: this.engine.store.paths,
         principal: this.principalForToken(bearerToken(req), gateway),
         onlySession,
@@ -821,19 +851,9 @@ export class DaemonRpcServer implements UiCommandRouter {
       // disk holds it, so it answers. Peer sessions are the owner's alone.
       const peer = peerFileRequest(url.pathname, this.device.id);
       if (peer?.deviceId) {
-        const principal = this.principalForToken(bearerToken(req), gateway);
-        if (principal?.kind !== "owner") {
-          return principal ? notFound() : new Response("Sign in to see this file.", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
-        }
-        if (req.method !== "GET" && req.method !== "HEAD") {
-          return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
-        }
-        server.timeout(req, 0);
-        const res = await this.mesh.fetchPeerFile(peer.deviceId, peer.sessionId, peer.ref, req.method);
-        if (!res) {
-          return Response.json({ reason: "unreachable" }, { status: 502, headers: { "Cache-Control": "no-store" } });
-        }
-        return relayPeerFile(res);
+        return this.relayFromPeer(req, server, gateway, (method) =>
+          this.mesh.fetchPeerFile(peer.deviceId!, peer.sessionId, peer.ref, method),
+        );
       }
       return serveSessionFile(req, peer ? `/files/${peer.sessionId}/${peer.ref}` : url.pathname, {
         source: { transcript: (sessionId) => this.fileTranscript(sessionId) },

@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, te
 import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   RpcErrorCodes,
   type AskInfo,
@@ -990,6 +990,42 @@ describe("path chips on a linked device", () => {
     const gone = await get(`/files/${encodeURIComponent(`@dev-nowhere/${session.id}`)}/${ref}`);
     expect(gone.status).toBe(502);
     expect(await gone.json()).toEqual({ reason: "unreachable" });
+  });
+
+  test("/media for a peer session is answered by that device, so pictures sent with a message show here", async () => {
+    const [a, b] = await linkedPair();
+    const session = await b.owner.call<SessionSummary>("session.create", { cwd: b.root });
+    const png = encodePng(2, 2, new Uint8Array(16).fill(200));
+    const attachments = [{ name: "image #1", kind: "image", mimeType: "image/png", base64: Buffer.from(png).toString("base64") }];
+    await b.owner.call("chat.send", { sessionId: session.id, text: "[image #1]", attachments, mentions: [] });
+    let sent: { path: string } | undefined;
+    await waitFor(async () => {
+      const d = await a.owner.call<SessionDetail>("session.get", { id: `@${b.id}/${session.id}` });
+      return !!(sent = d.messages[0]?.attachments?.[0]);
+    });
+    const file = basename(sent!.path);
+    const ns = `@${b.id}/${session.id}`;
+    const ownerToken = a.server.access.getOwnerToken();
+    const get = (path: string, token = ownerToken, method = "GET") =>
+      fetch(`${a.url.replace(/^ws/, "http").replace(/\/ws$/, "")}${path}`, { method, headers: { Authorization: `Bearer ${token}` } });
+
+    for (const id of [encodeURIComponent(ns), ns]) {
+      const res = await get(`/media/${id}/media/${file}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toBe("image/png");
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array(png));
+      expect((await get(`/media/${id}/media/${file}`, ownerToken, "HEAD")).status).toBe(200);
+    }
+    // Media only: never the session's own records, nor a way out of its folder.
+    for (const path of ["meta.json", "session.jsonl", "..%2F..%2Fx.png", "media/%2e%2e/x.png", "media/other.png"]) {
+      expect((await get(`/media/${encodeURIComponent(ns)}/${path}`)).status).toBe(404);
+    }
+    // The owner alone, signed in; an unlinked device can't be reached.
+    const mine = await a.owner.call<SessionSummary>("session.create", {});
+    const { token: guest } = await a.owner.call<{ token: string }>("invite.create", { sessionId: mine.id, level: "drive" });
+    expect((await get(`/media/${encodeURIComponent(ns)}/media/${file}`, guest)).status).toBe(404);
+    expect((await get(`/media/${encodeURIComponent(ns)}/media/${file}`, "")).status).toBe(401);
+    expect((await get(`/media/${encodeURIComponent(`@dev-nowhere/${session.id}`)}/media/${file}`)).status).toBe(502);
   });
 });
 

@@ -290,7 +290,7 @@ impl TeaCodeApp {
             if subagent_id.is_none() && self.active_subagent_id().is_some() {
                 self.focus_tab_by_id(&format!("{session_id}:chat"), cx);
             }
-            self.client.call("session.get", "session.get", json!({ "id": session_id, "previews": true }));
+            self.fetch_session(&session_id);
             self.request_context_usage(&session_id);
         }
         cx.notify();

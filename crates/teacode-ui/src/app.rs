@@ -973,6 +973,34 @@ impl SessionLiveState {
             }
         }
     }
+
+    /// `sections` of a session just fetched: the replies still being written
+    /// move out of them into the live ones, whole. The daemon sends each as far
+    /// as the deltas before it, so the next delta carries on where it ends;
+    /// what was here may lack its start (the window opened mid-reply, or the
+    /// connection dropped). A live reply that has landed goes; one the detail
+    /// doesn't know (an older daemon says nothing of them) stays as it is.
+    fn catch_up(&mut self, sections: &mut Vec<ChatSection>) {
+        self.streaming_sections.retain(|(id, _, _)| !sections.iter().any(|s| !s.streaming && s.id == *id));
+        if !sections.iter().any(|s| s.streaming) {
+            return;
+        }
+        let (open, landed): (Vec<_>, Vec<_>) = std::mem::take(sections).into_iter().partition(|s| s.streaming);
+        *sections = landed;
+        let mut known = std::mem::take(&mut self.streaming_sections);
+        for s in open {
+            let before = known.len();
+            known.retain(|(id, _, _)| *id != s.id);
+            if known.len() == before {
+                self.thinking(LiveStep::ReplyStarted);
+            }
+            if let Some(author) = s.author {
+                self.streaming_authors.insert(s.id.clone(), author);
+            }
+            self.streaming_sections.push((s.id, s.display_path, s.content));
+        }
+        self.streaming_sections.append(&mut known);
+    }
 }
 
 /// Sheets the desktop shell (the tray) can open from outside the window.
@@ -2664,8 +2692,13 @@ impl TeaCodeApp {
         }
     }
 
+    /// Asks for a session as it is now, with what its replies being written say so far.
+    fn fetch_session(&self, id: &str) {
+        self.client.call("session.get", "session.get", json!({ "id": id, "previews": true, "openReplies": true }));
+    }
+
     /// A session loaded (or reloaded) from the daemon.
-    fn apply_session_detail(&mut self, detail: SessionDetail, cx: &mut Context<Self>) {
+    fn apply_session_detail(&mut self, mut detail: SessionDetail, cx: &mut Context<Self>) {
         let id = detail.id.clone();
         let live = self.live_sessions.entry(id.clone()).or_default();
         live.streaming_active = detail.active_turn;
@@ -2679,9 +2712,9 @@ impl TeaCodeApp {
             live.active_turn_tokens = 0;
             live.active_turn_usage_percent = None;
             live.active_turn_usage_label = None;
-        } else {
-            live.streaming_sections
-                .retain(|(sid, _, _)| !detail.sections.iter().any(|s| &s.id == sid));
+        }
+        live.catch_up(&mut detail.sections);
+        if detail.active_turn {
             if let Some(in_flight) = detail.turns.iter().rev().find(|t| t.finished_at.is_none()) {
                 let same_turn = live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
                 live.active_turn_id = Some(in_flight.id.clone());
@@ -2699,9 +2732,14 @@ impl TeaCodeApp {
                 }
             }
         }
-        for sub in &detail.subagents {
+        for sub in &mut detail.subagents {
+            let sub_key = Self::live_key(&id, Some(&sub.id));
+            if let Some(sub_live) = self.live_sessions.get_mut(&sub_key) {
+                sub_live.catch_up(&mut sub.sections);
+            } else if sub.sections.iter().any(|s| s.streaming) {
+                self.live_sessions.entry(sub_key.clone()).or_default().catch_up(&mut sub.sections);
+            }
             if let Some(in_flight) = sub.turns.iter().rev().find(|t| t.finished_at.is_none()) {
-                let sub_key = Self::live_key(&id, Some(&sub.id));
                 let sub_live = self.live_sessions.entry(sub_key).or_default();
                 let same_turn = sub_live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
                 sub_live.streaming_active = true;
@@ -3468,7 +3506,7 @@ impl TeaCodeApp {
                 .unwrap_or_default();
             self.sync_cwd_from_session(summary_cwd.as_deref(), summary_pending.as_deref(), cx);
         }
-        self.client.call("session.get", "session.get", json!({ "id": id, "previews": true }));
+        self.fetch_session(&id);
         self.request_context_usage(&id);
         self.refresh_macros();
     }
@@ -8463,6 +8501,7 @@ impl TeaCodeApp {
     }
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
+        let session_id = self.active_session_id.as_deref().unwrap_or_default();
         let aliases = unique_aliases(&self.models);
         // Markdown (a heading, a list, code, a diagram) is drawn like a reply, mentions kept as chips;
         // plain prose keeps the bubble text below.
@@ -8958,7 +8997,7 @@ impl TeaCodeApp {
                         let cards: Vec<AnyElement> = msg
                             .attachments
                             .iter()
-                            .map(|att| self.render_sent_attachment_preview(att, cx))
+                            .map(|att| self.render_sent_attachment_preview(session_id, att, cx))
                             .collect();
                         d.child(div().flex().flex_wrap().gap(px(6.)).pt(px(2.)).children(cards))
                     })
@@ -8968,10 +9007,19 @@ impl TeaCodeApp {
 
     fn render_sent_attachment_preview(
         &self,
+        session_id: &str,
         att: &MediaAttachment,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = PathBuf::from(&att.path);
+        // Of a session on another machine: a picture is fetched to be shown,
+        // a video or sound (they can be big) only when it's clicked.
+        let remote = session_files::is_remote_session(session_id) && session_files::is_upload(session_id, &att.path);
+        let path = if remote && att.kind == MediaKind::Image {
+            session_files::look_up_upload(session_id, &att.path).filter(|l| l.exists).map(|l| l.path).unwrap_or_default()
+        } else {
+            PathBuf::from(&att.path)
+        };
+        let fetch = remote.then(|| (session_id.to_string(), att.path.clone()));
         let title = att.name.clone();
         let kind = att.kind;
         let mime = att.mime_type.clone();
@@ -9042,8 +9090,30 @@ impl TeaCodeApp {
             .cursor_pointer()
             .tooltip(tooltip("Click to expand preview", None))
             .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let path = match &fetch {
+                    None => path.clone(),
+                    Some((session, there)) => {
+                        let look = session_files::look_up_upload(session, there);
+                        if let Some(found) = look.as_ref().filter(|l| l.exists) {
+                            found.path.clone()
+                        } else {
+                            let gone = look.is_some_and(|l| l.gone());
+                            if gone {
+                                session_files::forget(session, there);
+                                session_files::look_up_upload(session, there);
+                            }
+                            let text = if gone {
+                                "Couldn't get it from the other device. Trying again\u{2026}"
+                            } else {
+                                "Getting it from the other device. Click again in a moment."
+                            };
+                            this.toast(text, gone, cx);
+                            return;
+                        }
+                    }
+                };
                 this.open_media_preview(
-                    path.clone(),
+                    path,
                     title.clone(),
                     kind,
                     Some(mime.clone()),
@@ -9289,6 +9359,7 @@ impl TeaCodeApp {
             subagent_id: None,
             created_at: String::new(),
             updated_at: String::new(),
+            streaming: true,
         };
         self.render_section_card(session_id, &section, false, true, place, cx)
     }
@@ -9945,7 +10016,8 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
-    fn render_image_row(&self, images: &[(&ToolRunInfo, PathBuf)], cx: &mut Context<Self>) -> AnyElement {
+    fn render_image_row(&self, session_id: &str, images: &[(&ToolRunInfo, PathBuf)], cx: &mut Context<Self>) -> AnyElement {
+        let remote = session_files::is_remote_session(session_id);
         div()
             .w_full()
             .min_w_0()
@@ -9956,19 +10028,23 @@ impl TeaCodeApp {
             .items_start()
             .gap(px(10.0))
             .children(images.iter().map(|(tool, path)| {
-                let file_name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| tool.title.clone());
+                let file_name =
+                    Some(file_chips::file_base_name(&path.to_string_lossy())).filter(|s| !s.is_empty()).unwrap_or_else(|| tool.title.clone());
                 let running = tool.status == ToolRunStatus::Running;
+                // On another machine: the copy fetched from there, once it has landed.
+                let look = remote.then(|| session_files::look_up(session_id, &path.to_string_lossy(), None));
+                if let Some(look) = look.as_ref().filter(|l| !l.exists) {
+                    return self.render_absent_picture(session_id, tool, file_name, look, path, cx);
+                }
+                let there = look.as_ref().map(|l| l.full.clone());
+                let path = &look.map_or_else(|| path.clone(), |l| l.path);
                 let path_for_click = path.clone();
                 let title_for_click = file_name.clone();
                 let tid_for_click = tool.id.clone();
                 let path_for_menu = path.clone();
                 let title_for_menu = file_name.clone();
                 let tid_for_menu = tool.id.clone();
-                let path_for_tip = path.to_string_lossy().to_string();
+                let path_for_tip = there.unwrap_or_else(|| path.to_string_lossy().to_string());
 
                 div()
                     .id(SharedString::from(format!("img-tile-{}", tool.id)))
@@ -10063,7 +10139,66 @@ impl TeaCodeApp {
                                     .child(file_name),
                             ),
                     )
+                    .into_any_element()
             }))
+            .into_any_element()
+    }
+
+    /// A tool's picture on another machine that isn't here (yet): the same tile, saying so.
+    fn render_absent_picture(
+        &self,
+        session_id: &str,
+        tool: &ToolRunInfo,
+        name: String,
+        look: &file_chips::FileLook,
+        there: &Path,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gone = look.gone();
+        let (session, raw) = (session_id.to_string(), there.to_string_lossy().into_owned());
+        let hint = if gone { format!("{} \u{b7} Click to try again", look.full) } else { look.full.clone() };
+        div()
+            .id(SharedString::from(format!("img-tile-{}", tool.id)))
+            .w(px(210.0))
+            .rounded(px(9.0))
+            .bg(colors::BG_SURFACE())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .tooltip(tooltip(hint, None))
+            .when(gone, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |_, _ev, _w, cx| {
+                    session_files::forget(&session, &raw);
+                    cx.notify();
+                }))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .h(px(144.0))
+                    .bg(colors::BG_VOID())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(if gone { "Image unavailable" } else { "Loading\u{2026}" }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.0))
+                    .text_color(colors::TEXT_SECONDARY())
+                    .child(name),
+            )
             .into_any_element()
     }
 
@@ -13902,11 +14037,12 @@ impl TeaCodeApp {
         }
         // Which rows stand alone and which stay in a shell call's card; a
         // `tc read` is drawn as a read wherever it ran (read_rows.rs).
+        let remote = session_files::is_remote_session(&session_id);
         let read_rows::Arranged { rows: arranged_tools, nested: nested_children } = read_rows::arrange(
             tools,
             &children_by_parent,
             Self::is_single_teacode_command,
-            |t| resolve_tool_image_path(t, session_cwd).is_some(),
+            |t| tool_picture(t, session_cwd, remote).is_some(),
         );
 
         let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len() + turns.len() + 1);
@@ -13963,7 +14099,7 @@ impl TeaCodeApp {
             |turn| self.turn_tools_closing(turn),
             // An image read is drawn as the image; a run holding a delegation shows it.
             |t| {
-                resolve_tool_image_path(t, session_cwd).is_some()
+                tool_picture(t, session_cwd, remote).is_some()
                     || nested_children.get(&t.id).is_some_and(|c| c.iter().any(|c| !turn_tools::folds_away(c)))
             },
         );
@@ -13975,10 +14111,10 @@ impl TeaCodeApp {
             match item {
                 TimelineItem::Tool(tool) => {
                     // Consecutive image reads share one row.
-                    if let Some(first) = resolve_tool_image_path(&tool, session_cwd) {
+                    if let Some(first) = tool_picture(&tool, session_cwd, remote) {
                         let mut images = vec![(tool, first)];
                         while let Some(TimelineItem::Tool(next)) = items.peek() {
-                            let Some(path) = resolve_tool_image_path(next, session_cwd) else { break };
+                            let Some(path) = tool_picture(next, session_cwd, remote) else { break };
                             let Some(TimelineItem::Tool(next)) = items.next() else { unreachable!() };
                             images.push((next, path));
                         }
@@ -14101,7 +14237,7 @@ impl TeaCodeApp {
             ConvRow::Empty => div().into_any_element(),
             ConvRow::Images(images) => {
                 let images: Vec<(&ToolRunInfo, PathBuf)> = images.iter().map(|(t, p)| (t, p.clone())).collect();
-                let el = self.render_image_row(&images, cx);
+                let el = self.render_image_row(&session_id, &images, cx);
                 self.reply_step_row(key, seg, el, true, cx)
             }
             ConvRow::User(msg) => {
@@ -15350,6 +15486,16 @@ fn resolve_markdown_media_path_for_section(
     Some(primary)
 }
 
+/// The picture a tool row is drawn as: its file here, or, for a `remote` session,
+/// its path on the machine that has it (`render_image_row` has it fetched).
+fn tool_picture(tool: &ToolRunInfo, cwd: Option<&str>, remote: bool) -> Option<PathBuf> {
+    if !remote {
+        return resolve_tool_image_path(tool, cwd);
+    }
+    let set = |p: &Option<String>| p.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    set(&tool.image_path).or_else(|| set(&tool.media_path).filter(|_| matches!(tool.media_kind, None | Some(MediaKind::Image))))
+}
+
 fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = tool.image_path.as_deref().filter(|s| !s.trim().is_empty()) {
         let p = resolve_candidate_path(raw, cwd);
@@ -16302,6 +16448,58 @@ mod tests {
         let gone = ToolRunInfo { path: Some(dir.join("gone.png").to_string_lossy().into_owned()), ..tool };
         assert_eq!(resolve_tool_image_path(&gone, None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session on another machine: the picture a tool read is asked for by its
+    /// path there, whether or not something here has the same path.
+    #[test]
+    fn a_remote_tools_picture_keeps_its_path_there() {
+        let there = "E:\\work\\reviews\\sheet_9.png";
+        let tool: ToolRunInfo = serde_json::from_value(serde_json::json!({
+            "id": "t1", "sessionId": "@dev-a/s1", "tool": "read", "title": "Read reviews/sheet_9.png", "status": "completed",
+            "command": null, "logPath": null, "path": there, "imagePath": there, "mediaPath": there, "mediaKind": "image",
+            "exitCode": 0, "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+        }))
+        .unwrap();
+        assert_eq!(tool_picture(&tool, Some("C:/here"), true), Some(PathBuf::from(there)));
+        let only_media = ToolRunInfo { image_path: None, ..tool };
+        assert_eq!(tool_picture(&only_media, None, true), Some(PathBuf::from(there)));
+        let clip = ToolRunInfo { media_kind: Some(MediaKind::Video), ..only_media.clone() };
+        assert_eq!(tool_picture(&clip, None, true), None);
+        // The device only hands out what a tool read, so a bare `path` isn't one.
+        let bare = ToolRunInfo { media_path: None, ..only_media };
+        assert_eq!(tool_picture(&bare, None, true), None);
+    }
+
+    /// Opened mid-reply: the fetched session brings the words sent before.
+    #[test]
+    fn a_reply_joined_midway_is_whole() {
+        let section = |id: &str, content: &str, streaming: bool| -> ChatSection {
+            let mut v = serde_json::json!({
+                "id": id, "path": format!("{id}.md"), "displayPath": format!("{id}.md"), "content": content, "pinned": false,
+                "createdAt": "", "updatedAt": "",
+            });
+            if streaming {
+                v["streaming"] = true.into();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let live_of = |l: &SessionLiveState| l.streaming_sections.iter().map(|(id, _, t)| (id.clone(), t.clone())).collect::<Vec<_>>();
+        let pair = |id: &str, t: &str| (id.to_string(), t.to_string());
+        let mut live = SessionLiveState::default();
+        for (id, text) in [("landed", "tail"), ("late", "of it")] {
+            live.streaming_sections.push((id.into(), format!("{id}.md"), text.into()));
+        }
+        let mut sections = vec![section("landed", "the whole tail", false), section("early", "First", true), section("late", "All of it", true)];
+        live.catch_up(&mut sections);
+        assert_eq!(sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["landed"]);
+        assert_eq!(live_of(&live), [pair("early", "First"), pair("late", "All of it")]);
+        // An older daemon names no open replies: what was heard stays.
+        live.catch_up(&mut vec![section("landed", "the whole tail", false)]);
+        assert_eq!(live_of(&live).len(), 2);
+        // Once written they're the session's own.
+        live.catch_up(&mut vec![section("early", "First", false), section("late", "All of it.", false)]);
+        assert!(live_of(&live).is_empty());
     }
 
     /// Live reasoning follows the turn: a reply that lands or a tool that starts

@@ -907,6 +907,9 @@ pub struct ChatSection {
     pub subagent_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Still being written: `content` is what there is so far (`session.get` with `openReplies`).
+    #[serde(default)]
+    pub streaming: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

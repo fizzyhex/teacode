@@ -12,6 +12,7 @@
     "./file-viewer": "./src/file-viewer.ts",
     "./mentions": "./src/mentions.ts",
     "./notification-content": "./src/notification-content.ts",
+    "./session-ref": "./src/session-ref.ts",
     "./svg-block": "./src/svg-block.ts",
     "./tip-pick": "./src/tip-pick.ts"
   },
