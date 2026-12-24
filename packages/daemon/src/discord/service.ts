@@ -300,6 +300,8 @@ export class DiscordService {
       if (!r) return;
       for (const [sessionId, t] of this.turns) if (t.sites.includes(host)) r.progress.refresh(sessionId);
     });
+    // A turn's model went from reading to reasoning, or its server took it up: its progress line says so.
+    const offCalls = engine.registry.calls.onChange((sessionId) => this.running?.progress.modelChanged(sessionId));
     // Guests' models are the owner's list: agents acting on a guest's turn can't reach others either.
     engine.setModelPolicy((c) => {
       if (c.author.via !== "discord" || c.author.kind !== "guest") return null;
@@ -311,6 +313,7 @@ export class DiscordService {
       off();
       offBrowser();
       offFavicons();
+      offCalls();
       engine.setModelPolicy(null);
       await this.queue(() => this.stop());
       this.engine = null;
@@ -618,6 +621,7 @@ export class DiscordService {
           const b = running.previews.button(sessionId, turnId);
           return b ? [b] : [];
         },
+        model: (sessionId) => this.engine?.registry.calls.phase(sessionId) ?? null,
         viewing: (sessionId) => this.viewing(running, this.turns.get(sessionId)),
         track: (p) => this.track(p),
         log: this.log,
@@ -1563,10 +1567,7 @@ export class DiscordService {
         return;
       case "thinking.delta":
         // Typing renews only while the agent reasons or writes its answer (presence.ts).
-        if (!e.subagentId) {
-          r.presence.active(e.sessionId);
-          r.progress.modelActive(e.sessionId);
-        }
+        if (!e.subagentId) r.presence.active(e.sessionId);
         return;
       case "tool.backgrounded":
         if (!e.subagentId) r.progress.toolDone(e.sessionId, e.toolId);
@@ -1595,7 +1596,6 @@ export class DiscordService {
         if (!e.subagentId) {
           this.noteSection(r, e.sessionId, e.sectionId);
           r.presence.active(e.sessionId);
-          r.progress.modelActive(e.sessionId);
         }
         return;
       case "section.updated": {

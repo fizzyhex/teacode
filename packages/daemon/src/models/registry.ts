@@ -27,6 +27,7 @@ import { PermissionBroker } from "./native/permissions.ts";
 import { OpenAICompatDiscovery, type RememberedModels } from "./openai-compat.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
+import { CallTracker } from "./call-tracker.ts";
 import { ServerLauncher, type RunningTurn } from "./server-launcher.ts";
 import type { ModelProviderAdapter, SteerRequest, SteerResult, StreamChunk, StreamRequest, ThinkingReplay, VendorEvent } from "./types.ts";
 
@@ -96,6 +97,8 @@ export class ModelRegistry {
   readonly openAICompat: OpenAICompatDiscovery | null;
   /** Starts and stops the owner's servers that have a `launch` in settings.json. */
   readonly launcher: ServerLauncher;
+  /** What each session's model is doing now (held up, reading, reasoning, writing). */
+  readonly calls: CallTracker;
   private turnsNow: () => readonly RunningTurn[] = () => [];
   readonly permissions: PermissionBroker;
   readonly providers: ProviderManager | null;
@@ -144,8 +147,15 @@ export class ModelRegistry {
     this.launcher = new ServerLauncher({
       endpoints: () => compat?.currentEndpoints() ?? [],
       turns: () => this.turnsNow(),
-      onState: () => this.applyServerStates(),
+      onState: () => {
+        this.applyServerStates();
+        this.calls.serversChanged();
+      },
       onServers: (ids) => this.refreshOpenAICompat(ids),
+    });
+    this.calls = new CallTracker({
+      serverState: (id) => this.launcher.state(id),
+      ownServer: (id) => compat?.providerIds().includes(id) ?? false,
     });
     compat?.setServerStates((id) => this.launcher.state(id));
     // Ollama chose a model's window (or another one): the row, and so the budget, follows.
@@ -502,9 +512,10 @@ export class ModelRegistry {
    * Before a step of teacode's own loop: the model's server is up, started if it wasn't (which
    * may first wait for turns on a model it can't run beside). Throws when it can't be.
    */
-  async ready(model: ModelInfo, sessionId: string, signal?: AbortSignal): Promise<void> {
+  async ready(model: ModelInfo, sessionId: string, signal?: AbortSignal, subagentId?: string): Promise<void> {
     if (!this.launcher.manages(model.provider)) return;
-    (await this.launcher.acquire(model.provider, { sessionId, signal })).release();
+    const up = this.launcher.acquire(model.provider, { sessionId, signal }).then((lease) => lease.release());
+    await (subagentId ? up : this.calls.prepare(sessionId, model.provider, up));
   }
 
   /** The background re-probe of endpoints that didn't answer (see scheduleOpenAICompatRetry). */
@@ -764,6 +775,10 @@ export class ModelRegistry {
   }
 
   stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    return this.calls.track(req, this.streamChecked(req));
+  }
+
+  private streamChecked(req: StreamRequest): AsyncIterable<StreamChunk> {
     const custom = this.customAdapters.get(req.model.provider) ?? this.customAdapters.get("*");
     if (custom) return custom.stream(req);
     const reason = this.unavailableReason(req.model);
@@ -791,6 +806,10 @@ export class ModelRegistry {
    * native vendor transports use their `sideCall` if they support one.
    */
   sideStream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    return this.calls.track({ ...req, tools: [], sessionKey: undefined, sessionId: undefined, subagentId: undefined }, this.sideStreamChecked(req));
+  }
+
+  private sideStreamChecked(req: StreamRequest): AsyncIterable<StreamChunk> {
     const clean: StreamRequest = { ...req, tools: [], sessionKey: undefined, sessionId: undefined, subagentId: undefined };
     const custom = this.customAdapters.get(clean.model.provider) ?? this.customAdapters.get("*");
     if (custom) return custom.sideCall ? custom.sideCall(clean) : custom.stream(clean);

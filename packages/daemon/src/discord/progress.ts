@@ -4,11 +4,14 @@
 // "🫧 Get message attachments". An icon-only Details button opens the same panel
 // the answer's does, with the tools so far; beside it, Preview Page while the
 // session has a headless browser tab open (page-preview.ts).
-//  - A tool's time counts only while it runs. Once the model has been left to itself
-//    for a while (it reads, thinks, or waits for a local server that answers one
-//    request at a time), the line says so, with that time: a one-second command
-//    before a minute of waiting is not a one-minute command.
-//  - Only for turns that call tools: until the first one, nothing shows.
+//  - A tool's time counts only while it runs. Between tools the line says what the
+//    model does (user, 2026-12-24; models/call-tracker.ts), in lowercase:
+//      🍵 put on hold (busy with another session)
+//      🍵 reading **~12k** `19s`
+//      🍵 brewing... **~1.2k** `19s`     with the end of its reasoning under it,
+//      🍵 writing... **~9.3k** `2m 21s`  for everyone to see
+//    The counts are estimates, brought up to date with the time. Lines in one
+//    channel share its edits: each waits the longer, the more there are.
 //  - One message, edited as new labels come, at most one edit per EDIT_GAP_MS
 //    (the latest label wins; Discord's edit limits stay far off).
 //  - Deleted when the turn ends, however it ends: the answer has its own Details.
@@ -19,6 +22,7 @@
 
 import { ButtonStyle, ComponentType, type APIButtonComponent } from "discord-api-types/v10";
 import { detailsCustomId, type AnswerTarget } from "./answer.ts";
+import type { ModelPhase } from "../models/call-tracker.ts";
 import type { EmojiSet } from "./emoji/sync.ts";
 import { buttonEmoji, glyph } from "./glyphs.ts";
 import type { Outlet } from "./outlet.ts";
@@ -30,15 +34,14 @@ import { escapeText } from "./render/inline.ts";
 export const PROGRESS_AFTER_MS = 10_000;
 /** The least time between two edits of a progress line. */
 export const EDIT_GAP_MS = 2_500;
-/** A tool running this long shows how long it has been going; a model left to itself this long is said to be the one at work. */
+/** A tool running this long shows how long it has been going; a finished one keeps the line half as long, then the model has it. */
 export const DURATION_AFTER_MS = 10_000;
-/** What the line says while the model is at work: before it has sent anything, and after. */
-export const WAITING_LABEL = "Waiting for the model";
-export const THINKING_LABEL = "Thinking";
 /** How often a shown duration is brought up to date. */
 export const TICK_MS = 5_000;
 /** The longest label shown. */
 const MAX_LABEL_CHARS = 120;
+/** The most of the reasoning's end shown under "brewing...": about a line. */
+const MAX_THOUGHT_CHARS = 80;
 
 /** Where a session's running turn would show its progress line, or null where it can't. */
 export interface ProgressPlace {
@@ -51,6 +54,8 @@ export interface ProgressDeps {
   emoji(): EmojiSet;
   /** More buttons after Details (Preview Page, while there's a page to preview). */
   buttons?(sessionId: string, turnId: string): APIButtonComponent[];
+  /** What the turn's model is doing now (models/call-tracker.ts), or null. */
+  model?(sessionId: string): ModelPhase | null;
   /** The sites the turn has opened so far (viewing.ts `viewingLine`), or "": a second line under the label. */
   viewing?(sessionId: string): string;
   track<T>(p: Promise<T>): Promise<T>;
@@ -66,10 +71,11 @@ interface Line {
   /** The latest tool label, since when it has run, and the text the message shows. */
   label: string | null;
   labelAt: number;
-  /** The tools running now, by id; since when there are none, and whether the model has sent anything since. */
+  /** The tools running now, by id, and since when there are none. */
   running: Set<string>;
   idleAt: number;
-  modelSpoke: boolean;
+  /** What the message shows, but for its numbers and the thought: when this changes it is edited without waiting for the next tick. */
+  shownKey: string | null;
   shown: string | null;
   /** The custom_ids of the extra buttons the message shows. */
   shownButtons: string;
@@ -80,6 +86,8 @@ interface Line {
   /** No progress line for this turn (nowhere to post, or no room). */
   skipped: boolean;
   out?: Outlet;
+  /** The channel it is in, where the bot can reach it (null: an interaction's message, with limits of its own). */
+  channel?: string | null;
   /** The post in flight, then the message's id (null: the post failed). */
   posting?: Promise<string | null>;
   /** What the post waits for first (a message it goes under; the line it replaces coming down). */
@@ -142,6 +150,45 @@ export function progressText(emoji: EmojiSet, label: string, runMs?: number): st
   return `${glyph(emoji, "thinking")} ${escapeText(clipped)}${labelTail(clipped, emoji)}${run}`.trim();
 }
 
+/** About how many tokens: "~320", "~1.2k", "~12k". */
+export function formatTokens(n: number): string {
+  if (n < 995) return `~${Math.max(10, Math.round(n / 10) * 10)}`;
+  return n < 9_950 ? `~${(n / 1000).toFixed(1).replace(/\.0$/, "")}k` : `~${Math.round(n / 1000)}k`;
+}
+
+/**
+ * The end of a reasoning as one line of plain text, or "": no formatting, links or mentions of
+ * its own (it can't ping anyone or show a preview), whole words, the word being written left out.
+ */
+export function thoughtTrail(thought: string): string {
+  let s = thought
+    .replace(/<(?:@[!&]?|#|a?:\w+:|t:)[^>\s]*>/g, " ")
+    .replace(/\bhttps?:\/\/(\S+)/gi, "$1")
+    .replace(/^[ \t]*(?:#{1,6}|>|[-+*])[ \t]+/gm, "")
+    .replace(/[`*~|]+/g, "")
+    .replace(/\s+/g, " ");
+  if (!/[\s.!?,;:)]$/.test(s)) s = s.slice(0, s.lastIndexOf(" ") + 1);
+  s = s.trim();
+  if (s.length > MAX_THOUGHT_CHARS) {
+    s = s.slice(-MAX_THOUGHT_CHARS);
+    s = `…${s.slice(s.indexOf(" ") + 1)}`;
+  }
+  return escapeText(s);
+}
+
+const HOLD_REASONS = { session: "busy with another session", model: "busy with another model", loading: "loading the model" } as const;
+
+/** What the model is doing, as the line says it (the user's wording, 2026-12-24: lowercase). */
+export function phaseText(emoji: EmojiSet, p: ModelPhase, now: number): string {
+  const cup = glyph(emoji, "thinking");
+  if (p.state === "hold") return `${cup} put on hold (${HOLD_REASONS[p.reason]})`.trim();
+  const said = p.state === "reading" ? "reading" : p.state === "brewing" ? "brewing..." : "writing...";
+  const tokens = p.tokens > 0 ? ` **${formatTokens(p.tokens)}**` : "";
+  const line = `${cup} ${said}${tokens} \`${formatRun(Math.max(0, now - p.since))}\``.trim();
+  const thought = p.state === "brewing" ? thoughtTrail(p.thought) : "";
+  return thought ? `${line}\n-# ${thought}` : line;
+}
+
 /** An icon-only Details button. */
 function detailsIcon(customId: string, emoji: EmojiSet): APIButtonComponent {
   return { type: ComponentType.Button, style: ButtonStyle.Secondary, custom_id: customId, emoji: buttonEmoji(emoji, "details") ?? { name: "📋" } };
@@ -159,10 +206,11 @@ export class ProgressLines {
   /** A main turn started: its line may show once it has run long enough. */
   started(sessionId: string, turnId: string): void {
     this.end(sessionId);
-    const line: Line = { turnId, label: null, labelAt: 0, running: new Set(), idleAt: 0, modelSpoke: false, shown: null, shownButtons: "", due: false, ended: false, skipped: false, lastEditAt: 0 };
+    const line: Line = { turnId, label: null, labelAt: 0, running: new Set(), idleAt: 0, shownKey: null, shown: null, shownButtons: "", due: false, ended: false, skipped: false, lastEditAt: 0 };
     this.lines.set(sessionId, line);
     line.timer = setTimeout(() => {
       line.due = true;
+      this.tick(sessionId, line);
       this.update(sessionId, line);
     }, this.deps.afterMs ?? PROGRESS_AFTER_MS);
     (line.timer as { unref?: () => void }).unref?.();
@@ -183,13 +231,12 @@ export class ProgressLines {
     const line = this.lines.get(sessionId);
     if (!line?.running.delete(toolId) || line.running.size > 0) return;
     line.idleAt = Date.now();
-    line.modelSpoke = false;
   }
 
-  /** The model sent something (thinking, or text). */
-  modelActive(sessionId: string): void {
+  /** The model went on to something else (reading, reasoning, writing, held up). */
+  modelChanged(sessionId: string): void {
     const line = this.lines.get(sessionId);
-    if (line) line.modelSpoke = true;
+    if (line) this.update(sessionId, line);
   }
 
   /** What the line's extra buttons are may have changed (a page opened or closed): the line follows. */
@@ -266,17 +313,28 @@ export class ProgressLines {
   }
 
   /**
-   * What the line says now: the latest label, and its time once it has run a while; the model
-   * instead, once no tool has run for that long; under it, the sites viewed.
+   * What the line says now: the latest tool's label, with its time once it has run a while; the
+   * model instead, once no tool has run for a little; under it, the sites viewed. Null: nothing yet.
+   * `key` is the same without what keeps growing (times, counts, the thought).
    */
-  private text(sessionId: string, line: Line): string {
+  private now(sessionId: string, line: Line): { text: string; key: string; fresh?: boolean } | null {
+    const now = Date.now();
+    const after = this.deps.durationAfterMs ?? DURATION_AFTER_MS;
     const idle = line.running.size === 0;
-    const run = Date.now() - (idle ? line.idleAt : line.labelAt);
-    const long = run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS);
-    const said = idle && long ? (line.modelSpoke ? THINKING_LABEL : WAITING_LABEL) : line.label!;
-    const label = progressText(this.deps.emoji(), said, long ? run : undefined);
+    const phase = idle && (line.label === null || now - line.idleAt >= after / 2) ? (this.deps.model?.(sessionId) ?? null) : null;
+    let text: string;
+    let key: string;
+    const fresh = phase?.state === "writing" && now - phase.since < after;
+    if (phase) {
+      text = phaseText(this.deps.emoji(), phase, now);
+      key = `${phase.state} ${phase.state === "hold" ? phase.reason : ""}`;
+    } else if (line.label !== null) {
+      const run = now - line.labelAt;
+      text = progressText(this.deps.emoji(), line.label, !idle && run >= after ? run : undefined);
+      key = `tool ${line.label}`;
+    } else return null;
     const viewing = this.deps.viewing?.(sessionId) ?? "";
-    return viewing ? `${label}\n-# ${viewing}` : label;
+    return viewing ? { text: `${text}\n-# ${viewing}`, key: `${key}\n${viewing}`, fresh } : { text, key, fresh };
   }
 
   private extra(sessionId: string, line: Line): APIButtonComponent[] {
@@ -295,25 +353,38 @@ export class ProgressLines {
     return { content, components: buttons.length ? [actionRow(buttons)] : [] };
   }
 
-  /** Whether the message shows what the line says now. */
-  private current(sessionId: string, line: Line): boolean {
-    return this.text(sessionId, line) === line.shown && ProgressLines.buttonsKey(this.extra(sessionId, line)) === line.shownButtons;
+  /** Whether the message shows what the line says now: all of it, or (`growth` false) all but what keeps growing. */
+  private current(sessionId: string, line: Line, growth: boolean): boolean {
+    const now = this.now(sessionId, line);
+    if (!now) return true;
+    const same = growth ? now.text === line.shown : now.key === line.shownKey;
+    return same && ProgressLines.buttonsKey(this.extra(sessionId, line)) === line.shownButtons;
   }
 
-  /** While the line is up, its time is kept current (an edit only when the text changed). */
+  /** The least time between two edits of this line: lines up in one channel share its edits. */
+  private gapOf(line: Line): number {
+    const channel = line.channel;
+    const beside = channel ? [...this.lines.values()].filter((l) => l.posting && l.channel === channel).length : 1;
+    return this.gap * Math.max(1, beside);
+  }
+
+  /** While the turn runs, the line's times and counts are kept current (an edit only when the text changed). */
   private tick(sessionId: string, line: Line): void {
     if (line.ticker || line.ended) return;
-    line.ticker = setInterval(() => this.scheduleEdit(sessionId, line), this.deps.tickMs ?? TICK_MS);
+    line.ticker = setInterval(() => this.update(sessionId, line, true), this.deps.tickMs ?? TICK_MS);
     (line.ticker as { unref?: () => void }).unref?.();
   }
 
-  private update(sessionId: string, line: Line): void {
-    if (line.ended || line.skipped || !line.due || !line.label) return;
+  private update(sessionId: string, line: Line, growth = false): void {
+    if (line.ended || line.skipped || !line.due) return;
     if (!line.posting) return this.post(sessionId, line);
-    this.scheduleEdit(sessionId, line);
+    this.scheduleEdit(sessionId, line, growth);
   }
 
   private post(sessionId: string, line: Line): void {
+    const now = this.now(sessionId, line);
+    // An answer being written is about to show itself: only a long one gets a line of its own first.
+    if (!now || (line.label === null && now.fresh)) return;
     const place = this.deps.place(sessionId);
     if (!place || !place.out.asideRoom()) {
       line.skipped = true;
@@ -321,10 +392,11 @@ export class ProgressLines {
     }
     const { out, target } = place;
     line.out = out;
-    const content = this.text(sessionId, line);
+    line.channel = out.channelOf("");
+    const content = now.text;
     line.shown = content;
+    line.shownKey = now.key;
     line.lastEditAt = Date.now();
-    this.tick(sessionId, line);
     const hold = line.hold;
     line.posting = this.deps
       .track(
@@ -359,9 +431,9 @@ export class ProgressLines {
   }
 
   /** The latest text goes up after the gap since the last edit; texts in between are skipped. */
-  private scheduleEdit(sessionId: string, line: Line): void {
-    if (line.ended || line.editTimer || !line.label || this.current(sessionId, line)) return;
-    const wait = Math.max(0, line.lastEditAt + this.gap - Date.now());
+  private scheduleEdit(sessionId: string, line: Line, growth = false): void {
+    if (line.ended || line.editTimer || this.current(sessionId, line, growth)) return;
+    const wait = Math.max(0, line.lastEditAt + this.gapOf(line) - Date.now());
     line.editTimer = setTimeout(() => {
       line.editTimer = undefined;
       void this.edit(sessionId, line);
@@ -371,10 +443,12 @@ export class ProgressLines {
 
   private async edit(sessionId: string, line: Line): Promise<void> {
     const id = await line.posting;
-    if (!id || line.ended || !line.out || !line.label) return;
-    if (this.current(sessionId, line)) return;
-    const content = this.text(sessionId, line);
+    if (!id || line.ended || !line.out) return;
+    const now = this.now(sessionId, line);
+    if (!now || this.current(sessionId, line, true)) return;
+    const content = now.text;
     line.shown = content;
+    line.shownKey = now.key;
     line.lastEditAt = Date.now();
     line.editing = this.deps
       .track(line.out.edit(id, { ...this.body(sessionId, line, content), allowed_mentions: { parse: [] } }))

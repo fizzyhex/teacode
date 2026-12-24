@@ -4539,7 +4539,7 @@ export class SessionEngine {
           // A model whose window the server chooses (Ollama without num_ctx): the one it runs with now.
           resolved = { ...resolved, model: await this.registry.withRuntimeContext(resolved.model, abortController.signal) };
           // A model whose server teacode starts itself: up before anything is asked of it.
-          await this.registry.ready(resolved.model, sessionId, abortController.signal);
+          await this.registry.ready(resolved.model, sessionId, abortController.signal, opts.subagentId);
           if (abortController.signal.aborted) break;
         }
         if (!opts.subagentId && !nativeAgent) {

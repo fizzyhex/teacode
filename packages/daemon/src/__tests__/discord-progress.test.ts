@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { StreamChunk } from "../models/types.ts";
-import { emoteText, formatRun, labelTail, progressText } from "../discord/progress.ts";
+import { emoteText, formatRun, formatTokens, labelTail, phaseText, progressText, thoughtTrail } from "../discord/progress.ts";
 import type { EmojiSet } from "../discord/emoji/sync.ts";
 import { SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
 import { discordHarness, EPHEMERAL, OWNER, text, until, type Harness } from "./support/discord-harness.ts";
@@ -28,7 +28,9 @@ afterEach(async () => {
 
 const AFTER_MS = 250;
 const GAP_MS = 150;
-const configured = () => h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS });
+const configured = (afterMs = AFTER_MS) => h.configured({ progressAfterMs: afterMs, progressEditGapMs: GAP_MS });
+/** Long enough for a first command to run on a busy machine, where a test needs it to end before the line is due. */
+const ROOMY_MS = 2_000;
 
 const tool = (id: string, title: string, command = `echo ${id}`): StreamChunk => ({
   type: "tool_call_done",
@@ -47,7 +49,7 @@ const isProgress = (p: { body: Record<string, any> }) =>
 
 describe("the progress line", () => {
   test("after the wait: the latest label, silent, replying to the prompt, with Details; edits coalesce; gone at the end", async () => {
-    await configured();
+    await configured(ROOMY_MS);
     h.adapter.plan = (i) =>
       i === 0
         ? toolsThenHold(tool("c1", "Get message attachments"))
@@ -90,24 +92,27 @@ describe("the progress line", () => {
     expect(h.posted.filter(isProgress)).toHaveLength(1);
   }, 20_000);
 
-  test("none for a quick turn, nor for a long one that calls no tools", async () => {
-    await configured();
+  test("none for a quick turn; a long one that calls no tools says what the model does", async () => {
+    await configured(ROOMY_MS);
     // Quick, with a tool.
     h.adapter.plan = (i) => (i === 0 ? [tool("c1", "Say hi"), { type: "done", stopReason: "toolUse" }] : text("Hi."));
     h.fake.dispatch("MESSAGE_CREATE", h.message());
     await until(() => h.posted.find((p) => p.body.content === "Hi."), "the quick answer");
     await h.server.discord.idle();
+    expect(h.posted.filter(isProgress)).toHaveLength(0);
     // Long, without a tool.
     h.adapter.gated = true;
     h.adapter.plan = () => text("Thought about it.");
     h.fake.dispatch("MESSAGE_CREATE", h.message());
     await until(() => h.adapter.calls.length >= 3, "the long turn");
-    await sleep(AFTER_MS * 2);
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    expect(line.body.content).toMatch(/^🍵 reading \*\*~[\d.]+k?\*\* `\d+s`$/);
     h.adapter.release();
     await until(() => h.posted.find((p) => p.body.content === "Thought about it."), "the long answer");
     await h.server.discord.idle();
     await sleep(AFTER_MS);
-    expect(h.posted.filter(isProgress)).toHaveLength(0);
+    expect(h.deleted).toContain(line.id);
+    expect(h.posted.filter(isProgress)).toHaveLength(1);
   }, 20_000);
 
   test("a turn started from the app in a bound channel shows one there too", async () => {
@@ -189,17 +194,63 @@ describe("a long-running tool's time", () => {
     h.adapter.release();
   }, 15_000);
 
-  test("a wait for the model isn't the tool's: the line says whose it is, with a time of its own", async () => {
+  test("between tools the line says what the model does, with a time of its own", async () => {
     await h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS, progressDurationAfterMs: 700, progressTickMs: 100 });
     h.adapter.plan = (i) => (i === 0 ? toolsThenHold(tool("c1", "Render the clip")) : text("Done, the clip is rendered."));
     h.fake.dispatch("MESSAGE_CREATE", h.message());
     const line = await until(() => h.posted.find(isProgress), "the progress line");
     expect(line.body.content).toBe(`🍵 Render the clip${labelTail("Render the clip")}`);
     const waiting = await until(() => h.edits.get(line.id)?.find((e: any) => /`1s`$/.test(e.content)), "the wait shown", 5_000);
-    expect(waiting.content).toBe(`🍵 Waiting for the model${labelTail("Waiting for the model")} \`1s\``);
+    expect(waiting.content).toMatch(/^🍵 reading \*\*~[\d.]+k?\*\* `1s`$/);
     expect(h.edits.get(line.id)!.some((e: any) => /Render the clip.*`/.test(e.content))).toBe(false);
     h.adapter.release();
   }, 15_000);
+
+  test("its reasoning shows under \"brewing...\", kept current without an edit for every piece", async () => {
+    await h.configured({ progressAfterMs: 100, progressEditGapMs: 50, progressDurationAfterMs: 200, progressTickMs: 400 });
+    const pieces = Array.from({ length: 60 }, (_, i) => `Peg ${i} goes above the **board**. `);
+    h.adapter.stream = async function* () {
+      for (const delta of pieces) {
+        yield { type: "thinking_delta", delta } as StreamChunk;
+        await sleep(30);
+      }
+      yield* text("Drawn.");
+    };
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    expect(line.body.content).toMatch(/^🍵 brewing\.\.\. \*\*~\d+\*\* `\d+s`\n-# .*Peg \d+ goes above the board\.$/);
+    await until(() => h.posted.find((p) => p.body.content === "Drawn."), "the answer");
+    await h.server.discord.idle();
+    const edits = h.edits.get(line.id) ?? [];
+    expect(edits.length).toBeGreaterThan(1);
+    // 1.8 s of reasoning at a tick of 0.4 s, and the step to writing.
+    expect(edits.length).toBeLessThan(8);
+    expect(h.deleted).toContain(line.id);
+  }, 15_000);
+
+  test("what the model does, in words", () => {
+    const at = (p: Parameters<typeof phaseText>[1]) => phaseText({ get: () => undefined } as unknown as EmojiSet, p, 100_000);
+    expect(at({ state: "hold", reason: "session" })).toBe("🍵 put on hold (busy with another session)");
+    expect(at({ state: "hold", reason: "model" })).toBe("🍵 put on hold (busy with another model)");
+    expect(at({ state: "hold", reason: "loading" })).toBe("🍵 put on hold (loading the model)");
+    expect(at({ state: "reading", tokens: 12_345, since: 81_000 })).toBe("🍵 reading **~12k** `19s`");
+    expect(at({ state: "reading", tokens: 0, since: 81_000 })).toBe("🍵 reading `19s`");
+    expect(at({ state: "brewing", tokens: 1_210, since: 81_000, thought: "" })).toBe("🍵 brewing... **~1.2k** `19s`");
+    expect(at({ state: "brewing", tokens: 1_210, since: 81_000, thought: "Ball above the pegs. " })).toBe("🍵 brewing... **~1.2k** `19s`\n-# Ball above the pegs.");
+    expect(at({ state: "writing", tokens: 9_300, since: 0 })).toBe("🍵 writing... **~9.3k** `1m 40s`");
+    expect([3, 322, 994, 996, 9_949, 9_951, 25_099].map(formatTokens)).toEqual(["~10", "~320", "~990", "~1k", "~9.9k", "~10k", "~25k"]);
+  });
+
+  test("a thought is one short plain line that can't ping, link or format", () => {
+    expect(thoughtTrail("")).toBe("");
+    expect(thoughtTrail("One\n\n# Two\n- three four")).toBe("One Two three");
+    expect(thoughtTrail("ask <@123> or <@&9> in <#4>, @everyone. ")).toBe("ask or in , @\u200beveryone.");
+    expect(thoughtTrail("see https://example.com/a and ||this|| `code` ")).toBe("see example.com/a and this code");
+    expect(thoughtTrail("a_b_c [x](y) ")).toBe("a\\_b\\_c \\[x\\](y)");
+    const long = thoughtTrail(`${"word ".repeat(100)}and the end. `);
+    expect(long.length).toBeLessThanOrEqual(81);
+    expect(long).toMatch(/^…word .*and the end\.$/);
+  });
 
   test("formatRun", () => {
     expect(formatRun(42_400)).toBe("42s");
