@@ -4,6 +4,10 @@
 // "🫧 Get message attachments". An icon-only Details button opens the same panel
 // the answer's does, with the tools so far; beside it, Preview Page while the
 // session has a headless browser tab open (page-preview.ts).
+//  - A tool's time counts only while it runs. Once the model has been left to itself
+//    for a while (it reads, thinks, or waits for a local server that answers one
+//    request at a time), the line says so, with that time: a one-second command
+//    before a minute of waiting is not a one-minute command.
 //  - Only for turns that call tools: until the first one, nothing shows.
 //  - One message, edited as new labels come, at most one edit per EDIT_GAP_MS
 //    (the latest label wins; Discord's edit limits stay far off).
@@ -26,8 +30,11 @@ import { escapeText } from "./render/inline.ts";
 export const PROGRESS_AFTER_MS = 10_000;
 /** The least time between two edits of a progress line. */
 export const EDIT_GAP_MS = 2_500;
-/** A tool running this long shows how long it has been going. */
+/** A tool running this long shows how long it has been going; a model left to itself this long is said to be the one at work. */
 export const DURATION_AFTER_MS = 10_000;
+/** What the line says while the model is at work: before it has sent anything, and after. */
+export const WAITING_LABEL = "Waiting for the model";
+export const THINKING_LABEL = "Thinking";
 /** How often a shown duration is brought up to date. */
 export const TICK_MS = 5_000;
 /** The longest label shown. */
@@ -59,6 +66,10 @@ interface Line {
   /** The latest tool label, since when it has run, and the text the message shows. */
   label: string | null;
   labelAt: number;
+  /** The tools running now, by id; since when there are none, and whether the model has sent anything since. */
+  running: Set<string>;
+  idleAt: number;
+  modelSpoke: boolean;
   shown: string | null;
   /** The custom_ids of the extra buttons the message shows. */
   shownButtons: string;
@@ -148,7 +159,7 @@ export class ProgressLines {
   /** A main turn started: its line may show once it has run long enough. */
   started(sessionId: string, turnId: string): void {
     this.end(sessionId);
-    const line: Line = { turnId, label: null, labelAt: 0, shown: null, shownButtons: "", due: false, ended: false, skipped: false, lastEditAt: 0 };
+    const line: Line = { turnId, label: null, labelAt: 0, running: new Set(), idleAt: 0, modelSpoke: false, shown: null, shownButtons: "", due: false, ended: false, skipped: false, lastEditAt: 0 };
     this.lines.set(sessionId, line);
     line.timer = setTimeout(() => {
       line.due = true;
@@ -158,12 +169,27 @@ export class ProgressLines {
   }
 
   /** The main turn called a tool, labelled `label`. */
-  tool(sessionId: string, label: string): void {
+  tool(sessionId: string, toolId: string, label: string): void {
     const line = this.lines.get(sessionId);
     if (!line || line.ended || !label.trim()) return;
-    if (label !== line.label) line.labelAt = Date.now();
+    if (label !== line.label || line.running.size === 0) line.labelAt = Date.now();
+    line.running.add(toolId);
     line.label = label;
     this.update(sessionId, line);
+  }
+
+  /** That tool is done, or goes on in the background: with none left, it's the model's turn. */
+  toolDone(sessionId: string, toolId: string): void {
+    const line = this.lines.get(sessionId);
+    if (!line?.running.delete(toolId) || line.running.size > 0) return;
+    line.idleAt = Date.now();
+    line.modelSpoke = false;
+  }
+
+  /** The model sent something (thinking, or text). */
+  modelActive(sessionId: string): void {
+    const line = this.lines.get(sessionId);
+    if (line) line.modelSpoke = true;
   }
 
   /** What the line's extra buttons are may have changed (a page opened or closed): the line follows. */
@@ -239,10 +265,16 @@ export class ProgressLines {
     ).catch((err: unknown) => this.deps.log(`discord: removing the progress line failed: ${describe(err)}`));
   }
 
-  /** What the line says now: the latest label, and its time once it has run a while; under it, the sites viewed. */
+  /**
+   * What the line says now: the latest label, and its time once it has run a while; the model
+   * instead, once no tool has run for that long; under it, the sites viewed.
+   */
   private text(sessionId: string, line: Line): string {
-    const run = Date.now() - line.labelAt;
-    const label = progressText(this.deps.emoji(), line.label!, run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS) ? run : undefined);
+    const idle = line.running.size === 0;
+    const run = Date.now() - (idle ? line.idleAt : line.labelAt);
+    const long = run >= (this.deps.durationAfterMs ?? DURATION_AFTER_MS);
+    const said = idle && long ? (line.modelSpoke ? THINKING_LABEL : WAITING_LABEL) : line.label!;
+    const label = progressText(this.deps.emoji(), said, long ? run : undefined);
     const viewing = this.deps.viewing?.(sessionId) ?? "";
     return viewing ? `${label}\n-# ${viewing}` : label;
   }

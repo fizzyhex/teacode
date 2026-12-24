@@ -1563,11 +1563,17 @@ export class DiscordService {
         return;
       case "thinking.delta":
         // Typing renews only while the agent reasons or writes its answer (presence.ts).
-        if (!e.subagentId) r.presence.active(e.sessionId);
+        if (!e.subagentId) {
+          r.presence.active(e.sessionId);
+          r.progress.modelActive(e.sessionId);
+        }
+        return;
+      case "tool.backgrounded":
+        if (!e.subagentId) r.progress.toolDone(e.sessionId, e.toolId);
         return;
       case "tool.started":
         if (!e.subagentId) {
-          r.progress.tool(e.sessionId, e.tool.title || e.tool.tool);
+          r.progress.tool(e.sessionId, e.tool.id, e.tool.title || e.tool.tool);
           this.checkLive(r, e.sessionId);
         }
         return;
@@ -1589,6 +1595,7 @@ export class DiscordService {
         if (!e.subagentId) {
           this.noteSection(r, e.sessionId, e.sectionId);
           r.presence.active(e.sessionId);
+          r.progress.modelActive(e.sessionId);
         }
         return;
       case "section.updated": {
@@ -1612,7 +1619,10 @@ export class DiscordService {
       case "tool.finished": {
         if (e.subagentId?.startsWith("btw-")) return;
         const t = this.turns.get(e.sessionId);
-        if (!e.subagentId) t?.tools.add(e.tool.id);
+        if (!e.subagentId) {
+          t?.tools.add(e.tool.id);
+          r.progress.toolDone(e.sessionId, e.tool.id);
+        }
         const hosts = viewedHosts(e.tool).filter((h) => t && !t.sites.includes(h));
         if (t && hosts.length) {
           t.sites.push(...hosts);

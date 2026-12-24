@@ -30,11 +30,11 @@ const AFTER_MS = 250;
 const GAP_MS = 150;
 const configured = () => h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS });
 
-const tool = (id: string, title: string): StreamChunk => ({
+const tool = (id: string, title: string, command = `echo ${id}`): StreamChunk => ({
   type: "tool_call_done",
   id,
   name: "bash",
-  arguments: { command: `echo ${id}`, title },
+  arguments: { command, title },
 });
 /** One step's tool calls, then the turn holds (the next model call waits) until released. */
 const toolsThenHold = (...calls: StreamChunk[]): StreamChunk[] => {
@@ -179,13 +179,25 @@ describe("progress line endings", () => {
 describe("a long-running tool's time", () => {
   test("shown once the tool has run a while, and kept current", async () => {
     await h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS, progressDurationAfterMs: 400, progressTickMs: 200 });
-    h.adapter.plan = (i) => (i === 0 ? toolsThenHold(tool("c1", "Render the clip")) : text("Done, the clip is rendered."));
+    h.adapter.plan = (i) => (i === 0 ? toolsThenHold(tool("c1", "Render the clip", "sleep 4")) : text("Done, the clip is rendered."));
     h.fake.dispatch("MESSAGE_CREATE", h.message());
     const line = await until(() => h.posted.find(isProgress), "the progress line");
     expect(line.body.content).toBe(`🍵 Render the clip${labelTail("Render the clip")}`);
     const timed = await until(() => h.edits.get(line.id)?.find((e: any) => /`\d+s`$/.test(e.content)), "the time shown");
     expect(timed.content.startsWith(`🍵 Render the clip${labelTail("Render the clip")} \``)).toBe(true);
     await until(() => h.edits.get(line.id)?.find((e: any) => /`1s`$/.test(e.content)), "the time kept current", 5_000);
+    h.adapter.release();
+  }, 15_000);
+
+  test("a wait for the model isn't the tool's: the line says whose it is, with a time of its own", async () => {
+    await h.configured({ progressAfterMs: AFTER_MS, progressEditGapMs: GAP_MS, progressDurationAfterMs: 700, progressTickMs: 100 });
+    h.adapter.plan = (i) => (i === 0 ? toolsThenHold(tool("c1", "Render the clip")) : text("Done, the clip is rendered."));
+    h.fake.dispatch("MESSAGE_CREATE", h.message());
+    const line = await until(() => h.posted.find(isProgress), "the progress line");
+    expect(line.body.content).toBe(`🍵 Render the clip${labelTail("Render the clip")}`);
+    const waiting = await until(() => h.edits.get(line.id)?.find((e: any) => /`1s`$/.test(e.content)), "the wait shown", 5_000);
+    expect(waiting.content).toBe(`🍵 Waiting for the model${labelTail("Waiting for the model")} \`1s\``);
+    expect(h.edits.get(line.id)!.some((e: any) => /Render the clip.*`/.test(e.content))).toBe(false);
     h.adapter.release();
   }, 15_000);
 

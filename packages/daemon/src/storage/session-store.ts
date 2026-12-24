@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile, appendFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile, appendFile } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -515,6 +515,47 @@ async function mapReads<T, R>(items: readonly T[], fn: (item: T) => Promise<R>):
 
 /** Reads the session's log, or a subagent's. */
 type LogReader = (subagentId?: string) => Promise<SessionLogEntry[]>;
+
+/** How much of a log's end is read at first to find its last entry. */
+const TAIL_BYTES = 16_384;
+
+/**
+ * The id of a log's last readable entry (null: none), read from the file's end: every step of a
+ * turn appends, and reading the whole log each time cost more the longer the session.
+ */
+export async function lastEntryId(logPath: string, tailBytes = TAIL_BYTES): Promise<string | null> {
+  const file = await open(logPath, "r").catch(() => null);
+  if (!file) return null;
+  try {
+    const { size } = await file.stat();
+    for (let want = tailBytes; ; want *= 8) {
+      const start = Math.max(0, size - want);
+      const buf = Buffer.alloc(size - start);
+      let got = 0;
+      while (got < buf.length) {
+        const { bytesRead } = await file.read(buf, got, buf.length - got, start + got);
+        if (bytesRead === 0) break;
+        got += bytesRead;
+      }
+      const lines = buf.toString("utf8", 0, got).split(/\r?\n/);
+      // The first line may have begun before `start` (and been cut inside a character).
+      if (start > 0) lines.shift();
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i]!.trim()) continue;
+        try {
+          return (JSON.parse(lines[i]!) as SessionLogEntry).id;
+        } catch {
+          // A partial line after an abrupt crash: the one before it counts.
+        }
+      }
+      if (start === 0) return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    await file.close();
+  }
+}
 
 export class SessionStore {
   readonly paths: StoragePaths;
@@ -1142,8 +1183,7 @@ export class SessionStore {
     subagentId?: string,
   ): Promise<SessionLogEntry> {
     const logPath = join(getSessionChatDir(this.paths, sessionId, subagentId), "session.jsonl");
-    const existing = await this.readLog(sessionId, subagentId);
-    const parentId = existing.length > 0 ? existing[existing.length - 1]!.id : null;
+    const parentId = await lastEntryId(logPath);
 
     const fullEntry = {
       ...entry,
