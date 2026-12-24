@@ -41,6 +41,29 @@ Everyday setup: 4,485 tokens 6.4 s to the first token, 14,948 tokens 13.8 s, the
 that grows from 10,500 tokens by 600 at a time, each step starts after 2.7–4.0 s, because the earlier prompt is reused.
 Right after a load the first long prompt takes about twice as long: the experts have to come from the disk.
 
+## 64K context
+
+24 December 2026: 32K and 64K one after the other, everything else as in U. **64K is in use since.** The same 3,897
+experts fit on the card with both. During the 32K run two people were chatting, so waits in the queue are left out of its first tokens.
+
+| | 32K | 64K |
+| --- | --- | --- |
+| Chat, warm | 70.1 (58.5) | 70.5 (60.9) |
+| Coding | 67.3 (60.0) | 61.7 (60.5), soon after a load |
+| Editing | 72.1 (63.0) | 71.7 (64.8) |
+| Image | 73.6 (58.6) | 73.4 (59.0) |
+| First token, 4,490 tokens | 22.0 s, 14.0 s | 17.5 s, 8.1 s |
+| First token, 13,190 tokens | 21.4 s, 20.7 s | 15.7 s, 17.0 s |
+| First token, 44,040 tokens | doesn't fit | 25.2 s, 23.9 s, then 55 tok/s |
+| Each step of a conversation growing from 8,700 tokens | 2.8-4.0 s | 3.3-4.9 s |
+| Each step of a conversation growing from 39,600 tokens | doesn't fit | 3.3-3.9 s |
+| Peak on the card | 23.2 GB | 22.9 GB |
+| Lowest free RAM | 6.8 GiB | 7.7 GiB |
+
+Three facts hidden in a prompt of 54,367 tokens were all found (37.7 s in all). teacode condenses a conversation at
+about 55,700 tokens instead of 24,800. Prompts of 4,500 and 13,000 tokens took two to three times as long to read as on
+22 December, with both sizes; we haven't found out why.
+
 ## Memory
 
 Peak 22.7 of 24 GB on the card, with images on or off. Lowest free RAM about 7 GiB; `guard-nano.ps1` hands pages back

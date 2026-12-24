@@ -11,7 +11,7 @@ rem Two switches of the local build (local-changes.patch): VRAM the plan leaves 
 set "SEPPIA_PLAN_HEADROOM_MB=1024"
 set "SEPPIA_STAGE_THREADS=8"
 set "LOG=%HERE%\logs\uncensored"
-set "TUNE=--ctx 32768 --drafter none --vision dynamic --checkpoint-slots 2 --lm-head-q6"
+set "TUNE=--ctx 65536 --drafter none --vision dynamic --checkpoint-slots 2 --lm-head-q6"
 if not "%~1"=="" set "TUNE=%*"
 if not exist %HERE%\logs mkdir %HERE%\logs
 if exist %LOG%.log move /y %LOG%.log %LOG%.previous.log >nul
