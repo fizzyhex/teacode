@@ -44,7 +44,7 @@ Right after a load the first long prompt takes about twice as long: the experts 
 ## 64K context
 
 24 December 2026: 32K and 64K one after the other, everything else as in U. **64K is in use since.** The same 3,897
-experts fit on the card with both. During the 32K run two people were chatting, so waits in the queue are left out of its first tokens.
+experts fit on the card with both. During the 32K run other sessions were using Nano too, so waits in the queue are left out of its first tokens.
 
 | | 32K | 64K |
 | --- | --- | --- |
