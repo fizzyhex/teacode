@@ -10,7 +10,7 @@
 //   <root>\cli-<hash>\tc.js                         from source: the bundled tc CLI
 //   <root>\cli-<hash>\uv.exe                        a copy of the uv on PATH, when there is one
 //   <root>\python\                                  the shared Python (python.ts)
-//   <root>\tools\                                   pandoc, ImageMagick, ripgrep, a copied ffmpeg (toolchain.ts)
+//   <root>\tools\                                   pandoc, ImageMagick, ripgrep, Remotion, a copied ffmpeg (toolchain.ts)
 //   <root>\sessions\<id>\                           each sandboxed session's own folder (tmp, home, caches; on macOS/Linux too, under ~/.teacode/sandbox)
 //   <root>\work\<name>\                             the working folder a sandboxed session gets when it has none
 //

@@ -489,7 +489,7 @@ export function DeviceSettingsGroups({
             />
             <SettingRow
               title="Sandbox toolchain"
-              sub="Adds pandoc, ImageMagick, and ripgrep inside sandboxed sessions (plus system ffmpeg)."
+              sub="Adds pandoc, ImageMagick, ripgrep and Remotion (video) inside sandboxed sessions, plus system ffmpeg. About 230 MB to download, most of it Remotion."
               control={
                 <Switch
                   on={settings.sandboxTools?.toolchain === true}
@@ -505,6 +505,7 @@ export function DeviceSettingsGroups({
                     `ImageMagick: ${deviceDependencies.value.sandboxToolchain.imagemagick}`,
                     `ripgrep: ${deviceDependencies.value.sandboxToolchain.ripgrep}`,
                     `ffmpeg: ${deviceDependencies.value.sandboxToolchain.ffmpeg}`,
+                    ...(deviceDependencies.value.sandboxToolchain.remotion ? [`Remotion: ${deviceDependencies.value.sandboxToolchain.remotion}`] : []),
                   ].join(" · ")}
                 </div>
               )}

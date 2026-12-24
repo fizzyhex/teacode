@@ -456,6 +456,8 @@ interface ActiveProcess {
   onHoldsReleased?: () => void;
   /** `tc wait` calls blocked on it; when one gets its result, no "finished" note is needed. */
   waiters: number;
+  /** When it last printed something (its start, until then): a `tc wait` on a silent shell ends itself. */
+  lastOutputAt?: number;
   /** Settles once it has ended and its result is recorded. */
   ended?: Promise<{ exitCode: number | null; text: string }>;
   /** Bash's MSYS pid, its process group (from the start marker; see killProcessTree). */
@@ -515,10 +517,15 @@ export interface ShellEnding {
   signal?: string;
 }
 
+/** How much of a running shell's last output a `tc wait` that ends early shows. */
+const WAIT_TAIL_LINES = 15;
+const WAIT_TAIL_CHARS = 1_500;
+
 /** How a `tc wait` on a shell came out. */
 export type ShellWaitResult =
   | { state: "done"; exitCode: number | null; text: string }
-  | { state: "running"; logDisplayPath: string }
+  /** `message`: the wait ended early because one arrived for the waiting agent. `quietMs`: how long it has printed nothing. */
+  | { state: "running"; logDisplayPath: string; quietMs: number; tail: string; message?: boolean }
   | { state: "unknown" };
 
 function numberFromEnv(name: string, fallback: number): number {
@@ -638,6 +645,8 @@ export class ShellManager {
   private agentEnv: ((sessionId: string, subagentId?: string) => Record<string, string | undefined>) | null = null;
   /** Waits and caps (see ShellLimits); the defaults, or the env's. */
   readonly limits: ShellLimits;
+  /** Open `tc wait` requests (see endWaits). */
+  private readonly waits = new Set<{ sessionId: string; subagentId?: string; end: () => void }>();
   /** Ended shells' results for `tc wait`, newest last. */
   private readonly ended = new Map<string, { sessionId: string; exitCode: number | null; text: string }>();
   /** MCP calls cancelled before their shell started (see cancelCall). */
@@ -1137,6 +1146,7 @@ export class ShellManager {
     const emit = (text: string) => {
       if (!text) return;
       entry.output.append(text);
+      entry.lastOutputAt = Date.now();
       toLog(text);
       this.callbacks.onOutput?.(opts.sessionId, id, text, opts.subagentId);
       for (const listener of entry.listeners) listener(text);
@@ -1715,29 +1725,51 @@ export class ShellManager {
    * `tc wait`: block until a shell of this session ends, for at most
    * `timeoutMs`. Its result, once ended, is what a foreground run would have
    * returned (and the agent gets no separate "finished" note for it).
+   * `endWaits` for the waiting agent (`subagentId`) ends it early.
    */
-  async waitForShell(sessionId: string, shellId: string, timeoutMs: number): Promise<ShellWaitResult> {
+  async waitForShell(sessionId: string, shellId: string, timeoutMs: number, subagentId?: string): Promise<ShellWaitResult> {
     const entry = this.active.get(shellId);
     if (entry && entry.sessionId === sessionId && !entry.isInteractive && entry.ended) {
       entry.waiters++;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const wait = { sessionId, subagentId, end: () => {} };
+      this.waits.add(wait);
       try {
         const res = await Promise.race([
           entry.ended,
+          new Promise<"message">((r) => {
+            wait.end = () => r("message");
+          }),
           new Promise<null>((r) => {
             timer = setTimeout(() => r(null), Math.max(0, timeoutMs));
           }),
         ]);
-        if (res) return { state: "done", exitCode: res.exitCode, text: res.text };
-        return { state: "running", logDisplayPath: entry.logDisplayPath };
+        if (res && res !== "message") return { state: "done", exitCode: res.exitCode, text: res.text };
+        return {
+          state: "running",
+          logDisplayPath: entry.logDisplayPath,
+          quietMs: Date.now() - (entry.lastOutputAt ?? (Date.parse(entry.info.startedAt) || Date.now())),
+          tail: entry.output.toString().trimEnd().split("\n").slice(-WAIT_TAIL_LINES).join("\n").slice(-WAIT_TAIL_CHARS),
+          ...(res === "message" ? { message: true } : {}),
+        };
       } finally {
         clearTimeout(timer);
+        this.waits.delete(wait);
         entry.waiters--;
       }
     }
     const ended = this.ended.get(shellId);
     if (ended && ended.sessionId === sessionId) return { state: "done", exitCode: ended.exitCode, text: ended.text };
     return { state: "unknown" };
+  }
+
+  /**
+   * A message arrived for this agent mid-turn, which it reads at its next step:
+   * end its `tc wait`s, so it doesn't sit behind a shell that may never end.
+   * The shells themselves run on.
+   */
+  endWaits(sessionId: string, subagentId?: string): void {
+    for (const w of this.waits) if (w.sessionId === sessionId && w.subagentId === subagentId) w.end();
   }
 
   private rememberEnded(id: string, sessionId: string, exitCode: number | null, text: string): void {

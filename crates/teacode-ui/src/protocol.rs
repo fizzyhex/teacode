@@ -474,6 +474,9 @@ pub struct SandboxToolchainDependencyInfo {
     pub ripgrep: String,
     #[serde(default)]
     pub ffmpeg: String,
+    /// Empty: an older daemon.
+    #[serde(default)]
+    pub remotion: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

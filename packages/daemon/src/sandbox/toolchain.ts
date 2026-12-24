@@ -6,6 +6,7 @@
 //   <root>/tools/pandoc/3.11/pandoc[.exe]
 //   <root>/tools/ripgrep/14.1.1/rg[.exe]
 //   <root>/tools/imagemagick/7.1.2-36/…            the portable build whole (magick and its config)
+//   <root>/tools/remotion/<version>-<kit>/…        Remotion and its Chrome (remotion.ts)
 //   <root>/tools/ffmpeg/<stamp hash>/ffmpeg[.exe]  Windows: a copy of an ffmpeg inside the user's profile
 //
 // Like the shared Python they are set up lazily, in the background, the
@@ -27,6 +28,7 @@ import { chmod, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { installRemotion, REMOTION_VERSION, remotionReady, remotionUnavailable, type RemotionKitOptions } from "./remotion.ts";
 import { renameSettled, stageDir } from "./staging.ts";
 
 export interface ToolAsset {
@@ -112,14 +114,14 @@ const RETRY_AFTER_MS = 30 * 60_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const EXTRACT_TIMEOUT_MS = 5 * 60_000;
 
-const execFileAsync = promisify(execFile);
+export const execFileAsync = promisify(execFile);
 
 /** bsdtar: Windows' own (System32, libarchive: zip, tar.*, 7z), the system's elsewhere. */
 export function tarExe(platform: NodeJS.Platform = process.platform): string {
   return platform === "win32" ? join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32", "tar.exe") : "tar";
 }
 
-function failure(error: unknown): string {
+export function failure(error: unknown): string {
   const e = error as { stderr?: string; message?: string };
   return (e.stderr?.trim().split(/\r?\n/).slice(-3).join(" ") || e.message || String(error)).slice(0, 400);
 }
@@ -142,7 +144,7 @@ function toolBinary(root: string, release: ToolRelease, asset: ToolAsset, platfo
 }
 
 /** Downloads `url` and checks it against the pinned sha256; refuses anything else. */
-async function download(url: string, sha256: string, get: typeof fetch): Promise<Uint8Array> {
+export async function download(url: string, sha256: string, get: typeof fetch): Promise<Uint8Array> {
   const res = await get(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS), redirect: "follow" });
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
@@ -198,7 +200,7 @@ export async function installTool(
 
 // --- ffmpeg ---------------------------------------------------------------------------
 
-function isInside(child: string, parent: string, platform: NodeJS.Platform): boolean {
+export function isInside(child: string, parent: string, platform: NodeJS.Platform): boolean {
   const norm = (p: string) => {
     const r = resolve(p);
     return platform === "win32" ? r.toLowerCase() : r;
@@ -330,6 +332,8 @@ export interface SandboxToolchainOptions {
   /** Where the system's ffmpeg is (null: none). Default: findFfmpeg(). */
   findFfmpeg?: () => string | null;
   profile?: string;
+  /** Remotion's test seams (remotion.ts). False: leave it out. */
+  remotion?: RemotionKitOptions | false;
   now?: () => number;
 }
 
@@ -358,7 +362,19 @@ export class SandboxToolchain {
         this.states.set(r.name, { state: "ready", binDir: toolBinDir(root, r, asset) });
       } else this.states.set(r.name, { state: "preparing" });
     }
+    if (opts.remotion !== false) this.states.set("remotion", this.remotionNow());
     this.states.set("ffmpeg", { state: "preparing" });
+  }
+
+  private remotionOptions(): RemotionKitOptions {
+    return { fetch: this.opts.fetch, platform: this.platform, arch: this.arch, profile: this.opts.profile, ...(this.opts.remotion || {}) };
+  }
+
+  private remotionNow(): ToolState {
+    const no = remotionUnavailable(this.remotionOptions());
+    if (no) return { state: "absent", reason: no };
+    const binDir = remotionReady(this.root);
+    return binDir ? { state: "ready", binDir } : { state: "preparing" };
   }
 
   /** The tools folder (read-only inside the sandbox). */
@@ -382,6 +398,7 @@ export class SandboxToolchain {
   readyLabels(): string[] {
     const out: string[] = [];
     for (const r of this.releases) if (this.states.get(r.name)?.state === "ready") out.push(`${r.label} ${r.version}`);
+    if (this.states.get("remotion")?.state === "ready") out.push(`Remotion (\`remotion\`) ${REMOTION_VERSION}`);
     if (this.states.get("ffmpeg")?.state === "ready") out.push("ffmpeg and ffprobe");
     return out;
   }
@@ -403,6 +420,7 @@ export class SandboxToolchain {
       return s.state === "preparing" || (s.state === "failed" && this.now() - s.at >= RETRY_AFTER_MS);
     });
     await Promise.all([
+      this.remotion(log),
       ...due.map(async (r) => {
         try {
           const binDir = await installTool(this.root, r, { fetch: this.opts.fetch, platform: this.platform, arch: this.arch });
@@ -415,6 +433,22 @@ export class SandboxToolchain {
       }),
       this.ffmpeg(log),
     ]);
+  }
+
+  private async remotion(log: (msg: string) => void): Promise<void> {
+    const s = this.states.get("remotion");
+    if (!s || s.state === "ready" || (s.state === "failed" && this.now() - s.at < RETRY_AFTER_MS)) return;
+    // Node.js may have been installed since.
+    const now = this.remotionNow();
+    this.states.set("remotion", now);
+    if (now.state !== "preparing") return;
+    try {
+      this.states.set("remotion", { state: "ready", binDir: await installRemotion(this.root, this.remotionOptions()) });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.states.set("remotion", { state: "failed", reason, at: this.now() });
+      log(`remotion ${REMOTION_VERSION}: ${reason}`);
+    }
   }
 
   private async ffmpeg(log: (msg: string) => void): Promise<void> {

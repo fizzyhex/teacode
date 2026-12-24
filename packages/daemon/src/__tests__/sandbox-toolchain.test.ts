@@ -120,7 +120,7 @@ describe("SandboxToolchain", () => {
     mkdirSync(ff, { recursive: true });
     writeFileSync(join(ff, exe("ffmpeg")), "ff");
     const logs: string[] = [];
-    const tc = new SandboxToolchain(root, { releases: [single, kit], findFfmpeg: () => join(ff, exe("ffmpeg")), profile: join(scratch, "profile") });
+    const tc = new SandboxToolchain(root, { remotion: false, releases: [single, kit], findFfmpeg: () => join(ff, exe("ffmpeg")), profile: join(scratch, "profile") });
     expect(tc.pathDirs()).toEqual([]);
     expect(tc.readyLabels()).toEqual([]);
     requests = [];
@@ -133,7 +133,7 @@ describe("SandboxToolchain", () => {
     // Idempotent: ensuring again downloads nothing, and a new toolchain (a restarted daemon) is ready at once.
     requests = [];
     await tc.ensure();
-    const again = new SandboxToolchain(root, { releases: [single, kit], findFfmpeg: () => null });
+    const again = new SandboxToolchain(root, { remotion: false, releases: [single, kit], findFfmpeg: () => null });
     expect(again.state("fake")?.state).toBe("ready");
     expect(again.state("kit")?.state).toBe("ready");
     await again.ensure();
@@ -147,7 +147,7 @@ describe("SandboxToolchain", () => {
     const bad: ToolRelease = { ...single, name: "bad", assets: { [key]: { ...single.assets[key]!, sha256: "f".repeat(64) } } };
     let now = 1_000_000;
     const logs: string[] = [];
-    const tc = new SandboxToolchain(root, { releases: [bad, kit], findFfmpeg: () => null, now: () => now });
+    const tc = new SandboxToolchain(root, { remotion: false, releases: [bad, kit], findFfmpeg: () => null, now: () => now });
     await tc.ensure((m) => logs.push(m));
     expect(tc.state("bad")?.state).toBe("failed");
     expect(logs.join("\n")).toMatch(/bad 1\.0: .*pinned checksum/);
@@ -186,7 +186,7 @@ describe("ffmpeg", () => {
     mkdirSync(src, { recursive: true });
     writeFileSync(join(src, "ffmpeg.exe"), "v1");
     writeFileSync(join(src, "ffprobe.exe"), "probe");
-    const tc = new SandboxToolchain(root, { releases: [], platform: "win32", findFfmpeg: () => join(src, "ffmpeg.exe"), profile });
+    const tc = new SandboxToolchain(root, { remotion: false, releases: [], platform: "win32", findFfmpeg: () => join(src, "ffmpeg.exe"), profile });
     await tc.ensure();
     const first = tc.state("ffmpeg");
     expect(first?.state).toBe("ready");

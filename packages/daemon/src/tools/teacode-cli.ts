@@ -649,6 +649,9 @@ async function waitForAsk(rawId: string): Promise<string> {
 
 /** Poll window per `/api/shell/wait` call; the daemon holds each one at most this long. */
 const SHELL_WAIT_POLL_MS = 30_000;
+/** Without --timeout, a wait this long on a shell silent for that long ends: it may have hung. */
+const SHELL_WAIT_MIN_MS = 5 * 60_000;
+const SHELL_WAIT_QUIET_MS = 10 * 60_000;
 
 async function cmdWait(args: string[]): Promise<void> {
   if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
@@ -668,7 +671,14 @@ async function cmdWait(args: string[]): Promise<void> {
   if (!DAEMON_HTTP || !SESSION_ID) {
     throw new Error("teacode wait requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
   }
-  const deadline = timeoutSec === undefined ? Infinity : Date.now() + timeoutSec * 1000;
+  const started = Date.now();
+  const deadline = timeoutSec === undefined ? Infinity : started + timeoutSec * 1000;
+  // Not finished: exit 1, so `tc wait … && next` doesn't go on.
+  const stillRunning = (why: string, res: Record<string, unknown> | null): never => {
+    const tail = String(res?.tail ?? "").trim();
+    console.log(`${why}${tail ? `\nIts last output:\n${tail}` : "\nIt has printed nothing so far."}`);
+    process.exit(1);
+  };
   for (;;) {
     const left = deadline - Date.now();
     let res: Record<string, unknown> | null;
@@ -694,6 +704,19 @@ async function cmdWait(args: string[]): Promise<void> {
     if (state === "lost") {
       console.log(`${shellId} stopped when teacode restarted. Its output so far: ${String(res?.logPath ?? "")}`);
       process.exit(1);
+    }
+    if (state === "running" && res?.message === true) {
+      stillRunning(
+        `${shellId} is still running; the wait ended because a message arrived for you (you'll see it next). Answer it, then run \`tc wait ${shellId}\` again if you still need the result.`,
+        res,
+      );
+    }
+    const quietMs = Number(res?.quietMs ?? 0);
+    if (timeoutSec === undefined && quietMs >= SHELL_WAIT_QUIET_MS && Date.now() - started >= SHELL_WAIT_MIN_MS) {
+      stillRunning(
+        `${shellId} is still running but has printed nothing for ${Math.round(quietMs / 60_000)} minutes, so it may have hung. \`tc stop ${shellId}\` stops it; if it is meant to be silent, run \`tc wait ${shellId}\` again.`,
+        res,
+      );
     }
     if (Date.now() >= deadline) {
       console.log(

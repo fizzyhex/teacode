@@ -75,7 +75,7 @@ export interface DaemonSettings {
   webSearch?: WebSearchSettings;
   /** Magic images (Openverse stock photos). Secret stays in settings.json (0600) and is never sent to clients. */
   magicImages?: MagicImagesSettings;
-  /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep) and uv Python/yt-dlp. Off by default. */
+  /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep/Remotion) and uv Python/yt-dlp. Off by default. */
   sandboxTools?: SandboxToolsSettings;
   /** Discord voice calls (opt-in downloads). The ElevenLabs key stays here and is never sent to clients. */
   voice?: VoiceSettings;

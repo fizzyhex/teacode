@@ -430,7 +430,10 @@ function handleShellStop(engine: SessionEngine, body: Record<string, unknown>): 
   return Response.json({ ok: true, stopped, text: stopped ? `Stopped ${shellId}.` : `${shellId} had already ended.` });
 }
 
-/** `tc wait <sh-id>`: { shellId, timeoutMs? } -> { state: done|running|unknown, exitCode?, text?, logPath? } */
+/**
+ * `tc wait <sh-id>`: { shellId, timeoutMs? } -> { state: done|running|lost, exitCode?, text?, logPath? };
+ * still running: with `message` when one arrived for the agent, `quietMs` and the `tail` of its output.
+ */
 async function handleShellWait(engine: SessionEngine, body: Record<string, unknown>): Promise<Response> {
   const sessionId = String(body.sessionId ?? "");
   const shellId = String(body.shellId ?? "").trim();
@@ -441,9 +444,14 @@ async function handleShellWait(engine: SessionEngine, body: Record<string, unkno
     return Response.json({ error: "A shell can't wait for itself." }, { status: 400 });
   }
   const timeoutMs = Math.min(SHELL_WAIT_POLL_MAX_MS, Math.max(0, Number(body.timeoutMs ?? SHELL_WAIT_POLL_MAX_MS) || 0));
-  const res = await engine.shells.waitForShell(sessionId, shellId, timeoutMs);
+  const waiting = engine.shells.waitForShell(sessionId, shellId, timeoutMs, agentOf(body));
+  // One that came in between two polls: asked once this wait is open, so none slips past both.
+  if (await engine.hasMessageWaiting(sessionId, agentOf(body))) engine.shells.endWaits(sessionId, agentOf(body));
+  const res = await waiting;
   if (res.state === "done") return Response.json({ ok: true, state: "done", exitCode: res.exitCode, text: res.text });
-  if (res.state === "running") return Response.json({ ok: true, state: "running", logPath: res.logDisplayPath });
+  if (res.state === "running") {
+    return Response.json({ ok: true, state: "running", logPath: res.logDisplayPath, quietMs: res.quietMs, tail: res.tail, message: res.message === true });
+  }
   // Not one this daemon ran (or long gone): what the session log kept of it.
   const detail = await engine.store.getSessionDetail(sessionId, 0, 0, false).catch(() => null);
   const tool = detail?.tools.find((t) => t.id === shellId);

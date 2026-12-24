@@ -641,6 +641,27 @@ describe("ShellManager", () => {
       manager.killAll();
     });
 
+    test("endWaits ends only the waiting agent's own wait; the shell runs on, and its last output and silence are told", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.3, defaultYieldSeconds: 0.3 });
+      const bg = await manager.runShell({ sessionId: meta.id, command: "echo failed to connect; sleep 20", title: "Hung", cwd: root });
+      const mine = manager.waitForShell(meta.id, bg.tool.id, 10_000);
+      const subagents = manager.waitForShell(meta.id, bg.tool.id, 700, "sub-1");
+      await Bun.sleep(200);
+      const started = Date.now();
+      manager.endWaits(meta.id);
+      const ended = await mine;
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(ended).toMatchObject({ state: "running", message: true, tail: "failed to connect" });
+      if (ended.state === "running") expect(ended.quietMs).toBeGreaterThanOrEqual(150);
+      // The subagent's wait ran its full time.
+      const other = await subagents;
+      expect(other.state).toBe("running");
+      expect(other).not.toHaveProperty("message");
+      expect(manager.listShells(meta.id).map((s) => s.id)).toEqual([bg.tool.id]);
+      manager.killAll();
+    });
+
     test("a background shell nobody waits for still gets its finished note", async () => {
       const meta = await store.createSession({ cwd: root });
       const finished: boolean[] = [];

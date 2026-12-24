@@ -1866,13 +1866,16 @@ impl TeaCodeApp {
                         })
                         .into_any_element(),
                 );
-                let tc_summary = format!(
+                let mut tc_summary = format!(
                     "pandoc: {} · ImageMagick: {} · ripgrep: {} · ffmpeg: {}",
                     deps.sandbox_toolchain.pandoc,
                     deps.sandbox_toolchain.imagemagick,
                     deps.sandbox_toolchain.ripgrep,
                     deps.sandbox_toolchain.ffmpeg,
                 );
+                if !deps.sandbox_toolchain.remotion.is_empty() {
+                    tc_summary.push_str(&format!(" · Remotion: {}", deps.sandbox_toolchain.remotion));
+                }
                 rows.push(
                     div()
                         .py(px(9.0))
@@ -1889,7 +1892,7 @@ impl TeaCodeApp {
                                 .gap(px(10.0))
                                 .child(heading(
                                     "Sandbox toolchain".into(),
-                                    "Adds pandoc, ImageMagick, and ripgrep inside sandboxed sessions (plus system ffmpeg).".into(),
+                                    "Adds pandoc, ImageMagick, ripgrep and Remotion (video) inside sandboxed sessions, plus system ffmpeg. About 230 MB to download, most of it Remotion.".into(),
                                 ))
                                 .child(toggle_switch(
                                     SharedString::from(format!("{id_pfx}-dep-tc-toggle")),

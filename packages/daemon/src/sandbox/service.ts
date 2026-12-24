@@ -204,7 +204,7 @@ export interface SandboxServiceDeps {
   stage?: () => Promise<{ srtWin: string | null; runtime: StagedRuntime | null }>;
   forgetRoots?: (roots: string[]) => Promise<void>;
   python?: SharedPython | null;
-  /** pandoc, ImageMagick, ripgrep and the system's ffmpeg (toolchain.ts). Null: none. */
+  /** pandoc, ImageMagick, ripgrep, Remotion and the system's ffmpeg (toolchain.ts). Null: none. */
   tools?: SandboxToolchain | null;
   now?: () => number;
   /** The sandbox root (staging, session folders). Default: sandboxRoot(). */
@@ -251,6 +251,10 @@ export function searchResultHosts(urls: readonly string[]): Array<{ host: string
   }
   return [...out.values()];
 }
+
+/** How to make a video here: what differs from Remotion's own docs. */
+export const REMOTION_NOTE =
+  "- Remotion videos: write the project (e.g. src/index.ts with registerRoot), then `remotion render src/index.ts <composition-id> out.mp4`; `remotion still` renders one frame, to check a layout before a full render. Don't `npm install` remotion, @remotion/* or react: `remotion` links its own copies into node_modules, and its Chrome is included. The page has no internet: download images and fonts into public/ and use staticFile().";
 
 export class SandboxService implements SandboxControl {
   private asker: NetworkAsker | null = null;
@@ -506,7 +510,7 @@ export class SandboxService implements SandboxControl {
     });
   }
 
-  /** Explicitly start downloading the opt-in sandbox toolchain (pandoc, ImageMagick, ripgrep). */
+  /** Explicitly start downloading the opt-in sandbox toolchain (pandoc, ImageMagick, ripgrep, Remotion). */
   triggerToolchainSetup(): void {
     void this.tools?.ensure((msg) => this.log(`tools: ${msg}`));
   }
@@ -517,6 +521,7 @@ export class SandboxService implements SandboxControl {
     imagemagick: string;
     ripgrep: string;
     ffmpeg: string;
+    remotion: string;
     python: string;
   } {
     const py = this.python?.state;
@@ -525,6 +530,7 @@ export class SandboxService implements SandboxControl {
       imagemagick: this.tools?.state("imagemagick")?.state ?? "absent",
       ripgrep: this.tools?.state("ripgrep")?.state ?? "absent",
       ffmpeg: this.tools?.state("ffmpeg")?.state ?? "absent",
+      remotion: this.tools?.state("remotion")?.state ?? "absent",
       python: py?.state ?? "absent",
     };
   }
@@ -979,6 +985,7 @@ export class SandboxService implements SandboxControl {
     // Only what is ready now (the note is read once per context window).
     const ready = [...(this.tools?.readyLabels() ?? []), ...(py?.state === "ready" ? ["yt-dlp"] : [])];
     const tools = ready.length ? [`- Also on PATH: ${ready.join(", ")}.`] : [];
+    if (this.tools?.state("remotion")?.state === "ready") tools.push(REMOTION_NOTE);
     return [
       "This session runs in a sandbox: your shell commands run with restricted access to this computer.",
       `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,

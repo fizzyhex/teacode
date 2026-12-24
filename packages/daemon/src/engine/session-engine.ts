@@ -2748,6 +2748,7 @@ export class SessionEngine {
     }
 
     const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", { sender: internal.sender });
+    this.endWaitsForMessage(sessionId, subagentId);
     await this.tryNativeSteer(sessionId, subagentId);
     // The turn may have ended while it was being recorded.
     this.drain(sessionId, subagentId);
@@ -2814,7 +2815,10 @@ export class SessionEngine {
     const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", {
       ...(opts.noFollowUp ? { noFollowUp: true } : { steerOnly: true }),
     });
-    if (!opts.noFollowUp) await this.tryNativeSteer(sessionId, subagentId);
+    if (!opts.noFollowUp) {
+      this.endWaitsForMessage(sessionId, subagentId);
+      await this.tryNativeSteer(sessionId, subagentId);
+    }
     return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
   }
 
@@ -2955,6 +2959,26 @@ export class SessionEngine {
   private addReadNotes(key: string, lines: string[]): void {
     if (lines.length === 0) return;
     this.pendingReadNotes.set(key, [...(this.pendingReadNotes.get(key) ?? []), ...lines]);
+  }
+
+  /** The built-in loop runs this agent's turn: it reads unread messages at its next step. */
+  private readsAtNextStep(key: string): boolean {
+    const model = this.activeModels.get(key)?.model;
+    return this.isBusy(key) && (model?.transport === "pi-ai" || model?.runsOn === "remote-stream");
+  }
+
+  /** A message just arrived: the agent's `tc wait` ends, where that gets it read (its next step, or a vendor's steer). */
+  private endWaitsForMessage(sessionId: string, subagentId: string | undefined): void {
+    const key = scheduleKey(sessionId, subagentId);
+    const active = this.activeModels.get(key);
+    if (this.readsAtNextStep(key) || (active && this.registry.canSteer(active.model))) this.shells.endWaits(sessionId, subagentId);
+  }
+
+  /** Whether a message the running turn will read at its next step is waiting (`tc wait` ends for it). */
+  async hasMessageWaiting(sessionId: string, subagentId?: string): Promise<boolean> {
+    if (!this.readsAtNextStep(scheduleKey(sessionId, subagentId))) return false;
+    const entries = await this.store.readLog(sessionId, subagentId).catch(() => []);
+    return unreadMessages(entries, "followUp", { inTurn: true, friendsSteerOnly: !this.sandboxedNow(sessionId) }).length > 0;
   }
 
   /** What a vendor agent was doing, for the interrupt note: running tool titles, or its reply. */

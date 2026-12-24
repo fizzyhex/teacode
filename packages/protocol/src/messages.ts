@@ -1791,7 +1791,7 @@ export type VoiceSetInput = z.infer<typeof VoiceSetSchema>;
 
 /** Opt-in sandbox tools (`settings.get` / `settings.set`). Both off by default. */
 export const SandboxToolsSettingsSchema = z.object({
-  /** Opt-in download of pandoc, ImageMagick, and ripgrep inside the sandbox. */
+  /** Opt-in download of pandoc, ImageMagick, ripgrep and Remotion inside the sandbox. */
   toolchain: z.boolean().optional(),
   /** Opt-in setup of uv-managed Python packages (including yt-dlp) inside the sandbox. */
   python: z.boolean().optional(),
@@ -1847,6 +1847,8 @@ export const DeviceDependenciesInfoSchema = z.object({
     imagemagick: z.string(),
     ripgrep: z.string(),
     ffmpeg: z.string(),
+    /** Optional: an older daemon has none. */
+    remotion: z.string().optional(),
   }),
   sandboxPython: z.object({
     enabled: z.boolean(),
@@ -1937,7 +1939,7 @@ export const DaemonSettingsInfoSchema = z.object({
    * `tc web_search` returned open without an ask until the turn ends. Default on; missing (an older daemon): on.
    */
   openSearchResults: z.boolean().optional(),
-  /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep) and uv Python/yt-dlp. Off by default. */
+  /** Opt-in sandbox toolchain (pandoc/ImageMagick/ripgrep/Remotion) and uv Python/yt-dlp. Off by default. */
   sandboxTools: SandboxToolsSettingsSchema.optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;

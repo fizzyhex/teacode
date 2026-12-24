@@ -219,6 +219,7 @@ export async function getDeviceDependenciesInfo(deps: {
       imagemagick: tcEnabled ? toolsStatus.imagemagick : "off",
       ripgrep: tcEnabled ? toolsStatus.ripgrep : "off",
       ffmpeg: toolsStatus.ffmpeg,
+      remotion: tcEnabled ? toolsStatus.remotion : "off",
     },
     sandboxPython: {
       enabled: pyEnabled,
@@ -299,7 +300,7 @@ export async function installDeviceDependency(
       const prev = readSettings(deps.home).sandboxTools ?? {};
       writeSettings(deps.home, { sandboxTools: { ...prev, toolchain: true } });
       deps.sandbox.triggerToolchainSetup();
-      result = { ok: true, output: "Enabled sandbox toolchain (pandoc, ImageMagick, ripgrep); downloading in background." };
+      result = { ok: true, output: "Enabled sandbox toolchain (pandoc, ImageMagick, ripgrep, Remotion); downloading in background." };
       break;
     }
     case "sandbox-python": {

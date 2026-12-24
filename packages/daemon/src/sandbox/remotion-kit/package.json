@@ -1,0 +1,23 @@
+{
+  "name": "teacode-remotion-kit",
+  "version": "4.0.551",
+  "private": true,
+  "description": "What teacode installs beside its other sandbox tools so sandboxed sessions can make Remotion videos (see ../remotion.ts).",
+  "dependencies": {
+    "@remotion/bundler": "4.0.551",
+    "@remotion/captions": "4.0.551",
+    "@remotion/cli": "4.0.551",
+    "@remotion/fonts": "4.0.551",
+    "@remotion/gif": "4.0.551",
+    "@remotion/layout-utils": "4.0.551",
+    "@remotion/media-utils": "4.0.551",
+    "@remotion/noise": "4.0.551",
+    "@remotion/paths": "4.0.551",
+    "@remotion/renderer": "4.0.551",
+    "@remotion/shapes": "4.0.551",
+    "@remotion/transitions": "4.0.551",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.551"
+  }
+}

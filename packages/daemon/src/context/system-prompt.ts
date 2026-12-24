@@ -693,7 +693,7 @@ export function formatMcpIndexNote(servers: McpServerLine[]): string | null {
 
 export const WAIT_HELP = `Usage: tc wait <sh-id> [--timeout <seconds>]
 Wait for a background shell (\`sh-…\`) to finish and print its result, as if it had run in the foreground.
---timeout: give up after this many seconds (it keeps running). Default: wait however long it takes.`;
+--timeout: give up after this many seconds (it keeps running). Default: until it finishes, a message arrives for you, or it has been silent for 10 minutes and may have hung (exit 1 for those two; it keeps running).`;
 
 export const ASK_HELP =`Usage: tc ask '<json>'            (or --file <path>, or the JSON on stdin)
        tc ask --wait <id> | --status <id>
