@@ -1,0 +1,80 @@
+[
+ {
+  "case": "short",
+  "run": 1,
+  "secondWaitS": 0.6,
+  "startedDuringFirst": true,
+  "secondTps": 22.5,
+  "firstAloneTps": 62,
+  "firstTogetherTps": 22.1,
+  "firstLongestPauseS": 0.6,
+  "firstTokens": 1500,
+  "secondTokens": 96,
+  "answer": "- **Danube River** — Vienna, Austria  \n- **Rhine River** — Cologne, Germany  \n- **Seine River** — Paris, France"
+ },
+ {
+  "case": "short",
+  "run": 2,
+  "secondWaitS": 0.5,
+  "startedDuringFirst": true,
+  "secondTps": 26.8,
+  "firstAloneTps": 66.7,
+  "firstTogetherTps": 26.2,
+  "firstLongestPauseS": 0.5,
+  "firstTokens": 1500,
+  "secondTokens": 96,
+  "answer": "- **Danube** — Budapest, Hungary  \n- **Rhine** — Cologne, Germany  \n- **Seine** — Paris, France"
+ },
+ {
+  "case": "step",
+  "run": 1,
+  "secondWaitS": 26.3,
+  "startedDuringFirst": true,
+  "secondTps": 25.8,
+  "firstAloneTps": 67,
+  "firstTogetherTps": 25.6,
+  "firstLongestPauseS": 23.5,
+  "firstTokens": 1500,
+  "secondTokens": 210,
+  "answer": "This part defines the central session/agent service and initializes its dependencies, including model and session stores, messaging state, tools, scheduling, approvals, sandboxing, and event handling."
+ },
+ {
+  "case": "step",
+  "run": 2,
+  "secondWaitS": 13,
+  "startedDuringFirst": true,
+  "secondTps": 20.3,
+  "firstAloneTps": 71,
+  "firstTogetherTps": 20.2,
+  "firstLongestPauseS": 6.7,
+  "firstTokens": 1500,
+  "secondTokens": 244,
+  "answer": "This part initializes the main session/agent service and wires together session storage, model registries, tools, sandboxing, approvals, and event handling. It also provides helpers for generating con"
+ },
+ {
+  "case": "picture",
+  "run": 1,
+  "secondWaitS": 1.9,
+  "startedDuringFirst": true,
+  "secondTps": 14.9,
+  "firstAloneTps": 68.1,
+  "firstTogetherTps": 13.6,
+  "firstLongestPauseS": 1.6,
+  "firstTokens": 1500,
+  "secondTokens": 24,
+  "answer": "Red"
+ },
+ {
+  "case": "picture",
+  "run": 2,
+  "secondWaitS": 2.4,
+  "startedDuringFirst": true,
+  "secondTps": 17,
+  "firstAloneTps": 63.6,
+  "firstTogetherTps": 15.9,
+  "firstLongestPauseS": 1.7,
+  "firstTokens": 1500,
+  "secondTokens": 33,
+  "answer": "Red"
+ }
+]

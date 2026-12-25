@@ -1,0 +1,80 @@
+[
+ {
+  "case": "short",
+  "run": 1,
+  "secondWaitS": 19.8,
+  "startedDuringFirst": false,
+  "secondTps": 60.3,
+  "firstAloneTps": 61.1,
+  "firstTogetherTps": null,
+  "firstLongestPauseS": 0.1,
+  "firstTokens": 1500,
+  "secondTokens": 122,
+  "answer": "- **Danube River** — Vienna, Austria  \n- **Rhine River** — Cologne, Germany  \n- **Seine River** — Paris, France"
+ },
+ {
+  "case": "short",
+  "run": 2,
+  "secondWaitS": 19.1,
+  "startedDuringFirst": false,
+  "secondTps": 57.5,
+  "firstAloneTps": 72.1,
+  "firstTogetherTps": null,
+  "firstLongestPauseS": 0,
+  "firstTokens": 1500,
+  "secondTokens": 111,
+  "answer": "- **Danube River** — Vienna  \n- **Rhine River** — Cologne  \n- **Seine River** — Paris"
+ },
+ {
+  "case": "step",
+  "run": 1,
+  "secondWaitS": 40.6,
+  "startedDuringFirst": false,
+  "secondTps": 59.2,
+  "firstAloneTps": 67.7,
+  "firstTogetherTps": null,
+  "firstLongestPauseS": 0,
+  "firstTokens": 1500,
+  "secondTokens": 193,
+  "answer": "This section defines the main session service’s state and initialization logic, coordinating sessions, AI turns, models, agents, and events. Its constructor wires together supporting services such as "
+ },
+ {
+  "case": "step",
+  "run": 2,
+  "secondWaitS": 24.3,
+  "startedDuringFirst": false,
+  "secondTps": 55.7,
+  "firstAloneTps": 64,
+  "firstTogetherTps": null,
+  "firstLongestPauseS": 0,
+  "firstTokens": 1500,
+  "secondTokens": 215,
+  "answer": "This is the core session orchestration service, initializing and coordinating models, tools, sandboxing, approvals, memory, and other subsystems. It also maintains session and turn state and wires eve"
+ },
+ {
+  "case": "picture",
+  "run": 1,
+  "secondWaitS": 19.4,
+  "startedDuringFirst": false,
+  "secondTps": 70.9,
+  "firstAloneTps": 64.8,
+  "firstTogetherTps": null,
+  "firstLongestPauseS": 0,
+  "firstTokens": 1500,
+  "secondTokens": 17,
+  "answer": "Red"
+ },
+ {
+  "case": "picture",
+  "run": 2,
+  "secondWaitS": 18.9,
+  "startedDuringFirst": false,
+  "secondTps": 69.5,
+  "firstAloneTps": 71.7,
+  "firstTogetherTps": null,
+  "firstLongestPauseS": 0,
+  "firstTokens": 1500,
+  "secondTokens": 24,
+  "answer": "Red"
+ }
+]

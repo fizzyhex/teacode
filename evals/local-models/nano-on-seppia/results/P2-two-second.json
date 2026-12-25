@@ -1,0 +1,80 @@
+[
+ {
+  "case": "short",
+  "run": 1,
+  "secondWaitS": 1,
+  "startedDuringFirst": true,
+  "secondTps": 19.5,
+  "firstAloneTps": 51.1,
+  "firstTogetherTps": 19.1,
+  "firstLongestPauseS": 1,
+  "firstTokens": 1500,
+  "secondTokens": 104,
+  "answer": "- **Danube River** — Vienna, Austria  \n- **Seine River** — Paris, France  \n- **Thames River** — London, United Kingdom"
+ },
+ {
+  "case": "short",
+  "run": 2,
+  "secondWaitS": 0.6,
+  "startedDuringFirst": true,
+  "secondTps": 26.5,
+  "firstAloneTps": 70.6,
+  "firstTogetherTps": 26.2,
+  "firstLongestPauseS": 0.6,
+  "firstTokens": 1500,
+  "secondTokens": 145,
+  "answer": "- **Danube** — Vienna, Austria  \n- **Rhine** — Cologne, Germany  \n- **Seine** — Paris, France"
+ },
+ {
+  "case": "step",
+  "run": 1,
+  "secondWaitS": 26.2,
+  "startedDuringFirst": true,
+  "secondTps": 25.5,
+  "firstAloneTps": 73.5,
+  "firstTogetherTps": 25.3,
+  "firstLongestPauseS": 3.1,
+  "firstTokens": 1500,
+  "secondTokens": 235,
+  "answer": "This section defines the core session/agent service, including state for turns, queued messages, tools, agents, and schedules. Its constructor initializes and wires together dependencies such as the s"
+ },
+ {
+  "case": "step",
+  "run": 2,
+  "secondWaitS": 22.4,
+  "startedDuringFirst": true,
+  "secondTps": 24.2,
+  "firstAloneTps": 73.3,
+  "firstTogetherTps": 24,
+  "firstLongestPauseS": 2.4,
+  "firstTokens": 1500,
+  "secondTokens": 234,
+  "answer": "This section defines the central session manager’s state and constructor, initializing services for models, agents, tools, sandboxing, scheduling, approvals, and file watching. It also wires up event "
+ },
+ {
+  "case": "picture",
+  "run": 1,
+  "secondWaitS": 2.3,
+  "startedDuringFirst": true,
+  "secondTps": 19.3,
+  "firstAloneTps": 70.6,
+  "firstTogetherTps": 16.9,
+  "firstLongestPauseS": 1.7,
+  "firstTokens": 1500,
+  "secondTokens": 17,
+  "answer": "Red"
+ },
+ {
+  "case": "picture",
+  "run": 2,
+  "secondWaitS": 1.7,
+  "startedDuringFirst": true,
+  "secondTps": 30.9,
+  "firstAloneTps": 74.8,
+  "firstTogetherTps": 27.8,
+  "firstLongestPauseS": 1.4,
+  "firstTokens": 1500,
+  "secondTokens": 21,
+  "answer": "Red"
+ }
+]
