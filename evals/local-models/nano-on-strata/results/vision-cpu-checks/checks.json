@@ -1,0 +1,349 @@
+{
+ "model": "mistral-nano-strata",
+ "at": "2026-12-25T19:31:31.166Z",
+ "effort": "high",
+ "results": [
+  {
+   "check": "tools: edit code",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, read_file read_file edit_file edit_file",
+   "answer": "Done — `greet` now accepts optional punctuation defaulting to `\"!\"`, and `src/main.ts` calls `greet(\"world\", \"?\")`."
+  },
+  {
+   "check": "tools: edit code",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, read_file read_file edit_file edit_file",
+   "answer": "Done — `greet` now accepts an optional `punctuation` parameter defaulting to `\"!\"`, and `src/main.ts` calls it with `\"world\"` and `\"?\"`."
+  },
+  {
+   "check": "tools: edit code",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, read_file read_file edit_file edit_file",
+   "answer": "Done — `greet` now accepts a defaulted `punctuation` parameter, and `main.ts` calls `greet(\"world\", \"?\")`."
+  },
+  {
+   "check": "tools: edit JSON",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "6 steps, read_file edit_file read_file edit_file read_file",
+   "answer": "Done — `src/config.json` is valid JSON with retries set to `5`, `C:\\data\\archive` added as the third path, and the greeting changed to `He said \"bye\"`."
+  },
+  {
+   "check": "tools: edit JSON",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, read_file edit_file read_file",
+   "answer": "Done — `src/config.json` is valid JSON with retries set to 5, the archive path added, and the greeting changed to `He said \"bye\"`."
+  },
+  {
+   "check": "tools: edit JSON",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, read_file edit_file read_file",
+   "answer": "Done — `src/config.json` was updated with valid JSON."
+  },
+  {
+   "check": "tools: nested plan",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file create_plan",
+   "answer": "The plan “Translate the greeter” has been recorded."
+  },
+  {
+   "check": "tools: nested plan",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file create_plan",
+   "answer": "Recorded the plan “Translate the greeter” with three tasks."
+  },
+  {
+   "check": "tools: nested plan",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file create_plan",
+   "answer": "Done — the plan “Translate the greeter” has been recorded."
+  },
+  {
+   "check": "tools: find and count",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, list_files read_file list_files read_file",
+   "answer": "The project has 4 files in total, and `retries` is set to 3.\n\nFILES=4 RETRIES=3"
+  },
+  {
+   "check": "tools: find and count",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, list_files read_file list_files read_file",
+   "answer": "FILES=4 RETRIES=3"
+  },
+  {
+   "check": "tools: find and count",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file list_files",
+   "answer": "Done — the project has 4 files in all, and `retries` is set to 3.\nFILES=4 RETRIES=3"
+  },
+  {
+   "check": "picture: chart",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 5.83 s, 403 prompt tokens",
+   "answer": "From left to right, the bars are **red, green, blue, and orange**. The **green bar** is the highest (tallest), and the **blue bar** is the lowest (shortest).",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 403,
+    "prompt_ms": 601.6,
+    "prompt_per_token_ms": 1.493,
+    "prompt_per_second": 669.9,
+    "predicted_n": 530,
+    "predicted_ms": 5325.2,
+    "predicted_per_token_ms": 10.047,
+    "predicted_per_second": 99.5,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+   }
+  },
+  {
+   "check": "picture: a turn later",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 5.68 s, 0 cached",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 948,
+    "prompt_ms": 644.9,
+    "prompt_per_token_ms": 0.68,
+    "prompt_per_second": 1470.1,
+    "predicted_n": 43,
+    "predicted_ms": 413.4,
+    "predicted_per_token_ms": 9.615,
+    "predicted_per_second": 104,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+   }
+  },
+  {
+   "check": "picture: from a tool",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 10.43 s",
+   "answer": "- **flag.png:** yellow on top, dark blue on the bottom.\n- **flag2.png:** green on top, white on the bottom."
+  },
+  {
+   "check": "picture: chart",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 5.51 s, 403 prompt tokens",
+   "answer": "From left to right, the bars are **red, green, blue, and orange**.\n\nThe **green bar** is the highest, and the **blue bar** is the lowest.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 403,
+    "prompt_ms": 512.1,
+    "prompt_per_token_ms": 1.271,
+    "prompt_per_second": 787,
+    "predicted_n": 374,
+    "predicted_ms": 3779.4,
+    "predicted_per_token_ms": 10.105,
+    "predicted_per_second": 99,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+   }
+  },
+  {
+   "check": "picture: a turn later",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 5.48 s, 0 cached",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 792,
+    "prompt_ms": 516,
+    "prompt_per_token_ms": 0.652,
+    "prompt_per_second": 1534.8,
+    "predicted_n": 43,
+    "predicted_ms": 428,
+    "predicted_per_token_ms": 9.954,
+    "predicted_per_second": 100.5,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+   }
+  },
+  {
+   "check": "picture: from a tool",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 10.44 s",
+   "answer": "- **flag.png:** Yellow on top, blue on the bottom.\n- **flag2.png:** Green on top, white on the bottom."
+  },
+  {
+   "check": "picture: chart",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 5.60 s, 403 prompt tokens",
+   "answer": "From left to right: **red, green, blue, orange**. The **green bar** is the highest, and the **blue bar** is the lowest.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 403,
+    "prompt_ms": 584.4,
+    "prompt_per_token_ms": 1.45,
+    "prompt_per_second": 689.6,
+    "predicted_n": 288,
+    "predicted_ms": 2872.4,
+    "predicted_per_token_ms": 9.974,
+    "predicted_per_second": 100.3,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+   }
+  },
+  {
+   "check": "picture: a turn later",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 5.57 s, 0 cached",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 706,
+    "prompt_ms": 574.6,
+    "prompt_per_token_ms": 0.814,
+    "prompt_per_second": 1228.7,
+    "predicted_n": 31,
+    "predicted_ms": 340.3,
+    "predicted_per_token_ms": 10.976,
+    "predicted_per_second": 91.1,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+   }
+  },
+  {
+   "check": "picture: from a tool",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 10.35 s",
+   "answer": "- **flag.png:** Yellow/gold on top, dark blue on the bottom.\n- **flag2.png:** Green on top, white on the bottom."
+  },
+  {
+   "check": "facts in a long prompt",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "39685 tokens, first token 11.5 s, 13.5 s in all",
+   "answer": "- **Spare key:** It hangs behind the blue lantern at the boathouse.\n- **Invoice 7731:** Paid by **Marta Oduya** on **14 March**.\n- **Backup server:** Called **heron-22**.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 39685,
+    "prompt_ms": 11323.5,
+    "prompt_per_token_ms": 0.285,
+    "prompt_per_second": 3504.7,
+    "predicted_n": 262,
+    "predicted_ms": 2092.5,
+    "predicted_per_token_ms": 7.986,
+    "predicted_per_second": 125.2,
+    "draft_n": 195,
+    "draft_n_accepted": 134
+   }
+  },
+  {
+   "check": "long reply",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "4072 tokens, 9263 characters thought, 9443 answered, 114.1 tok/s, drafts 1621/3804",
+   "answer": "# Keeping Bees in a Small City Garden: A Practical Guide\n\nBeekeeping is no longer limited to rural farms or large apiaries. In recent years, more people have kept bees in balconies, courtyards and small city gardens. A healthy colony can bring colour, movement and a little wildlife into an urban space, while also providing honey and a rewarding hobby. However, keeping bees is a ongoing responsibility rather than a decorative addition. This guide explains how to choose bees, house them, care for them and enjoy their benefits without requiring a large garden.\n\n## Why Keep Bees in a City Garden?\n\nA small garden can comfortably support one colony, provided the hive is placed securely and neighbouring properties are considered. Bees do not feed only from plants in your garden: foraging bees may travel several kilometres, so the wider city and surrounding countryside also influence their diet. Your garden can offer shelter, flowers, water and a place to learn about them, but it should not be treated as their entire feeding habitat.\n\nKeeping bees can also encourage broader biodiversity. If you avoid routine pesticide use and leave some areas less tidy, native plants, solitary bees and other insects are more likely to visit. The main rewards are honey, pollination activity, close observation of colony life and the satisfaction of caring for a living community.\n\n## Choosing the Right Bees\n\nBee breeds behave differently. Some are gentle, others defensive; some adapt readily to local weather, while others need more frequent attention. Italian bees are often recommended for beginners because they are productive and relatively easy to manage, but local knowledge matters more than a breed’s reputation. A nearby beekeeping association or experienced keeper can advise which colonies suit your climate.\n\nBuying a healthy young colony, often called a nucleus, is usually preferable to starting with a swarm or package. Look for a colony with a young, laying queen, eggs or young brood, and adequate food stores. Ask whether the queen has been marked and whether the bees have shown any disease problems. A colony that is calm but weak is not necessarily a good beginner choice; temperament and health should be assessed together.\n\n## Planning the Garden Space\n\nDecide where the hive will stand before buying equipment. Allow roughly a square metre or two for the hive and its stand, with enough clear space in front for inspections. The site should be level, stable and protected from strong winds. Avoid placing it where children commonly play or where people regularly pass close to the entrance.\n\nMorning sun can help a colony become active, but excessive afternoon heat may be stressful. In hot climates, light shade and good ventilation are important; in cold climates, protection from wind and rain matters more. Keep the entrance away from direct footpaths and consider neighbours who may dislike bees or honey. Check tenancy rules, local regulations and any restrictions on hive height or noise.\n\n## Choosing a Suitable Hive\n\nA small garden does not require an especially small hive design. What matters is whether you can inspect and manage the colony comfortably. A compact horizontal hive with removable frames is often easier for a beginner, while a top-bar hive reduces heavy lifting but can make thorough inspections more awkward. Standard equipment may be widely available locally but can be bulky.\n\nChoose a design supported by local beekeepers, with secure ventilation, a stable base and easy access to the brood frames. The hive should sit on a strong stand, not directly on soil or an uneven surface. Include a windbreak if the site is exposed, and make sure the entrance can be managed without crowding the garden.\n\n## Essential Equipment\n\nFor a first colony, gather the basic tools rather than too many specialised items. You will usually need a veil and suit, gloves, a hive tool, a frame grip, a smoker used carefully, and appropriate frames or foundation supplied with the hive. A feeder may be useful when food is genuinely needed. A queen excluder and additional honey supers are optional, not essential for a beginner.\n\nGood equipment should fit the hive you have chosen. A smoker is a management aid, not a requirement for every inspection, and unnecessary smoke can disturb the colony. Store spare frames safely and protect them from wax moth. Joining a local association can also provide advice on equipment, queens and seasonal work.\n\n## Establishing the First Colony\n\nThe best time to establish a colony depends on your climate. Many beginners start when local colonies are active and conditions are mild, rather than during extreme heat, cold or heavy rain. Let the colony settle in its new hive before frequent inspections. Disturbing it immediately can stress both bees and keeper.\n\nDuring early inspections, look for a consistent brood pattern, evidence of a laying queen, sufficient stored food and signs of disease. Do not rely only on whether bees are visible at the entrance. Keep notes on the queen, brood, food stores and temperament. If the colony is weak, ask an experienced local keeper for help rather than assuming every problem is the same.\n\n## Caring for the Colony Through the Year\n\nRegular care is more important than occasional honey harvesting. During the active season, inspect at intervals recommended by local beekeepers, often every week or two. Look for eggs, brood, food stores, queen problems and pest activity. Avoid opening the hive in poor weather or when disturbance would be especially difficult for the bees.\n\nRemove only what is necessary, and return frames carefully so the colony’s layout is not disrupted. Record inspections and treatments. In many locations, varroa monitoring is particularly important, although the appropriate method varies. Feeding should not be a routine ritual: a colony with adequate stores usually needs no additional feed.\n\n## Food, Water and Forage\n\nBees need reliable food and water. If stores are inadequate, use a feeder suited to the hive and secure it so bees and weather cannot easily dislodge it. Provide a shallow water source with stones or floating material for landing places, and refresh it regularly. A city garden can therefore support bees beyond the hive itself.\n\nPlant a mixture of native and garden flowers that provide pollen and nectar over a long period. Avoid routine insecticides, especially where they affect brood-rearing bees. Leave some soil or planting undisturbed, and include plants suited to your climate rather than relying on one decorative species. Even a small garden can contribute to the wider foraging landscape.\n\n## Harvesting Honey\n\nHoney is a bonus, not a guaranteed outcome. Some colonies produce surplus honey; others use most of it themselves. Harvest only when there is more than the colony needs, leaving adequate stores for the local season. Removing all the honey can leave bees short of food.\n\nHarvest capped stores when appropriate, then extract or process the honey using equipment suitable to the hive. A small garden may yield only a modest amount, but that does not mean the colony is unsuccessful. Observe brood and food stores first, and let beekeeping experience—not jar count—guide your decisions.\n\n## Dealing with Pests and Problems\n\nCommon problems include varroa mites, wax moth, wasps, ants, birds and rodents. Not every hive experiences every problem. Monitor rather than treating automatically, and identify the pest before intervening. Wasps may be managed by reducing entrance congestion, while ants and rodents often benefit from a secure stand and suitable guards.\n\nWeak colonies, old queens and poor brood patterns may need more attention than pests alone suggest. Keep records and seek local advice when a problem persists. Frequent intervention can help, but constant disturbance is not always beneficial.\n\n## Safety and Neighbour Relations\n\nBees can sting, and reactions vary between people. Use a veil and suitable protective clothing when inspecting, and teach children not to disturb the entrance. Keep pets and busy paths away from the hive. A healthy, well-managed colony is often calmer than its reputation suggests, but no colony is risk-free.\n\nTalk with neighbours before placing the hive. Explain that bees are generally quiet, mention the sting risk, and agree where people will walk. Good communication prevents many small garden conflicts.\n\n## Wintering and Seasonal Care\n\nWinter care depends on climate. Cold regions may require wind protection, insulation and protection from mice, while ventilation remains important. Hot regions may need shade and airflow rather than heavy wrapping. Never seal the hive so tightly that ventilation and bee movement are restricted.\n\nCheck food stores and colony strength without unnecessary disturbance. Prepare for the season by keeping equipment accessible and recording what worked. Local experience is usually the best guide to timing and insulation.\n\n## Enjoying the Benefits\n\nKeeping bees in a small city garden is achievable, but it requires patience and observation. Start with one colony, choose a suitable hive, learn local care and allow the bees space beyond your garden. The rewards include honey, a closer connection with pollinators and a small living community to understand. With sensible planning and regular care, even a modest garden can become a productive and peaceful place for beekeeping.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 38,
+    "prompt_ms": 331.1,
+    "prompt_per_token_ms": 8.714,
+    "prompt_per_second": 114.8,
+    "predicted_n": 4072,
+    "predicted_ms": 35703.7,
+    "predicted_per_token_ms": 8.768,
+    "predicted_per_second": 114,
+    "draft_n": 3804,
+    "draft_n_accepted": 1621
+   }
+  },
+  {
+   "check": "long reply",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "5899 tokens, 17575 characters thought, 6849 answered, 118.0 tok/s, drafts 2135/4727",
+   "answer": "## L’horlogère de Valombre\n\nÀ Valombre, l’horloge de la place publique était restée immobile depuis vingt-six ans. Elle s’était arrêtée à dix-sept heures douze, le jour où le père d’Élise Morel était mort. Depuis, personne ne remontait le mécanisme ; les habitants disaient simplement que le village vivait sans horloge, comme on vit avec une douleur sans la soigner. La tour de pierre, les chiffres pâlis et le balancier figé composaient pourtant un paysage familier. Élise, revenue au village après la mort de sa mère, revit chaque matin cette immobile silhouette. Elle était horlogère : elle réparait des montres, des réveils, des pendules, mais jamais cette horloge-là. Dans son atelier, elle sentait le temps passer sans lui ; ici, le temps semblait suspendu depuis des années.\n\nÉlise n’avait pas toujours été horlogère. À dix-neuf ans, elle avait quitté Valombre après la mort de son père, emportant une boîte d’outils et quelques montres. Elle avait travaillé dans les ateliers des villes, puis ouvert sa propre boutique. Le retour lui avait été proposé par le maire, qui lui parlait de la réparation comme d’une promesse faite au village. Élise avait d’abord refusé, car sa mère était morte et elle ne savait plus si elle voulait rester. Puis elle avait revu la tour, les habitants, les souvenirs. Elle avait accepté d’essayer pendant un mois, non pour décider tout de suite si elle resterait, mais pour comprendre ce que l’horloge lui demandait.\n\nLe maire, un homme âgé au visage creusé par les rides, expliquait que le village se débrouillait sans elle. Certains habitants voulaient conserver l’heure arrêtée comme un souvenir ; d’autres estimaient que l’horloge appartenait à tous et devait redevenir utile. Élise écouta ces voix sans les interrompre. Elle comprit que la réparation ne pouvait être seulement technique : il fallait aussi accorder les mémoires. Elle promit d’examiner le mécanisme, d’écouter les questions et de ne décider de rien avant d’avoir vu l’horloge de près. Le maire accepta, à condition qu’elle reste jusqu’à la fin du mois.\n\nÉlise examina d’abord la tour. Elle découvrit un rodail tordu, de la rouille dans les engrenages et un balancier dont les oscillations étaient irrégulières. La caisse était humide, mais la structure demeurait solide. Elle prit des photos, releva les dimensions et emporta quelques pièces vers son atelier. Son ancien outil principal, un jeu de tournevis, lui revint rapidement en mémoire. Elle comprit que l’horloge ne devait pas être remplacée par un modèle neuf : elle devait être réparée dans sa matière, avec ses traces d’âge et ses marques. Ce travail lui parut plus délicat qu’une simple remise en route.\n\nElle pensa à sa mère, qui lui avait appris à nettoyer les ressorts et à écouter les petites irregularités d’une montre. Une phrase demeurait avec elle : « Une horloge ne rend pas le temps ; elle apprend à le porter. » À ce moment, Élise ne comprenait pas comment porter une douleur. Sa mère était morte sans avoir pu lui expliquer entièrement ce qu’elle voulait dire. Élise releva la tête et reprit son ouvrage. Elle nettoya les pièces une à une, répara le rodail et remplaça seulement ce qui était irrémédiable. Chaque geste lui rappelait que la patience faisait partie du métier.\n\nMina, une jeune apprentie de quatorze ans, l’observait depuis le seuil de la tour. Elle aimait les horloges et voulait comprendre comment fonctionnait leur mécanisme. Élise lui montra le nettoyage, le remontage et le réglage. Mina proposa d’aider à chaque étape. Ensemble, elles traversèrent plusieurs jours de travail. Élise apprit à Mina à ne pas confondre vitesse et exactitude : une horloge pouvait avancer trop vite ou trop lentement, mais elle devait rester fidèle à ce qu’elle mesurait. Cette leçon demeura avec la jeune fille, qui commença à écouter les sons du village.\n\nLes villageois participèrent à leur manière. L’un apporta la clé de la porte de la tour ; une autre raconta avoir entendu l’horloge avant qu’elle ne s’arrête. D’autres se disputèrent sur le sens de cette heure figée. Élise écrivit leurs souvenirs sans chercher à les trancher. Elle comprit que réparer l’horloge signifiait aussi réparer les liens entre les personnes. Certains voulaient encore la conserver immobile ; d’autres désiraient la remise en route. Élise proposa donc de réparer d’abord le mécanisme, puis de laisser le village choisir son usage.\n\nÉlise ouvrit aussi sa propre boîte d’outils. Elle y trouva la montre de son père, restée depuis des années dans un tiroir. Elle la nettoya et la répara sans chercher à effacer les traces de son vécu. En la portant, elle ne se sentit pas libérée de son deuil, mais moins seule avec lui. Ce geste lui donna courage pour poursuivre le travail collectif. Elle comprit qu’une réparation pouvait accompagner une vie sans la nier. Elle reprit alors le balancier de la tour et vérifia son réglage avec Mina.\n\nLe jour choisi pour la remise en route coïncidait avec un orage. La pluie frappait les vitres et les habitants s’étaient rassemblés sur la place. Élise posa la main sur le mécanisme, puis Mina actionna le remontage avec elle. L’horloge ne fonctionna pas immédiatement : un engrenage restait grippé. Élise reprit le réglage, tandis que le maire et les villageois attendaient en silence. Quand le balancier recommença à osciller, un son discret parcourut la tour. Les personnes présents écoutèrent, puis les cloches firent entendre l’heure.\n\nQuand l’horloge sonna, aucun souvenir ne disparut. Les visages restèrent graves, mais les habitants se regardèrent et échangèrent des paroles. Mina demanda ce que cela signifiait. Élise répondit que le village avançait avec son passé, non au lieu de lui. Elle resta pourTerminer les réparations restantes et installer son atelier dans la vieille école. Le maire lui promit une place durable. Élise accepta, car elle ne voulait plus seulement revenir : elle voulait choisir de demeurer. L’horloge battit désormais, et le village avait une horloge pour avancer avec lui.\n\n### English summary\n\nIn Valombre, the village clock has been stopped for twenty-six years, since Élise’s father died. Élise, a skilled clockmaker who left the village at nineteen, returns after her mother’s death and agrees to repair the clock for a month. Although some residents want to preserve the stopped time as a memorial, others wish to restart it. With the help of a young apprentice named Mina, Élise cleans and repairs the mechanism while listening to the villagers’ memories. She realizes that repairing the clock also means restoring relationships between people. She repairs her father’s watch, restores the clock’s movement, and finally restarts it during a storm. The bells sound, but the villagers’ grief remains. Élise decides to stay, understanding that time does not erase the past; it allows life to continue alongside it.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 49,
+    "prompt_ms": 212.1,
+    "prompt_per_token_ms": 4.329,
+    "prompt_per_second": 231,
+    "predicted_n": 5899,
+    "predicted_ms": 50039.8,
+    "predicted_per_token_ms": 8.483,
+    "predicted_per_second": 117.9,
+    "draft_n": 4727,
+    "draft_n_accepted": 2135
+   }
+  },
+  {
+   "check": "long reply",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "14359 tokens, 47741 characters thought, 9059 answered, 137.7 tok/s, drafts 6288/11438",
+   "answer": "```typescript\n// Dependency-free spreadsheet engine; requires ES2015 Map/Set type definitions.\n\nexport type Cell =\n  | { kind: \"value\"; value: number }\n  | { kind: \"formula\"; formula: string };\n\nconst ADDRESS_RE = /^([A-Za-z]+)([1-9]\\d*)$/;\n\nfunction normalizeAddress(address: string): string {\n  const match = ADDRESS_RE.exec(address.trim());\n  if (!match) throw new Error(`Invalid cell address: ${address}`);\n  return `${match[1].toUpperCase()}${match[2]}`;\n}\n\n// Convert A, B, ..., Z, AA, ... to 1, 2, ..., 26, 27, ...\nfunction columnNumber(column: string): number {\n  let n = 0;\n  const upper = column.toUpperCase();\n  for (let i = 0; i < upper.length; i++) {\n    n = n * 26 + upper.charCodeAt(i) - 64;\n    if (!Number.isSafeInteger(n)) throw new Error(\"Column is too large\");\n  }\n  return n;\n}\n\nfunction columnName(n: number): string {\n  if (!Number.isInteger(n) || n < 1) throw new Error(\"Invalid column\");\n  let name = \"\";\n  while (n > 0) {\n    n--; // Spreadsheet columns are one-based, not zero-based.\n    name = String.fromCharCode(65 + (n % 26)) + name;\n    n = Math.floor(n / 26);\n  }\n  return name;\n}\n\n// Return every address in a rectangular range, including reversed ranges.\nfunction addressesInRange(\n  startColumn: string,\n  startRow: string,\n  endColumn: string,\n  endRow: string,\n): string[] {\n  const firstColumn = columnNumber(startColumn);\n  const lastColumn = columnNumber(endColumn);\n  const firstRow = Number(startRow);\n  const lastRow = Number(endRow);\n\n  if (\n    !Number.isSafeInteger(firstRow) ||\n    !Number.isSafeInteger(lastRow) ||\n    firstRow < 1 ||\n    lastRow < 1\n  ) {\n    throw new Error(\"Invalid row in SUM range\");\n  }\n\n  const left = Math.min(firstColumn, lastColumn);\n  const right = Math.max(firstColumn, lastColumn);\n  const top = Math.min(firstRow, lastRow);\n  const bottom = Math.max(firstRow, lastRow);\n  const size = (right - left + 1) * (bottom - top + 1);\n\n  // Prevent an accidental whole-sheet range from consuming too much memory.\n  if (!Number.isSafeInteger(size) || size > 100_000) {\n    throw new Error(\"SUM range is too large\");\n  }\n\n  const addresses: string[] = [];\n  for (let column = left; column <= right; column++) {\n    for (let row = top; row <= bottom; row++) {\n      addresses.push(`${columnName(column)}${row}`);\n    }\n  }\n  return addresses;\n}\n\nclass FormulaParser {\n  private pos = 0;\n\n  constructor(\n    private readonly input: string,\n    private readonly reference: (address: string) => number,\n  ) {}\n\n  parse(): number {\n    const value = this.parseExpression();\n    this.skipSpace();\n\n    if (this.pos !== this.input.length) {\n      throw new Error(`Unexpected input at position ${this.pos}: ${this.input}`);\n    }\n    if (!Number.isFinite(value)) {\n      throw new Error(\"Formula produced a non-finite number\");\n    }\n    return value;\n  }\n\n  private skipSpace(): void {\n    while (this.pos < this.input.length && /\\s/.test(this.input[this.pos])) {\n      this.pos++;\n    }\n  }\n\n  private consume(char: string): boolean {\n    this.skipSpace();\n    if (this.input[this.pos] !== char) return false;\n    this.pos++;\n    return true;\n  }\n\n  private expect(char: string): void {\n    if (!this.consume(char)) {\n      throw new Error(`Expected '${char}' at position ${this.pos}`);\n    }\n  }\n\n  // expression := term ((\"+\" | \"-\") term)*\n  private parseExpression(): number {\n    let value = this.parseTerm();\n\n    for (;;) {\n      if (this.consume(\"+\")) {\n        value += this.parseTerm();\n      } else if (this.consume(\"-\")) {\n        value -= this.parseTerm();\n      } else {\n        return value;\n      }\n    }\n  }\n\n  // term := factor ((\"*\" | \"/\") factor)*\n  // Multiplication and division bind more tightly than addition/subtraction.\n  private parseTerm(): number {\n    let value = this.parseFactor();\n\n    for (;;) {\n      if (this.consume(\"*\")) {\n        value *= this.parseFactor();\n      } else if (this.consume(\"/\")) {\n        const divisor = this.parseFactor();\n        if (divisor === 0) throw new Error(\"Division by zero\");\n        value /= divisor;\n      } else {\n        return value;\n      }\n    }\n  }\n\n  // factor := number | reference | SUM(...) | \"(\" expression \")\" | unary factor\n  private parseFactor(): number {\n    this.skipSpace();\n\n    // Unary plus/minus are supported, including --2 and -(A1 + 2).\n    if (this.consume(\"+\")) return this.parseFactor();\n    if (this.consume(\"-\")) return -this.parseFactor();\n\n    if (this.consume(\"(\")) {\n      const value = this.parseExpression();\n      this.expect(\")\");\n      return value;\n    }\n\n    if (this.pos >= this.input.length) {\n      throw new Error(\"Unexpected end of formula\");\n    }\n\n    const rest = this.input.slice(this.pos);\n    if (/^(?:\\d|\\.)/.test(rest)) return this.parseNumber();\n    if (/^[A-Za-z]/.test(rest)) return this.parseReferenceOrSum();\n\n    throw new Error(`Unexpected character at position ${this.pos}`);\n  }\n\n  private parseNumber(): number {\n    this.skipSpace();\n    const rest = this.input.slice(this.pos);\n    const match = /^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?/.exec(rest);\n\n    if (!match) throw new Error(`Invalid number at position ${this.pos}`);\n    this.pos += match[0].length;\n\n    const value = Number(match[0]);\n    if (!Number.isFinite(value)) throw new Error(\"Number is not finite\");\n    return value;\n  }\n\n  private parseReferenceOrSum(): number {\n    this.skipSpace();\n    const rest = this.input.slice(this.pos);\n    const sum = /^SUM\\s*\\(/i.exec(rest);\n\n    if (sum) {\n      this.pos += sum[0].length;\n      return this.parseSum();\n    }\n    return this.parseReferenceValue();\n  }\n\n  private parseReferenceValue(): number {\n    this.skipSpace();\n    const match = /^([A-Za-z]+)([1-9]\\d*)/.exec(\n      this.input.slice(this.pos),\n    );\n\n    if (!match) {\n      throw new Error(`Expected a cell reference at position ${this.pos}`);\n    }\n\n    this.pos += match[0].length;\n    const address = normalizeAddress(`${match[1]}${match[2]}`);\n    return this.reference(address);\n  }\n\n  private parseSum(): number {\n    this.skipSpace();\n    const rest = this.input.slice(this.pos);\n    const range = /^([A-Za-z]+)([1-9]\\d*)\\s*:\\s*([A-Za-z]+)([1-9]\\d*)/.exec(\n      rest,\n    );\n\n    if (range) {\n      this.pos += range[0].length;\n      let total = 0;\n\n      for (const address of addressesInRange(\n        range[1],\n        range[2],\n        range[3],\n        range[4],\n      )) {\n        total += this.reference(address);\n      }\n\n      this.expect(\")\");\n      return total;\n    }\n\n    // Also accept SUM(A1, B2, C3): a list of individual references.\n    let total = 0;\n    for (;;) {\n      total += this.parseReferenceValue();\n      if (this.consume(\",\")) continue;\n      this.expect(\")\");\n      return total;\n    }\n  }\n}\n\nexport class Spreadsheet {\n  private readonly cells = new Map<string, Cell>();\n  private readonly evaluating = new Set<string>();\n  private readonly cache = new Map<string, number>();\n\n  setValue(address: string, value: number): void {\n    const key = normalizeAddress(address);\n    if (!Number.isFinite(value)) {\n      throw new Error(\"Cell values must be finite\");\n    }\n\n    this.cells.set(key, { kind: \"value\", value });\n    this.cache.clear(); // Dependents may have cached the old value.\n  }\n\n  setFormula(address: string, formula: string): void {\n    const key = normalizeAddress(address);\n    const text = formula.trim().replace(/^=/, \"\").trim();\n\n    if (!text) throw new Error(\"Formula cannot be empty\");\n    this.cells.set(key, { kind: \"formula\", formula: text });\n    this.cache.clear();\n  }\n\n  evaluate(address: string): number {\n    const key = normalizeAddress(address);\n\n    // Successful results are cached; writes invalidate the entire cache.\n    if (this.cache.has(key)) return this.cache.get(key)!;\n\n    // Encountering a cell already on the stack means a cycle.\n    if (this.evaluating.has(key)) {\n      throw new Error(`Circular reference involving ${key}`);\n    }\n\n    const cell = this.cells.get(key);\n    if (!cell) throw new Error(`Unknown cell ${key}`);\n\n    this.evaluating.add(key);\n\n    try {\n      let value: number;\n\n      if (cell.kind === \"value\") {\n        value = cell.value;\n      } else {\n        const parser = new FormulaParser(\n          cell.formula,\n          (ref) => this.evaluate(ref),\n        );\n        value = parser.parse();\n      }\n\n      this.cache.set(key, value);\n      return value;\n    } finally {\n      // Always unwind the stack, even when a reference or formula fails.\n      this.evaluating.delete(key);\n    }\n  }\n}\n\n// Public convenience function for evaluating a cell in a spreadsheet.\nexport function evaluate(sheet: Spreadsheet, address: string): number {\n  return sheet.evaluate(address);\n}\n\n// Example: A3 = 84, A4 = 21, so B1 = 4.\nconst sheet = new Spreadsheet();\nsheet.setValue(\"A1\", 10);\nsheet.setValue(\"A2\", 32);\nsheet.setFormula(\"A3\", \"(A1 + A2) * 2\");\nsheet.setFormula(\"A4\", \"SUM(A1:A2) / 2\");\nsheet.setFormula(\"B1\", \"A3 / A4\");\n\nconsole.log(evaluate(sheet, \"B1\")); // 4\n\nsheet.setFormula(\"C1\", \"C1 + 1\");\n// evaluate(sheet, \"C1\"); // Throws \"Circular reference involving C1\".\n```",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 54,
+    "prompt_ms": 316.2,
+    "prompt_per_token_ms": 5.855,
+    "prompt_per_second": 170.8,
+    "wrapup_ms": 102.2,
+    "predicted_n": 14359,
+    "predicted_ms": 104153.3,
+    "predicted_per_token_ms": 7.262,
+    "predicted_per_second": 137.7,
+    "draft_n": 11438,
+    "draft_n_accepted": 6288
+   }
+  },
+  {
+   "check": "cancel while writing",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "the next request's first token after 0.22 s, 0.37 s with nothing before it"
+  },
+  {
+   "check": "cancel while reading",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "the next request's first token after 0.58 s, 0.37 s with nothing before it"
+  }
+ ]
+}

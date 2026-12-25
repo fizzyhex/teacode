@@ -1,0 +1,28 @@
+ok    tools: edit code 1: 4 steps, list_files read_file read_file read_file edit_file edit_file
+ok    tools: edit code 2: 5 steps, list_files read_file read_file edit_file edit_file
+ok    tools: edit code 3: 4 steps, read_file read_file edit_file edit_file
+ok    tools: edit JSON 1: 4 steps, read_file edit_file read_file
+ok    tools: edit JSON 2: 7 steps, list_files read_file edit_file read_file edit_file read_file
+ok    tools: edit JSON 3: 4 steps, read_file edit_file read_file
+ok    tools: nested plan 1: 4 steps, list_files read_file read_file read_file read_file create_plan
+ok    tools: nested plan 2: 4 steps, list_files read_file read_file read_file read_file create_plan
+ok    tools: nested plan 3: 4 steps, list_files read_file read_file read_file read_file create_plan
+ok    tools: find and count 1: 3 steps, list_files read_file read_file read_file read_file
+ok    tools: find and count 2: 3 steps, list_files list_files read_file read_file
+ok    tools: find and count 3: 4 steps, list_files read_file list_files
+ok    picture: chart 1: first token 1.01 s, 403 prompt tokens
+ok    picture: a turn later 1: first token 0.88 s, 0 cached
+ok    picture: from a tool 1: first token 1.57 s
+ok    picture: chart 2: first token 0.88 s, 403 prompt tokens
+ok    picture: a turn later 2: first token 0.91 s, 0 cached
+ok    picture: from a tool 2: first token 1.56 s
+ok    picture: chart 3: first token 0.88 s, 403 prompt tokens
+ok    picture: a turn later 3: first token 0.92 s, 0 cached
+ok    picture: from a tool 3: first token 1.56 s
+ok    facts in a long prompt 1: 39683 tokens, first token 12.6 s, 15.2 s in all
+ok    long reply 1: 4779 tokens, 10425 characters thought, 10938 answered, 108.2 tok/s, drafts 1858/3962
+ok    long reply 2: 9886 tokens, 33080 characters thought, 7649 answered, 117.5 tok/s, drafts 3053/6546
+ok    long reply 3: 13760 tokens, 46145 characters thought, 6613 answered, 122.2 tok/s, drafts 6347/10744
+ok    cancel while writing 1: the next request's first token after 0.30 s, 0.43 s with nothing before it
+ok    cancel while reading 1: the next request's first token after 0.78 s, 0.43 s with nothing before it
+27 of 27 right

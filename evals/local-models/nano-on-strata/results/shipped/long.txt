@@ -1,0 +1,82 @@
+bun.exe : shipped: mistral-nano-strata at http://127.0.0.1:18455/v1: long-1500, long-4000, long-12000, long-30000, 
+long-48000; 3 runs each after a warm-up
+At C:\strata-nano\bench\trial.ps1:22 char:19
++ ... 'long'    { & $bun bench.ts @common @sample --label $Name --cases lon ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (shipped: mistra...after a warm-up:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  long-1500 x1 adapter=- #1: 256 tokens, server 119.1 / wall 120.6 tok/s, first token 0.80 s, answer – s, prompt 
+1416 (0 cached), drafts 72/127
+  long-1500 x1 adapter=- #2: 256 tokens, server 105.6 / wall 106.5 tok/s, first token 0.81 s, answer – s, prompt 
+1424 (0 cached), drafts 93/180
+  long-1500 x1 adapter=- #3: 256 tokens, server 111.2 / wall 112.5 tok/s, first token 0.79 s, answer – s, prompt 
+1422 (0 cached), drafts 104/170
+  long-1500-cached x1 adapter=- #1: 256 tokens, server 107.7 / wall 107.2 tok/s, first token 0.79 s, answer – s, 
+prompt 1416 (0 cached), drafts 100/186
+  long-1500-cached x1 adapter=- #2: 125 tokens, server 106.5 / wall 108.6 tok/s, first token 0.78 s, answer 1.92 s, 
+prompt 1424 (0 cached), drafts 49/80
+  long-1500-cached x1 adapter=- #3: 256 tokens, server 121.5 / wall 122.3 tok/s, first token 0.76 s, answer – s, 
+prompt 1422 (0 cached), drafts 102/157
+  long-4000 x1 adapter=- #1: 256 tokens, server 99.7 / wall 103.1 tok/s, first token 1.35 s, answer – s, prompt 3643 
+(0 cached), drafts 93/191
+  long-4000 x1 adapter=- #2: 256 tokens, server 99.7 / wall 102.9 tok/s, first token 1.31 s, answer – s, prompt 3648 
+(0 cached), drafts 105/217
+  long-4000 x1 adapter=- #3: 256 tokens, server 103.8 / wall 107.3 tok/s, first token 1.32 s, answer – s, prompt 
+3640 (0 cached), drafts 93/171
+  long-4000-cached x1 adapter=- #1: 256 tokens, server 106.5 / wall 110.2 tok/s, first token 1.25 s, answer – s, 
+prompt 3643 (0 cached), drafts 108/200
+  long-4000-cached x1 adapter=- #2: 256 tokens, server 102.6 / wall 105.8 tok/s, first token 1.27 s, answer – s, 
+prompt 3648 (0 cached), drafts 92/172
+  long-4000-cached x1 adapter=- #3: 256 tokens, server 104.6 / wall 108.1 tok/s, first token 1.25 s, answer – s, 
+prompt 3640 (0 cached), drafts 99/163
+  long-12000 x1 adapter=- #1: 256 tokens, server 105.1 / wall 109.4 tok/s, first token 3.49 s, answer – s, prompt 
+10496 (0 cached), drafts 121/219
+  long-12000 x1 adapter=- #2: 256 tokens, server 112.8 / wall 118.9 tok/s, first token 3.66 s, answer – s, prompt 
+10500 (0 cached), drafts 116/178
+  long-12000 x1 adapter=- #3: 256 tokens, server 101.5 / wall 106.1 tok/s, first token 3.66 s, answer – s, prompt 
+10495 (0 cached), drafts 93/172
+  long-12000-cached x1 adapter=- #1: 256 tokens, server 117.7 / wall 121.1 tok/s, first token 1.05 s, answer – s, 
+prompt 10496 (8192 cached), drafts 106/170
+  long-12000-cached x1 adapter=- #2: 256 tokens, server 107.8 / wall 113.0 tok/s, first token 1.06 s, answer – s, 
+prompt 10500 (8192 cached), drafts 110/180
+  long-12000-cached x1 adapter=- #3: 256 tokens, server 106.2 / wall 111.0 tok/s, first token 1.05 s, answer – s, 
+prompt 10495 (8192 cached), drafts 99/179
+  long-30000 x1 adapter=- #1: 256 tokens, server 100.8 / wall 106.2 tok/s, first token 8.54 s, answer – s, prompt 
+26258 (0 cached), drafts 115/258
+  long-30000 x1 adapter=- #2: 256 tokens, server 95.5 / wall 101.3 tok/s, first token 8.86 s, answer – s, prompt 
+26266 (0 cached), drafts 95/214
+  long-30000 x1 adapter=- #3: 256 tokens, server 88.5 / wall 93.0 tok/s, first token 8.83 s, answer – s, prompt 
+26263 (0 cached), drafts 83/198
+  long-30000-cached x1 adapter=- #1: 256 tokens, server 94.4 / wall 96.4 tok/s, first token 1.05 s, answer – s, 
+prompt 26258 (24576 cached), drafts 94/224
+  long-30000-cached x1 adapter=- #2: 256 tokens, server 100.0 / wall 101.6 tok/s, first token 1.06 s, answer – s, 
+prompt 26266 (24576 cached), drafts 84/159
+  long-30000-cached x1 adapter=- #3: 256 tokens, server 95.9 / wall 97.7 tok/s, first token 1.06 s, answer – s, 
+prompt 26263 (24576 cached), drafts 88/171
+  long-48000 x1 adapter=- #1: 256 tokens, server 94.3 / wall 100.8 tok/s, first token 13.63 s, answer – s, prompt 
+42234 (0 cached), drafts 92/174
+  long-48000 x1 adapter=- #2: 256 tokens, server 98.4 / wall 104.7 tok/s, first token 14.25 s, answer – s, prompt 
+42241 (0 cached), drafts 104/167
+  long-48000 x1 adapter=- #3: 256 tokens, server 88.9 / wall 94.3 tok/s, first token 14.15 s, answer – s, prompt 
+42236 (0 cached), drafts 83/201
+  long-48000-cached x1 adapter=- #1: 256 tokens, server 108.3 / wall 110.2 tok/s, first token 1.10 s, answer – s, 
+prompt 42234 (40960 cached), drafts 103/185
+  long-48000-cached x1 adapter=- #2: 256 tokens, server 99.2 / wall 100.3 tok/s, first token 1.10 s, answer – s, 
+prompt 42241 (40960 cached), drafts 97/175
+  long-48000-cached x1 adapter=- #3: 256 tokens, server 94.6 / wall 96.1 tok/s, first token 1.13 s, answer – s, 
+prompt 42236 (40960 cached), drafts 84/172
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| long-1500 | – | 1422 | 256 | 111.2 (105.6–119.1) | 112.5 (106.5–120.6) | 56% of 477 | 0.80 (0.79–0.81) | – | 1902 | – |
+| long-1500-cached | – | 1422 | 256 | 107.7 (106.5–121.5) | 108.6 (107.2–122.3) | 59% of 423 | 0.78 (0.76–0.79) | 1.92 (1.92–1.92), 2 never | 1936 | – |
+| long-4000 | – | 3643 | 256 | 99.7 (99.7–103.8) | 103.1 (102.9–107.3) | 50% of 579 | 1.32 (1.31–1.35) | – | 3014 | – |
+| long-4000-cached | – | 3643 | 256 | 104.6 (102.6–106.5) | 108.1 (105.8–110.2) | 56% of 535 | 1.25 (1.25–1.27) | – | 3173 | – |
+| long-12000 | – | 10496 | 256 | 105.1 (101.5–112.8) | 109.4 (106.1–118.9) | 58% of 569 | 3.66 (3.49–3.66) | – | 2990 | – |
+| long-12000-cached | – | 10496 | 256 | 107.8 (106.2–117.7) | 113.0 (111.0–121.1) | 60% of 529 | 1.05 (1.05–1.06) | – | 2509 | – |
+| long-30000 | – | 26263 | 256 | 95.5 (88.5–100.8) | 101.3 (93.0–106.2) | 44% of 670 | 8.83 (8.54–8.86) | – | 3045 | – |
+| long-30000-cached | – | 26263 | 256 | 95.9 (94.4–100.0) | 97.7 (96.4–101.6) | 48% of 554 | 1.06 (1.05–1.06) | – | 1732 | – |
+| long-48000 | – | 42236 | 256 | 94.3 (88.9–98.4) | 100.8 (94.3–104.7) | 51% of 542 | 14.15 (13.63–14.25) | – | 3033 | – |
+| long-48000-cached | – | 42236 | 256 | 99.2 (94.6–108.3) | 100.3 (96.1–110.2) | 53% of 532 | 1.10 (1.10–1.13) | – | 1258 | – |
+
+Before: GPU 22424 of 24576 MiB, RAM 50.0 of 63.8 GiB. Highest while running: GPU 22872 of 24576 MiB, RAM 53.5 of 63.8 GiB, 297.37 W, 1905 MHz.

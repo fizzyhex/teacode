@@ -1,0 +1,44 @@
+bun.exe : base: mistral-nano-strata at http://127.0.0.1:18455/v1: chat, coding, edit; 5 runs each after a warm-up
+At C:\strata-nano\bench\trial.ps1:21 char:19
++ ... 'greedy'  { & $bun bench.ts @common --temperature 0 --label $Name --c ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (base: mistral-n...after a warm-up:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  chat x1 adapter=- #1: 512 tokens, server 121.6 / wall 122.0 tok/s, first token 0.48 s, answer – s, prompt 216 (0 
+cached), drafts 212/404
+  chat x1 adapter=- #2: 512 tokens, server 150.7 / wall 151.8 tok/s, first token 0.41 s, answer – s, prompt 204 (0 
+cached), drafts 203/386
+  chat x1 adapter=- #3: 512 tokens, server 153.7 / wall 154.5 tok/s, first token 0.41 s, answer – s, prompt 209 (0 
+cached), drafts 187/314
+  chat x1 adapter=- #4: 512 tokens, server 131.9 / wall 132.3 tok/s, first token 0.40 s, answer – s, prompt 201 (0 
+cached), drafts 196/362
+  chat x1 adapter=- #5: 512 tokens, server 147.1 / wall 148.4 tok/s, first token 0.44 s, answer – s, prompt 214 (0 
+cached), drafts 231/371
+  coding x1 adapter=- #1: 512 tokens, server 136.2 / wall 137.5 tok/s, first token 0.82 s, answer – s, prompt 1527 
+(0 cached), drafts 228/370
+  coding x1 adapter=- #2: 512 tokens, server 143.2 / wall 144.7 tok/s, first token 0.77 s, answer – s, prompt 1525 
+(0 cached), drafts 213/365
+  coding x1 adapter=- #3: 512 tokens, server 133.7 / wall 135.0 tok/s, first token 0.81 s, answer – s, prompt 1521 
+(0 cached), drafts 204/343
+  coding x1 adapter=- #4: 512 tokens, server 148.1 / wall 149.4 tok/s, first token 0.82 s, answer – s, prompt 1517 
+(0 cached), drafts 180/271
+  coding x1 adapter=- #5: 512 tokens, server 133.5 / wall 134.6 tok/s, first token 0.76 s, answer – s, prompt 1449 
+(0 cached), drafts 228/395
+  edit x1 adapter=- #1: 512 tokens, server 270.3 / wall 275.0 tok/s, first token 0.61 s, answer – s, prompt 686 (0 
+cached), drafts 38/51
+  edit x1 adapter=- #2: 512 tokens, server 320.3 / wall 327.7 tok/s, first token 0.54 s, answer – s, prompt 644 (0 
+cached), drafts 17/18
+  edit x1 adapter=- #3: 512 tokens, server 174.7 / wall 175.9 tok/s, first token 0.53 s, answer 2.69 s, prompt 672 (0 
+cached), drafts 121/192
+  edit x1 adapter=- #4: 512 tokens, server 300.4 / wall 305.7 tok/s, first token 0.54 s, answer – s, prompt 664 (0 
+cached), drafts 29/34
+  edit x1 adapter=- #5: 512 tokens, server 225.5 / wall 228.2 tok/s, first token 0.59 s, answer 1.83 s, prompt 668 (0 
+cached), drafts 99/134
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| chat | – | 209 | 512 | 147.1 (121.6–153.7) | 148.4 (122.0–154.5) | 56% of 1837 | 0.41 (0.40–0.48) | – | 541 | – |
+| coding | – | 1521 | 512 | 136.2 (133.5–148.1) | 137.5 (134.6–149.4) | 60% of 1744 | 0.81 (0.76–0.82) | – | 2024 | – |
+| edit | – | 668 | 512 | 270.3 (174.7–320.3) | 275.0 (175.9–327.7) | 71% of 429 | 0.54 (0.53–0.61) | 2.26 (1.83–2.69), 3 never | 1316 | – |
+
+Before: GPU 22461 of 24576 MiB, RAM 50.8 of 63.8 GiB. Highest while running: GPU 22461 of 24576 MiB, RAM 51.5 of 63.8 GiB, 297.36 W, 1905 MHz.

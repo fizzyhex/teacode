@@ -1,0 +1,9 @@
+short 1: waited 11.6 s, then 135.7 tok/s; the first wrote 119.2, - together, longest pause 0.1 s | - **Danube River** — Vienna, Austria - **Rhine River** — Cologne, Germany - **River Seine*
+short 2: waited 11.8 s, then 128.3 tok/s; the first wrote 119.3, - together, longest pause 0 s | - **Danube River** — **Budapest, Hungary** - **Rhine River** — **Cologne, Germany** - **Se
+short 3: waited 12 s, then 133.7 tok/s; the first wrote 119.3, - together, longest pause 0 s | 
+step 1: waited 13 s, then 117.1 tok/s; the first wrote 114.2, - together, longest pause 0.1 s | This part is the class constructor, which creates and wires together the session manager’s
+step 2: waited 13 s, then 114.5 tok/s; the first wrote 113, - together, longest pause 0 s | This part defines the session manager’s shared state and constructor, which initialize and
+step 3: waited 13.1 s, then 124 tok/s; the first wrote 108.4, - together, longest pause 0.1 s | 
+picture 1: waited 13.1 s, then 95.6 tok/s; the first wrote 114.1, - together, longest pause 0 s | Red
+picture 2: waited 13.1 s, then 91.1 tok/s; the first wrote 121.9, - together, longest pause 0.1 s | Red
+picture 3: waited 13.1 s, then 91.2 tok/s; the first wrote 122.2, - together, longest pause 0 s | Red

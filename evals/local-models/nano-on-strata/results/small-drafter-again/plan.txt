@@ -1,0 +1,6 @@
+[ncx] vision encoder on GPU: VRAM 1.68 GiB, RAM 0.00 GiB (0.6s)
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.04 (kv_max 0.62 elastic) + scratch 1.25 + experts 12.30 (pool 3949) = 21.12 GiB of budget 21.50 GiB
+[ncx] experts: POOL 5543 exact-size hot slots + 128 scratch x 3.19 MiB (12.57 GiB VRAM, elastic VMM), pinned RAM 30.72 GiB, pageable RAM 0.00 GiB, seeded 5543 hot experts in 28.1s
+[ncx] READY: trunk 4.33 GiB + experts 12.57 GiB (pool) + state 0.03 GiB; GPU used 21.76 GiB of 24.00 GiB (plan 21.12 GiB, delta 653 MiB); load 31.6s
+[ncx] DMTP-5 loaded: 64/512 experts (204.0 MiB, top_k=6, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (32 GDP layers, 9.0 MiB), total delta 360.0 MiB (0.352 GiB) in 0.2s
+[ncx] serve: speculative decode on (experts in VRAM 39%, expected hit mass 77%)

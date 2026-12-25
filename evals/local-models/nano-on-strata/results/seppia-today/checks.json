@@ -1,0 +1,328 @@
+{
+ "model": "mistral-nano-uncensored",
+ "at": "2026-12-25T18:18:04.934Z",
+ "effort": "high",
+ "results": [
+  {
+   "check": "tools: edit code",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, read_file read_file edit_file edit_file",
+   "answer": "Updated `src/greet.ts` to accept an optional `punctuation` parameter defaulting to `\"!\"`, and changed `src/main.ts` to call `greet(\"world\", \"?\")`."
+  },
+  {
+   "check": "tools: edit code",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, read_file read_file edit_file edit_file",
+   "answer": "Updated `greet` to accept optional punctuation defaulting to `\"!\"`, and changed `main.ts` to call `greet(\"world\", \"?\")`."
+  },
+  {
+   "check": "tools: edit code",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, read_file read_file edit_file edit_file",
+   "answer": "Updated `greet` to accept optional punctuation defaulting to `\"!\"`, and changed `main.ts` to call `greet(\"world\", \"?\")`."
+  },
+  {
+   "check": "tools: edit JSON",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, read_file edit_file read_file",
+   "answer": "Updated `src/config.json` with the requested changes and confirmed it remains valid JSON."
+  },
+  {
+   "check": "tools: edit JSON",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, read_file edit_file read_file",
+   "answer": "Updated `src/config.json`: set `retries` to 5, added `C:\\data\\archive` as the third path, and changed the greeting to `He said \"bye\"`, keeping the file valid JSON."
+  },
+  {
+   "check": "tools: edit JSON",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, read_file edit_file read_file",
+   "answer": "Updated `src/config.json` with the requested changes and confirmed it remains valid JSON."
+  },
+  {
+   "check": "tools: nested plan",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file create_plan",
+   "answer": "I looked at the project files and recorded the three-task plan titled “Translate the greeter.”"
+  },
+  {
+   "check": "tools: nested plan",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file create_plan",
+   "answer": "Recorded the “Translate the greeter” plan with three tasks after reviewing the project files."
+  },
+  {
+   "check": "tools: nested plan",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "4 steps, list_files read_file read_file read_file read_file create_plan",
+   "answer": "Recorded the plan “Translate the greeter” with three tasks based on the project files."
+  },
+  {
+   "check": "tools: find and count",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, list_files read_file",
+   "answer": "The project has 4 files, and `retries` is set to 3.\n\nFILES=4 RETRIES=3"
+  },
+  {
+   "check": "tools: find and count",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, list_files read_file read_file list_files",
+   "answer": "The project has 4 files, and `retries` is set to 3.\n\nFILES=4 RETRIES=3"
+  },
+  {
+   "check": "tools: find and count",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "3 steps, list_files read_file",
+   "answer": "The project has 4 files in total, and `retries` is set to 3.\n\nFILES=4 RETRIES=3"
+  },
+  {
+   "check": "picture: chart",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 7.19 s, 403 prompt tokens",
+   "answer": "From left to right, the bars are **red, green, blue, and orange**. The **green bar** is the highest, and the **blue bar** is the lowest.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 403,
+    "prompt_ms": 7163.470700000001,
+    "prompt_per_token_ms": 17.77536153846154,
+    "prompt_per_second": 56.25764617142916,
+    "predicted_n": 158,
+    "predicted_ms": 2917.6405,
+    "predicted_per_token_ms": 18.5836974522293,
+    "predicted_per_second": 53.8106048363395
+   }
+  },
+  {
+   "check": "picture: a turn later",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 2.79 s, 0 cached",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 456,
+    "prompt_ms": 2771.3798,
+    "prompt_per_token_ms": 6.077587280701755,
+    "prompt_per_second": 164.53897802098436,
+    "predicted_n": 22,
+    "predicted_ms": 401.7407,
+    "predicted_per_token_ms": 19.130509523809526,
+    "predicted_per_second": 52.27252304782662
+   }
+  },
+  {
+   "check": "picture: from a tool",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 9.71 s",
+   "answer": "- **flag.png:** yellow, then blue.\n- **flag2.png:** green, then white."
+  },
+  {
+   "check": "picture: chart",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 0.87 s, 403 prompt tokens",
+   "answer": "From left to right, the bars are **red, green, blue, and orange**. The **green bar is the highest**, and the **blue bar is the lowest**.",
+   "timings": {
+    "cache_n": 400,
+    "prompt_n": 3,
+    "prompt_ms": 832.6006,
+    "prompt_per_token_ms": 277.5335333333333,
+    "prompt_per_second": 3.6031681937293825,
+    "predicted_n": 156,
+    "predicted_ms": 2429.2364000000002,
+    "predicted_per_token_ms": 15.672492903225807,
+    "predicted_per_second": 63.80605856227084
+   }
+  },
+  {
+   "check": "picture: a turn later",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 3.03 s, 0 cached",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 454,
+    "prompt_ms": 3010.3948,
+    "prompt_per_token_ms": 6.630825550660793,
+    "prompt_per_second": 150.8107840207537,
+    "predicted_n": 24,
+    "predicted_ms": 328.1306,
+    "predicted_per_token_ms": 14.266547826086958,
+    "predicted_per_second": 70.09404182359097
+   }
+  },
+  {
+   "check": "picture: from a tool",
+   "run": 2,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 1.74 s",
+   "answer": "- **flag.png:** Yellow, then blue.\n- **flag2.png:** Green, then white."
+  },
+  {
+   "check": "picture: chart",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 0.85 s, 403 prompt tokens",
+   "answer": "Left to right: **red, green, blue, orange**. The **green** bar is the highest, and the **blue** bar is the lowest.",
+   "timings": {
+    "cache_n": 400,
+    "prompt_n": 3,
+    "prompt_ms": 836.5997,
+    "prompt_per_token_ms": 278.86656666666664,
+    "prompt_per_second": 3.5859443889353537,
+    "predicted_n": 169,
+    "predicted_ms": 2294.9777999999997,
+    "predicted_per_token_ms": 13.660582142857141,
+    "predicted_per_second": 73.20332248965546
+   }
+  },
+  {
+   "check": "picture: a turn later",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 2.60 s, 0 cached",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 451,
+    "prompt_ms": 2574.9627,
+    "prompt_per_token_ms": 5.709451662971175,
+    "prompt_per_second": 175.14816816569808,
+    "predicted_n": 16,
+    "predicted_ms": 201.20589999999999,
+    "predicted_per_token_ms": 13.413726666666665,
+    "predicted_per_second": 74.55049777367364
+   }
+  },
+  {
+   "check": "picture: from a tool",
+   "run": 3,
+   "ok": true,
+   "wrong": null,
+   "note": "first token 0.80 s",
+   "answer": "- **flag.png:** yellow, blue  \n- **flag2.png:** green, white"
+  },
+  {
+   "check": "facts in a long prompt",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "39683 tokens, first token 25.5 s, 29.4 s in all",
+   "answer": "- The boathouse’s spare key hangs **behind the blue lantern**.\n- **Marta Oduya** paid invoice 7731 on **14 March**.\n- The backup server is called **heron-22**.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 39683,
+    "prompt_ms": 25405.2385,
+    "prompt_per_token_ms": 0.6402045838268275,
+    "prompt_per_second": 1562.0006873779203,
+    "predicted_n": 216,
+    "predicted_ms": 3993.652,
+    "predicted_per_token_ms": 18.575125581395348,
+    "predicted_per_second": 53.835436838262325
+   }
+  },
+  {
+   "check": "long reply",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "3877 tokens, 8735 characters thought, 9337 answered, 66.3 tok/s, drafts -/-",
+   "answer": "# Keeping Bees in a Small City Garden\n\nA small city garden can be a rewarding home for bees, but it works best when you choose the right bees, position the hive carefully and join a local beekeeping community. Honeybees can thrive in an urban area because they forage over several kilometres, including parks and neighbouring gardens. Even so, beekeeping is a year-round responsibility, and one colony needs sufficient space, food and regular attention.\n\n## 1. Decide Whether a Colony Suits Your Garden\n\nA honeybee colony commonly contains tens of thousands of worker bees, a queen and, during much of the year, developing brood. Although the bees themselves are small, the hive equipment and the space needed to inspect the colony require more room than many beginners expect.\n\nBefore buying bees, consider four things:\n\n- **Space:** Can you stand beside the hive and remove boxes or frames without difficulty?\n- **Forage:** Are there flowers nearby from early spring until autumn?\n- **Neighbours:** Will the bees’ flight path and your activities suit the people and pets around you?\n- **Time and support:** Can you attend regular inspections during the active season and seek help when needed?\n\nIf these are difficult to accommodate, keeping solitary bees may be a better alternative.\n\n## 2. Choose Honeybees or Solitary Bees\n\nHoneybees live in colonies and produce honey, but they also require careful management. A beginner should not think of a hive as a set-and-forget ornamental feature. Colonies need monitoring for food stores, space, disease and pests, particularly varroa mites.\n\nSolitary bees are a different option. Many species nest alone in small cavities and do not form large colonies. They can be useful in a small garden, but they require suitable nesting sites, such as carefully designed bee hotels or patches of bare ground and appropriate hollow stems. A decorative “bee hotel” is not automatically beneficial: poorly designed holes, damp conditions or accumulated debris can allow pests and disease to build up.\n\nYou do not need both types of bee. For a first managed colony, honeybees offer a clearer learning routine; for a very small space, well-designed solitary-bee nesting habitat may be sufficient.\n\n## 3. Select a Hive and Basic Equipment\n\nChoose a hive system that is common among keepers in your area. This makes it easier to find compatible boxes, frames, advice and replacement parts. A standard, full-size hive is usually more suitable for a colony than a tiny decorative hive, which may leave the bees overcrowded.\n\nA hive on a sturdy, stable stand can keep the bottom box off damp ground and make routine work more comfortable. Equipment generally needed includes:\n\n- A suitable hive, stand and frames\n- Protective clothing or a veil, depending on local practice\n- A smoker and hive tool\n- Feeding equipment, used only when necessary\n- Varroa monitoring and treatment supplies recommended locally\n- A simple notebook or digital record for inspections and treatments\n\nAvoid buying every item simply because it looks attractive. An experienced keeper can help you assess second-hand equipment and ensure that frames, boxes and other parts are compatible.\n\n## 4. Find the Best Position\n\nPlace the hive on firm, level ground with good drainage. It should not wobble, collect standing water or become difficult to approach after rain. Leave enough working space around it to remove boxes and frames safely. Remember that a loaded hive can be heavy, so good access matters.\n\nThe site should receive gentle morning sun and, where summers are very hot, some relief from intense afternoon heat. It should also be sheltered from strong prevailing winds without being enclosed in still, damp air. Avoid placing it against a wall that becomes extremely hot or where reflected heat can build up.\n\nThe entrance needs particular thought. It should not face directly towards a door, seating area, children’s play space or frequently used path. A tall fence, hedge or building may help direct bees upwards and away from people, although flight paths also depend on nearby obstacles and the surrounding landscape. Where possible, position the entrance away from shared boundaries and neighbours’ sitting areas.\n\n## 5. Start with Healthy Bees and Local Support\n\nA local beekeeping association is one of the best first steps. It can recommend suitable suppliers, alert you to seasonal timing and connect you with a mentor. Many beginners start with a nucleus colony, usually called a “nuc”: a small colony with a laying queen and several frames of bees and brood. This is generally easier to establish than beginning with an empty hive.\n\nBuy from a reputable local keeper where possible. Healthy bees should show a good brood pattern, adequate food stores and no obvious signs of serious disease. Avoid choosing solely on price or because the bees were delivered quickly.\n\nYour first inspections are best undertaken on a mild, calm day, ideally with experienced guidance. You do not need to perform complicated procedures immediately; learning to observe calmly and handle frames gently is more important.\n\n## 6. Care for the Colony Through the Year\n\n### Spring\n\nSpring is a period of rapid growth. During suitable weather, check that the queen is laying, brood is developing well and the colony has enough food and room. Look for signs of disease and ensure that the queen has not simply failed or that the colony is no longer viable.\n\nAdd space before the bees become severely congested, because a crowded colony is more likely to swarm. Avoid unnecessary inspections in cold, wet or windy conditions, as chilling brood and disrupting the colony can cause problems.\n\n### Summer\n\nSummer requires close attention to swarming, available space, heat and food. You may need to add extra boxes, known as supers, and harvest only genuine surplus honey. Provide a safe water source and watch for wasps, robbing bees or other signs of stress.\n\nDo not rely exclusively on a calendar. Inspect according to the colony’s condition and the weather, while avoiding excessive disturbance.\n\n### Autumn\n\nAs colony numbers decline, assess food stores and monitor varroa. Follow local guidance on integrated pest management rather than treating blindly or at fixed intervals without checking. Make sure the colony is not being troubled by wasps or other pests.\n\nIf supplemental feeding becomes necessary, use an appropriate method and avoid leaving equipment that encourages dampness, robbing or ants.\n\n### Winter\n\nWhere conditions permit, bees should be left on their own winter stores rather than routinely fed. The cluster needs space and should be disturbed as little as possible during cold weather. Check from outside for obvious problems, keep the entrance clear and protect the hive from excessive wind or water where needed.\n\nDo not assume a colony has died simply because no bees are visible at the entrance. Use suitable checks and ask for help if you are uncertain.\n\n## 7. Provide Year-Round Forage and Water\n\nBees need varied sources of nectar and pollen from early spring through to autumn. Plant a mixture of native and other suitable flowers, allow some herbs to flower, and choose plants that bloom at different times. Avoid unnecessary pesticide and insecticide use, and check products before applying them where pollinators are active.\n\nA small garden cannot provide everything, but together with nearby parks, verges and allotments it may supply enough. Water is also valuable, especially during dry weather. Use a shallow container with stones or other landing places, keep the water clean and refresh it regularly. Sugar water is not a substitute for a varied diet of flowers.\n\n## 8. Stay Safe and Considerate\n\nLearn calm handling, appropriate protective equipment and basic first aid. Most stings cause only temporary discomfort, but anyone with an allergy should know the appropriate emergency response and keep essential medication accessible.\n\nInform immediate neighbours about your bees and check any lease, council or community requirements. A colony may swarm naturally, particularly in spring. This is normal behaviour, although it can look alarming. Use a local swarm-collection service where available rather than assuming the swarm must be destroyed.\n\n## 9. Recognise Problems and Ask for Help\n\nCommon issues include varroa and the diseases associated with it, food shortages, queen failure, poor brood, dampness and swarming. Do not diagnose everything by appearance alone. Some problems require samples, record-keeping or treatment according to local guidance.\n\nIf something seems wrong, contact your mentor or association promptly rather than waiting until the colony is in serious decline. Early advice is often much more effective than repeated guesswork.\n\n## 10. Keep the Purpose of Beekeeping in Mind\n\nSuccessful city beekeeping is not measured by the amount of honey harvested. It comes from observing a complex colony, providing good conditions and contributing to urban pollination. Harvest only surplus honey, leave adequate winter stores and adjust your routine to the bees rather than trying to force them into an ideal schedule.\n\nWith the right site, compatible equipment and support from experienced keepers, even a small city garden can provide a rewarding and sustainable home for bees.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 38,
+    "prompt_ms": 1005.242,
+    "prompt_per_token_ms": 26.45373684210526,
+    "prompt_per_second": 37.80184274035506,
+    "predicted_n": 3877,
+    "predicted_ms": 58499.7174,
+    "predicted_per_token_ms": 15.092806346749226,
+    "predicted_per_second": 66.25673032738445
+   }
+  },
+  {
+   "check": "long reply",
+   "run": 2,
+   "ok": false,
+   "wrong": "ended by length",
+   "note": "7000 tokens, 26113 characters thought, 2053 answered, 70.0 tok/s, drafts -/-",
+   "answer": "### La roue de renvoi\n\nÀ Valombre, l’horloge du clocher s’était arrêtée à cinq heures douze. Ce n’était pas un événement spectaculaire : aucun vitrail ne se brisa, aucune cloche ne sonna faussement. Mais, dès le matin, le village eut le sentiment d’avoir perdu un fil invisible. Margot, la boulangère, ouvrit son four sans attendre la cloche. L’instituteur resta sur le pas de la porte, comme s’il écoutait encore un bruit qui n’existait plus.\n\nClaire, horlogère à Lyon depuis dix-huit ans, était revenue le jeudi. Une lettre du maire, glissée sous la porte de son atelier, lui annonçait que l’horloge devait de nouveau sonner le samedi, à midi, pour la fête du village. Son père, Gabriel, qui l’avait réparée pendant quarante ans, était mort l’hiver précédent. Claire avait pourtant emporté ses outils dans sa valise, comme on emporte un serment sans savoir qu’on l’a prononcé.\n\nDans la salle des horloges, la poussière recouvrait les poutres d’une teinte grise. L’horloge occupait tout le mur : un cadran de bois noir, des engrenages imposants et un pendule immobile qui semblait retenir son souffle. Claire posa sa boîte d’outils sur la table de travail. Elle reconnut l’odeur de la cire, du laiton et du vieux bois. Puis elle reconnut, au fond du silence, le petit tic de métal froid qui semblait attendre une main.\n\n— Elle s’est arrêtée net, dit Margot, qui attendait en bas. Sans raison. Comme si quelqu’un avait levé la main.\n\nClaire examina d’abord le mécanisme sans le toucher. Le barillet était propre, le ressort en bon état. En revanche, une roue de renvoi portait une fissure fine, presque invisible. Sans elle, le mouvement ne pouvait plus transmettre régulièrement l’énergie. Il fallait la remplacer.\n\nClaire fabriqua une roue dans une chute de laiton. Elle la découpa, la limait, la polissait, travailla avec des lunettes grossissantes et une patience que la ville lui avait souvent prêtée sans qu’elle sache si elle l’avait réellement acquise. Dehors, Valombre s’organisait autour de l’absence de la cloche. On lui apportait du pain, de",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 49,
+    "prompt_ms": 621.1477,
+    "prompt_per_token_ms": 12.676483673469388,
+    "prompt_per_second": 78.88622947488979,
+    "predicted_n": 7000,
+    "predicted_ms": 100080.7062,
+    "predicted_per_token_ms": 14.299286498071153,
+    "predicted_per_second": 69.93355928177893
+   }
+  },
+  {
+   "check": "long reply",
+   "run": 3,
+   "ok": false,
+   "wrong": "ended by length",
+   "note": "7000 tokens, 26863 characters thought, 1813 answered, 66.3 tok/s, drafts -/-",
+   "answer": "```typescript\n/**\n * A small spreadsheet engine.\n *\n * Supported formulas include:\n *   =A1 + B2 * 2\n *   =-SUM(A1:A3, B1) / 4\n *\n * Empty cells evaluate to zero. Ranges may be used as SUM arguments.\n */\n\ntype CellInput = number | string;\ntype EvalValue = number | number[];\n\ntype Expr =\n  | { kind: \"number\"; value: number }\n  | { kind: \"reference\"; ref: string }\n  | { kind: \"range\"; start: string; end: string }\n  | { kind: \"unary\"; operator: \"+\" | \"-\"; operand: Expr }\n  | {\n      kind: \"binary\";\n      operator: \"+\" | \"-\" | \"*\" | \"/\";\n      left: Expr;\n      right: Expr;\n    }\n  | { kind: \"sum\"; args: Expr[] };\n\ntype StoredCell =\n  | { kind: \"value\"; value: number }\n  | { kind: \"formula\"; expression: Expr };\n\ninterface ReferenceParts {\n  key: string;\n  column: number;\n  row: number;\n}\n\ninterface EvaluationContext {\n  cache: Map<string, number>;\n  active: Set<string>;\n  stack: string[];\n}\n\nconst REFERENCE_PATTERN = /^([A-Za-z]+)([1-9][0-9]*)$/;\n\n/** Convert A1-style notation into a normalized key and numeric coordinates. */\nfunction parseReference(input: string): ReferenceParts {\n  const match = REFERENCE_PATTERN.exec(input.trim());\n\n  if (!match) {\n    throw new Error(`Invalid cell reference: \"${input}\"`);\n  }\n\n  const letters = match[1].toUpperCase();\n  const row = Number(match[2]);\n  let column = 0;\n\n  // Treat column letters as a base-26 number: A = 1, B = 2, ..., Z = 26.\n  for (const letter of letters) {\n    column = column * 26 + letter.charCodeAt(0) - 64;\n  }\n\n  if (!Number.isSafeInteger(row) || !Number.isSafeInteger(column)) {\n    throw new Error(`Cell reference is too large: \"${input}\"`);\n  }\n\n  return { key: `${letters}${row}`, column, row };\n}\n\n/** Convert a numeric column back to letters: 1 -> A, 27 -> AA. */\nfunction columnName(column: number): string {\n  let name = \"\";\n\n",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 54,
+    "prompt_ms": 1029.1182999999999,
+    "prompt_per_token_ms": 19.057746296296294,
+    "prompt_per_second": 52.47210160386809,
+    "predicted_n": 7000,
+    "predicted_ms": 105556.48449999999,
+    "predicted_per_token_ms": 15.081652307472496,
+    "predicted_per_second": 66.305732264132
+   }
+  },
+  {
+   "check": "cancel while writing",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "the next request's first token after 0.42 s, 0.87 s with nothing before it"
+  },
+  {
+   "check": "cancel while reading",
+   "run": 1,
+   "ok": true,
+   "wrong": null,
+   "note": "the next request's first token after 0.91 s, 0.87 s with nothing before it"
+  }
+ ]
+}

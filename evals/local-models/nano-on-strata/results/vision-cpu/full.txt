@@ -1,0 +1,33 @@
+bun.exe : base: mistral-nano-strata at http://127.0.0.1:18455/v1: chat, coding; 5 runs each after a warm-up
+At C:\strata-nano\bench\trial.ps1:23 char:19
++ ... 'full'    { & $bun bench.ts @common @sample --label $Name --cases cha ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (base: mistral-n...after a warm-up:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  chat x1 adapter=- #1: 10911 tokens, server 123.3 / wall 123.3 tok/s, first token 0.55 s, answer 73.57 s, prompt 213 
+(0 cached), drafts 5016/9696
+  chat x1 adapter=- #2: 6316 tokens, server 127.9 / wall 128.0 tok/s, first token 0.47 s, answer 44.51 s, prompt 198 
+(0 cached), drafts 2789/5515
+  chat x1 adapter=- #3: 9798 tokens, server 125.8 / wall 125.9 tok/s, first token 0.46 s, answer 72.43 s, prompt 212 
+(0 cached), drafts 4692/9055
+  chat x1 adapter=- #4: 9827 tokens, server 118.1 / wall 118.2 tok/s, first token 0.53 s, answer 77.67 s, prompt 204 
+(0 cached), drafts 4503/8696
+  chat x1 adapter=- #5: 9991 tokens, server 126.6 / wall 126.7 tok/s, first token 0.51 s, answer 72.18 s, prompt 213 
+(0 cached), drafts 4878/9032
+  coding x1 adapter=- #1: 11039 tokens, server 139.8 / wall 139.9 tok/s, first token 0.91 s, answer 68.05 s, prompt 
+1529 (0 cached), drafts 5180/8768
+  coding x1 adapter=- #2: 10799 tokens, server 141.2 / wall 141.3 tok/s, first token 0.85 s, answer 66.98 s, prompt 
+1519 (0 cached), drafts 5183/9167
+  coding x1 adapter=- #3: 11924 tokens, server 124.2 / wall 124.3 tok/s, first token 0.87 s, answer 77.02 s, prompt 
+1520 (0 cached), drafts 5906/11246
+  coding x1 adapter=- #4: 11644 tokens, server 132.0 / wall 132.0 tok/s, first token 0.87 s, answer 72.84 s, prompt 
+1519 (0 cached), drafts 5934/10245
+  coding x1 adapter=- #5: 11714 tokens, server 137.4 / wall 137.4 tok/s, first token 0.85 s, answer 68.41 s, prompt 
+1450 (0 cached), drafts 6203/10734
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| chat | – | 212 | 9827 | 125.8 (118.1–127.9) | 125.9 (118.2–128.0) | 52% of 41994 | 0.51 (0.46–0.55) | 72.43 (44.51–77.67) | 468 | – |
+| coding | – | 1519 | 11644 | 137.4 (124.2–141.2) | 137.4 (124.3–141.3) | 57% of 50160 | 0.87 (0.85–0.91) | 68.41 (66.98–77.02) | 1865 | – |
+
+Before: GPU 22387 of 24576 MiB, RAM 49.8 of 63.8 GiB. Highest while running: GPU 22609 of 24576 MiB, RAM 53.4 of 63.8 GiB, 297.7 W, 1905 MHz.

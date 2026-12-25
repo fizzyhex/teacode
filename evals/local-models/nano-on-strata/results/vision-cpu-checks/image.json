@@ -1,0 +1,112 @@
+{
+ "label": "base2",
+ "model": "mistral-nano-strata",
+ "at": "2026-12-25T19:35:20.282Z",
+ "runs": 3,
+ "maxTokens": 512,
+ "effort": "high",
+ "temperature": "1",
+ "topP": "1",
+ "minP": "0.005",
+ "before": {
+  "gpuUsedMiB": 22455,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 288.54,
+  "gpuClockMHz": 1380,
+  "ramUsedGiB": 52.36318588256836,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 22455,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 297.15,
+  "gpuClockMHz": 1920,
+  "ramUsedGiB": 52.57847595214844,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "image",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 92.3003488564756,
+   "withPrompts": 52.24524288440965
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 95.58546990862897,
+   "withPrompts": 53.88298467955201
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 94.82837471156923,
+   "withPrompts": 53.85236749995737
+  }
+ ],
+ "results": [
+  {
+   "case": "image",
+   "adapter": null,
+   "promptTokens": 328,
+   "cachedTokens": 0,
+   "outputTokens": 512,
+   "serverTps": 92,
+   "wallTps": 92.16440586116563,
+   "serverPromptTps": 551.9,
+   "wallPromptTps": 77.95353341977304,
+   "firstTokenMs": 4207.6348,
+   "firstAnswerMs": null,
+   "draftTokens": 0,
+   "draftAccepted": 0,
+   "loraHeader": null,
+   "finish": "length",
+   "answer": "",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "promptTokens": 329,
+   "cachedTokens": 0,
+   "outputTokens": 512,
+   "serverTps": 95.3,
+   "wallTps": 95.44645508970655,
+   "serverPromptTps": 561.6,
+   "wallPromptTps": 80.06527290954013,
+   "firstTokenMs": 4109.1473000000005,
+   "firstAnswerMs": null,
+   "draftTokens": 0,
+   "draftAccepted": 0,
+   "loraHeader": null,
+   "finish": "length",
+   "answer": "",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "promptTokens": 333,
+   "cachedTokens": 0,
+   "outputTokens": 512,
+   "serverTps": 94.5,
+   "wallTps": 94.68875223442755,
+   "serverPromptTps": 628.6,
+   "wallPromptTps": 81.91759798119614,
+   "firstTokenMs": 4065.0606000000007,
+   "firstAnswerMs": null,
+   "draftTokens": 0,
+   "draftAccepted": 0,
+   "loraHeader": null,
+   "finish": "length",
+   "answer": "",
+   "concurrency": 1,
+   "batch": 2
+  }
+ ]
+}

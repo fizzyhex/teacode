@@ -1,0 +1,27 @@
+{
+  "exe": "C:\\strata-nano\\engine\\strata-nemochonk.exe",
+  "cwd": "C:\\strata-nano\\control",
+  "lib_dirs": ["C:\\strata-nano\\engine"],
+  "arch": "nemochonk",
+  "family": "nemochonk",
+  "backend": "cuda",
+  "gpu": 0,
+  "model_name": "mistral-nano-strata",
+  "tokenizer": "C:\\models\\nemochonk-nano-chips-compact\\tokenizer-serve",
+  "log": "C:\\strata-nano\\logs\\engine.log",
+  "args": [
+    "--model", "C:\\models\\nemochonk-nano-chips-compact\\NemoChonk-Nano-95B-A7B-Compact.strata",
+    "--ctx", "65536",
+    "--conversation-cache-mib", "6144",
+    "--conversation-cache-slots", "12"
+  ],
+  "user_args": ["--vram-gib", "22.4"],
+  "nemochonk_dmtp5": "C:\\models\\nemochonk-nano-chips-compact\\NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "nemochonk_vision": "C:\\models\\nemochonk-nano-chips-compact\\NemoChonk-Nano-95B-A7B-Vision.strata",
+  "nemochonk_vision_device": "gpu",
+  "nemochonk_vision_ram_gib": 1.62,
+  "reasoning_effort": "high",
+  "sampling": { "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+  "env": { "NCX_SPEC_SAMPLED": "1", "STRATA_RAM_KEEP_GIB": "8" },
+  "open_browser": false
+}

@@ -1,0 +1,4 @@
+ok    long reply 1: 4331 tokens, 9590 characters thought, 10307 answered, 68.9 tok/s, drafts -/-
+ok    long reply 2: 5294 tokens, 16161 characters thought, 5148 answered, 69.4 tok/s, drafts -/-
+WRONG long reply 3: 16000 tokens, 54843 characters thought, 9603 answered, 68.1 tok/s, drafts -/- | ended by length
+2 of 3 right

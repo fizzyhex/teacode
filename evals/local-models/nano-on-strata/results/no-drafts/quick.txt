@@ -1,0 +1,33 @@
+bun.exe : plain: mistral-nano-strata at http://127.0.0.1:18455/v1: chat, coding; 5 runs each after a warm-up
+At C:\strata-nano\bench\trial.ps1:19 char:19
++ ... 'quick'   { & $bun bench.ts @common @sample --label $Name --cases cha ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (plain: mistral-...after a warm-up:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  chat x1 adapter=- #1: 512 tokens, server 93.1 / wall 93.2 tok/s, first token 0.46 s, answer – s, prompt 212 (0 
+cached)
+  chat x1 adapter=- #2: 512 tokens, server 94.6 / wall 94.8 tok/s, first token 0.37 s, answer – s, prompt 205 (0 
+cached)
+  chat x1 adapter=- #3: 512 tokens, server 93.6 / wall 93.6 tok/s, first token 0.38 s, answer – s, prompt 207 (0 
+cached)
+  chat x1 adapter=- #4: 512 tokens, server 92.1 / wall 92.2 tok/s, first token 0.39 s, answer – s, prompt 202 (0 
+cached)
+  chat x1 adapter=- #5: 512 tokens, server 92.0 / wall 92.2 tok/s, first token 0.40 s, answer – s, prompt 210 (0 
+cached)
+  coding x1 adapter=- #1: 512 tokens, server 89.2 / wall 89.5 tok/s, first token 0.78 s, answer – s, prompt 1525 (0 
+cached)
+  coding x1 adapter=- #2: 512 tokens, server 91.3 / wall 91.2 tok/s, first token 0.70 s, answer – s, prompt 1522 (0 
+cached)
+  coding x1 adapter=- #3: 512 tokens, server 91.5 / wall 91.6 tok/s, first token 0.71 s, answer – s, prompt 1518 (0 
+cached)
+  coding x1 adapter=- #4: 512 tokens, server 91.2 / wall 91.4 tok/s, first token 0.73 s, answer – s, prompt 1517 (0 
+cached)
+  coding x1 adapter=- #5: 512 tokens, server 91.1 / wall 91.2 tok/s, first token 0.70 s, answer – s, prompt 1448 (0 
+cached)
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| chat | – | 207 | 512 | 93.1 (92.0–94.6) | 93.2 (92.2–94.8) | – | 0.39 (0.37–0.46) | – | 579 | – |
+| coding | – | 1518 | 512 | 91.2 (89.2–91.5) | 91.2 (89.5–91.6) | – | 0.71 (0.70–0.78) | – | 2200 | – |
+
+Before: GPU 22387 of 24576 MiB, RAM 49.0 of 63.8 GiB. Highest while running: GPU 22447 of 24576 MiB, RAM 50.0 of 63.8 GiB, 297.58 W, 1905 MHz.

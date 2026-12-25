@@ -1,0 +1,5 @@
+step 1: prompt 33400 tokens, 0 cached, first token 10.25 s, 234 written in 1.8 s
+step 2: prompt 34193 tokens, 33633 cached, first token 0.49 s, 226 written in 1.8 s
+step 3: prompt 34966 tokens, 34418 cached, first token 0.43 s, 242 written in 1.7 s
+step 4: prompt 35751 tokens, 35207 cached, first token 0.43 s, 224 written in 1.5 s
+step 5: prompt 36526 tokens, 35974 cached, first token 0.46 s, 231 written in 1.6 s

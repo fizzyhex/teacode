@@ -1,0 +1,16 @@
+seppia: mistral-nano-uncensored at http://127.0.0.1:18453/v1: chat, coding; 5 runs each after a warm-up
+125 |   let finish: string | null = null;
+126 |   const arrived: Trace["arrived"] = [];
+127 |   let answer = "";
+128 |   const decoder = new TextDecoder();
+129 |   let buffer = "";
+130 |   for await (const bytes of res.body as unknown as AsyncIterable<Uint8Array>) {
+                         ^
+TypeError: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()
+  path: "http://127.0.0.1:18453/v1/chat/completions",
+ errno: 0,
+  code: "ECONNRESET"
+
+      at async ask (C:\strata-nano\bench\bench.ts:130:20)
+
+Bun v1.4.2 (Windows x64)

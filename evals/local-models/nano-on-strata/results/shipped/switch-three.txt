@@ -1,0 +1,10 @@
+A round 1: prompt 17506, 0 cached, 17506 read, first token 5.97 s, 103.5 tok/s, 8.2 s in all
+B round 1: prompt 17612, 0 cached, 17612 read, first token 6.00 s, 106.9 tok/s, 8.1 s in all
+C round 1: prompt 17820, 0 cached, 17820 read, first token 5.96 s, 104.8 tok/s, 8.8 s in all
+A round 2: prompt 18253, 17741 cached, 512 read, first token 0.72 s, 103.5 tok/s, 3.6 s in all
+B round 2: prompt 18400, 17837 cached, 563 read, first token 0.77 s, 104.7 tok/s, 3.2 s in all
+C round 2: prompt 18664, 18119 cached, 545 read, first token 0.77 s, 105.2 tok/s, 3.0 s in all
+A round 3: prompt 19110, 18552 cached, 558 read, first token 0.76 s, 107.1 tok/s, 3.1 s in all
+B round 3: prompt 19208, 18650 cached, 558 read, first token 0.77 s, 116.7 tok/s, 2.5 s in all
+C round 3: prompt 19403, 18894 cached, 509 read, first token 0.75 s, 114.2 tok/s, 2.8 s in all
+43.3 s in all

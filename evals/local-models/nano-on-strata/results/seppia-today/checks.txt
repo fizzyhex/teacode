@@ -1,0 +1,28 @@
+ok    tools: edit code 1: 3 steps, read_file read_file edit_file edit_file
+ok    tools: edit code 2: 3 steps, read_file read_file edit_file edit_file
+ok    tools: edit code 3: 3 steps, read_file read_file edit_file edit_file
+ok    tools: edit JSON 1: 4 steps, read_file edit_file read_file
+ok    tools: edit JSON 2: 4 steps, read_file edit_file read_file
+ok    tools: edit JSON 3: 4 steps, read_file edit_file read_file
+ok    tools: nested plan 1: 4 steps, list_files read_file read_file read_file read_file create_plan
+ok    tools: nested plan 2: 4 steps, list_files read_file read_file read_file read_file create_plan
+ok    tools: nested plan 3: 4 steps, list_files read_file read_file read_file read_file create_plan
+ok    tools: find and count 1: 3 steps, list_files read_file
+ok    tools: find and count 2: 3 steps, list_files read_file read_file list_files
+ok    tools: find and count 3: 3 steps, list_files read_file
+ok    picture: chart 1: first token 7.19 s, 403 prompt tokens
+ok    picture: a turn later 1: first token 2.79 s, 0 cached
+ok    picture: from a tool 1: first token 9.71 s
+ok    picture: chart 2: first token 0.87 s, 403 prompt tokens
+ok    picture: a turn later 2: first token 3.03 s, 0 cached
+ok    picture: from a tool 2: first token 1.74 s
+ok    picture: chart 3: first token 0.85 s, 403 prompt tokens
+ok    picture: a turn later 3: first token 2.60 s, 0 cached
+ok    picture: from a tool 3: first token 0.80 s
+ok    facts in a long prompt 1: 39683 tokens, first token 25.5 s, 29.4 s in all
+ok    long reply 1: 3877 tokens, 8735 characters thought, 9337 answered, 66.3 tok/s, drafts -/-
+WRONG long reply 2: 7000 tokens, 26113 characters thought, 2053 answered, 70.0 tok/s, drafts -/- | ended by length
+WRONG long reply 3: 7000 tokens, 26863 characters thought, 1813 answered, 66.3 tok/s, drafts -/- | ended by length
+ok    cancel while writing 1: the next request's first token after 0.42 s, 0.87 s with nothing before it
+ok    cancel while reading 1: the next request's first token after 0.91 s, 0.87 s with nothing before it
+25 of 27 right

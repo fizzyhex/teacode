@@ -1,0 +1,45 @@
+seppia: mistral-nano-uncensored at http://127.0.0.1:18453/v1: long-1500, long-4000, long-12000, long-30000, long-48000; 3 runs each after a warm-up
+  long-1500 x1 adapter=- #1: 256 tokens, server 67.6 / wall 93.9 tok/s, first token 6.28 s, answer 8.77 s, prompt 1416 (0 cached)
+  long-1500 x1 adapter=- #2: 256 tokens, server 61.3 / wall 61.7 tok/s, first token 5.55 s, answer 8.36 s, prompt 1421 (0 cached)
+  long-1500 x1 adapter=- #3: 256 tokens, server 69.3 / wall 69.7 tok/s, first token 5.10 s, answer 7.57 s, prompt 1419 (0 cached)
+  long-1500-cached x1 adapter=- #1: 256 tokens, server 71.8 / wall 72.2 tok/s, first token 0.12 s, answer 2.47 s, prompt 1416 (1408 cached)
+  long-1500-cached x1 adapter=- #2: 256 tokens, server 71.9 / wall 72.4 tok/s, first token 0.16 s, answer 2.50 s, prompt 1421 (1408 cached)
+  long-1500-cached x1 adapter=- #3: 256 tokens, server 70.8 / wall 71.1 tok/s, first token 0.11 s, answer 2.53 s, prompt 1419 (1408 cached)
+  long-4000 x1 adapter=- #1: 256 tokens, server 54.4 / wall 55.4 tok/s, first token 22.59 s, answer 25.71 s, prompt 3640 (0 cached)
+  long-4000 x1 adapter=- #2: 256 tokens, server 53.9 / wall 72.9 tok/s, first token 7.88 s, answer 10.80 s, prompt 3647 (0 cached)
+  long-4000 x1 adapter=- #3: 256 tokens, server 55.4 / wall 56.3 tok/s, first token 6.53 s, answer 9.53 s, prompt 3640 (0 cached)
+  long-4000-cached x1 adapter=- #1: 226 tokens, server 63.7 / wall 76.2 tok/s, first token 0.12 s, answer 2.69 s, prompt 3640 (3632 cached)
+  long-4000-cached x1 adapter=- #2: 256 tokens, server 69.1 / wall 69.4 tok/s, first token 0.22 s, answer 2.66 s, prompt 3647 (3632 cached)
+  long-4000-cached x1 adapter=- #3: 256 tokens, server 66.5 / wall 91.5 tok/s, first token 0.09 s, answer 2.53 s, prompt 3640 (3632 cached)
+  long-12000 x1 adapter=- #1: 256 tokens, server 51.6 / wall 52.5 tok/s, first token 15.21 s, answer 18.49 s, prompt 10494 (0 cached)
+  long-12000 x1 adapter=- #2: 256 tokens, server 52.1 / wall 52.4 tok/s, first token 16.43 s, answer 19.74 s, prompt 10501 (0 cached)
+  long-12000 x1 adapter=- #3: 256 tokens, server 53.3 / wall 53.8 tok/s, first token 17.46 s, answer 20.67 s, prompt 10493 (0 cached)
+  long-12000-cached x1 adapter=- #1: 256 tokens, server 59.7 / wall 60.2 tok/s, first token 0.47 s, answer 3.38 s, prompt 10494 (10480 cached)
+  long-12000-cached x1 adapter=- #2: 256 tokens, server 63.8 / wall 64.1 tok/s, first token 0.24 s, answer 2.88 s, prompt 10501 (10496 cached)
+  long-12000-cached x1 adapter=- #3: 256 tokens, server 68.2 / wall 68.6 tok/s, first token 0.26 s, answer 2.78 s, prompt 10493 (10480 cached)
+  long-30000 x1 adapter=- #1: 256 tokens, server 55.3 / wall 55.8 tok/s, first token 18.59 s, answer 21.68 s, prompt 26260 (0 cached)
+  long-30000 x1 adapter=- #2: 256 tokens, server 49.9 / wall 50.4 tok/s, first token 19.71 s, answer 22.88 s, prompt 26267 (0 cached)
+  long-30000 x1 adapter=- #3: 256 tokens, server 52.9 / wall 53.4 tok/s, first token 19.69 s, answer 22.91 s, prompt 26264 (0 cached)
+  long-30000-cached x1 adapter=- #1: 256 tokens, server 62.6 / wall 63.1 tok/s, first token 0.84 s, answer 3.57 s, prompt 26260 (26256 cached)
+  long-30000-cached x1 adapter=- #2: 256 tokens, server 63.1 / wall 63.4 tok/s, first token 0.48 s, answer 3.07 s, prompt 26267 (26256 cached)
+  long-30000-cached x1 adapter=- #3: 256 tokens, server 67.3 / wall 67.7 tok/s, first token 0.48 s, answer 3.01 s, prompt 26264 (26256 cached)
+  long-48000 x1 adapter=- #1: 256 tokens, server 52.8 / wall 53.7 tok/s, first token 23.56 s, answer 26.71 s, prompt 42236 (0 cached)
+  long-48000 x1 adapter=- #2: 256 tokens, server 49.1 / wall 49.7 tok/s, first token 23.98 s, answer 27.29 s, prompt 42240 (0 cached)
+  long-48000 x1 adapter=- #3: 256 tokens, server 49.8 / wall 50.2 tok/s, first token 23.95 s, answer 27.33 s, prompt 42237 (0 cached)
+  long-48000-cached x1 adapter=- #1: 256 tokens, server 59.8 / wall 60.2 tok/s, first token 1.28 s, answer 4.22 s, prompt 42236 (42224 cached)
+  long-48000-cached x1 adapter=- #2: 256 tokens, server 59.7 / wall 60.0 tok/s, first token 0.84 s, answer 3.63 s, prompt 42240 (42224 cached)
+  long-48000-cached x1 adapter=- #3: 256 tokens, server 65.8 / wall 66.1 tok/s, first token 0.74 s, answer 3.37 s, prompt 42237 (42224 cached)
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowestâ€“fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| long-1500 | â€“ | 1419 | 256 | 67.6 (61.3â€“69.3) | 69.7 (61.7â€“93.9) | â€“ | 5.55 (5.10â€“6.28) | 8.36 (7.57â€“8.77) | 257 | â€“ |
+| long-1500-cached | â€“ | 1419 | 256 | 71.8 (70.8â€“71.9) | 72.2 (71.1â€“72.4) | â€“ | 0.12 (0.11â€“0.16) | 2.50 (2.47â€“2.53) | 96 | â€“ |
+| long-4000 | â€“ | 3640 | 256 | 54.4 (53.9â€“55.4) | 56.3 (55.4â€“72.9) | â€“ | 7.88 (6.53â€“22.59) | 10.80 (9.53â€“25.71) | 470 | â€“ |
+| long-4000-cached | â€“ | 3640 | 256 | 66.5 (63.7â€“69.1) | 76.2 (69.4â€“91.5) | â€“ | 0.12 (0.09â€“0.22) | 2.66 (2.53â€“2.69) | 89 | â€“ |
+| long-12000 | â€“ | 10494 | 256 | 52.1 (51.6â€“53.3) | 52.5 (52.4â€“53.8) | â€“ | 16.43 (15.21â€“17.46) | 19.74 (18.49â€“20.67) | 641 | â€“ |
+| long-12000-cached | â€“ | 10494 | 256 | 63.8 (59.7â€“68.2) | 64.1 (60.2â€“68.6) | â€“ | 0.26 (0.24â€“0.47) | 2.88 (2.78â€“3.38) | 33 | â€“ |
+| long-30000 | â€“ | 26264 | 256 | 52.9 (49.9â€“55.3) | 53.4 (50.4â€“55.8) | â€“ | 19.69 (18.59â€“19.71) | 22.88 (21.68â€“22.91) | 1337 | â€“ |
+| long-30000-cached | â€“ | 26264 | 256 | 63.1 (62.6â€“67.3) | 63.4 (63.1â€“67.7) | â€“ | 0.48 (0.48â€“0.84) | 3.07 (3.01â€“3.57) | 18 | â€“ |
+| long-48000 | â€“ | 42237 | 256 | 49.8 (49.1â€“52.8) | 50.2 (49.7â€“53.7) | â€“ | 23.95 (23.56â€“23.98) | 27.29 (26.71â€“27.33) | 1767 | â€“ |
+| long-48000-cached | â€“ | 42237 | 256 | 59.8 (59.7â€“65.8) | 60.2 (60.0â€“66.1) | â€“ | 0.84 (0.74â€“1.28) | 3.63 (3.37â€“4.22) | 18 | â€“ |
+
+Before: GPU 21520 of 24576 MiB, RAM 54.6 of 63.8 GiB. Highest while running: GPU 23068 of 24576 MiB, RAM 56.8 of 63.8 GiB, 297.47 W, 1920 MHz.

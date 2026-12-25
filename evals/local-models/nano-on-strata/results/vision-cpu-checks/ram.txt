@@ -1,0 +1,1 @@
+lowest free RAM 9.41 GiB, highest GPU memory 22807 MiB

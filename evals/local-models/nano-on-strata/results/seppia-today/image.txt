@@ -1,0 +1,9 @@
+seppia: mistral-nano-uncensored at http://127.0.0.1:18453/v1: image; 3 runs each after a warm-up
+  image x1 adapter=- #1: 462 tokens, server 55.6 / wall 55.9 tok/s, first token 4.52 s, answer 10.71 s, prompt 331 (0 cached)
+  image x1 adapter=- #2: 456 tokens, server 70.5 / wall 70.9 tok/s, first token 3.42 s, answer 8.25 s, prompt 331 (0 cached)
+  image x1 adapter=- #3: 468 tokens, server 73.2 / wall 73.6 tok/s, first token 2.87 s, answer 7.52 s, prompt 328 (0 cached)
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowestâ€“fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| image | â€“ | 331 | 462 | 70.5 (55.6â€“73.2) | 70.9 (55.9â€“73.6) | â€“ | 3.42 (2.87â€“4.52) | 8.25 (7.52â€“10.71) | 97 | â€“ |
+
+Before: GPU 18934 of 24576 MiB, RAM 47.8 of 63.8 GiB. Highest while running: GPU 21766 of 24576 MiB, RAM 55.7 of 63.8 GiB, 297.02 W, 1905 MHz.

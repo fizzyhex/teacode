@@ -1,0 +1,112 @@
+{
+ "label": "seppia",
+ "model": "mistral-nano-uncensored",
+ "at": "2026-12-25T18:33:08.880Z",
+ "runs": 3,
+ "maxTokens": 512,
+ "effort": "high",
+ "temperature": "1",
+ "topP": "1",
+ "minP": "0.005",
+ "before": {
+  "gpuUsedMiB": 18934,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 215.76,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 47.844017028808594,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "peak": {
+  "gpuUsedMiB": 21766,
+  "gpuTotalMiB": 24576,
+  "gpuWatts": 297.02,
+  "gpuClockMHz": 1905,
+  "ramUsedGiB": 55.65392303466797,
+  "ramTotalGiB": 63.797027587890625
+ },
+ "batches": [
+  {
+   "case": "image",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 55.97921078312678,
+   "withPrompts": 36.052657856562426
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 71.02160084613402,
+   "withPrompts": 46.13223870973146
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "concurrency": 1,
+   "together": 73.73671268149906,
+   "withPrompts": 50.545002024338125
+  }
+ ],
+ "results": [
+  {
+   "case": "image",
+   "adapter": null,
+   "promptTokens": 331,
+   "cachedTokens": 0,
+   "outputTokens": 462,
+   "serverTps": 55.5626833545952,
+   "wallTps": 55.889007099055625,
+   "serverPromptTps": 73.87712462017448,
+   "wallPromptTps": 73.25761844926946,
+   "firstTokenMs": 4518.301399999999,
+   "firstAnswerMs": 10711.259000000002,
+   "draftTokens": null,
+   "draftAccepted": null,
+   "loraHeader": null,
+   "finish": "stop",
+   "answer": "- **Shapes:** A large **red circle** in the upper-left and a **blue square** in the upper-right.\n- **Colours and positions:** The circle is bright red; the square is bright blue. Both sit on a plain white background.\n- **Number:** The black digital-style text at the bottom reads **482?**.\n\n**Layout:** The red circle and blue square form a horizontal pair across the top, with generous white space between them. The black text is centred near the bottom, much wider than it is tall, creating a simple two-row composition.",
+   "concurrency": 1,
+   "batch": 0
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "promptTokens": 331,
+   "cachedTokens": 0,
+   "outputTokens": 456,
+   "serverTps": 70.5487980143878,
+   "wallTps": 70.9051997790625,
+   "serverPromptTps": 97.44423209190657,
+   "wallPromptTps": 96.7968150046176,
+   "firstTokenMs": 3419.5339999999997,
+   "firstAnswerMs": 8249.223700000002,
+   "draftTokens": null,
+   "draftAccepted": null,
+   "loraHeader": null,
+   "finish": "stop",
+   "answer": "- **Shapes:** A large **red circle** in the upper-left and a large **blue square** in the upper-right.\n- **Number:** **482**, written in large black digital-style digits along the bottom, followed by a question mark.\n- **Layout:** The white background has the circle and square side by side across the upper half, with generous space between them. Both sit at roughly the same height. Below them, the dark “482?” text is centered near the bottom, creating two distinct horizontal bands: shapes above and text below.",
+   "concurrency": 1,
+   "batch": 1
+  },
+  {
+   "case": "image",
+   "adapter": null,
+   "promptTokens": 328,
+   "cachedTokens": 0,
+   "outputTokens": 468,
+   "serverTps": 73.2280183758107,
+   "wallTps": 73.61775956723476,
+   "serverPromptTps": 115.2037678937706,
+   "wallPromptTps": 114.33559567921607,
+   "firstTokenMs": 2868.7478999999985,
+   "firstAnswerMs": 7516.324199999999,
+   "draftTokens": null,
+   "draftAccepted": null,
+   "loraHeader": null,
+   "finish": "stop",
+   "answer": "The picture contains:\n\n- A **red circle** in the upper-left area.\n- A **blue square** in the upper-right area.\n- The black number **4827**, written in a blocky digital style along the bottom.\n\n**Layout:** The circle and square are positioned side by side near the top, with a similar gap around them from the edges. The circle is slightly larger visually and sits a little lower than the square. Below them, the four black digits are grouped closely together and centered horizontally, forming a simple two-part composition: geometric shapes above and text below. The background is plain white.",
+   "concurrency": 1,
+   "batch": 2
+  }
+ ]
+}

@@ -1,0 +1,18 @@
+bun.exe : plain: mistral-nano-strata at http://127.0.0.1:18455/v1: image; 3 runs each after a warm-up
+At C:\strata-nano\bench\trial.ps1:24 char:19
++ ... 'image'   { & $bun bench.ts @common @sample --label $Name --cases ima ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (plain: mistral-...after a warm-up:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  image x1 adapter=- #1: 512 tokens, server 92.9 / wall 92.9 tok/s, first token 4.14 s, answer – s, prompt 331 (0 
+cached)
+  image x1 adapter=- #2: 512 tokens, server 94.6 / wall 94.8 tok/s, first token 4.14 s, answer – s, prompt 333 (0 
+cached)
+  image x1 adapter=- #3: 512 tokens, server 92.6 / wall 92.8 tok/s, first token 4.06 s, answer – s, prompt 330 (0 
+cached)
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowest–fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| image | – | 331 | 512 | 92.9 (92.6–94.6) | 92.9 (92.8–94.8) | – | 4.14 (4.06–4.14) | – | 576 | – |
+
+Before: GPU 22447 of 24576 MiB, RAM 50.0 of 63.8 GiB. Highest while running: GPU 22447 of 24576 MiB, RAM 50.4 of 63.8 GiB, 297.17 W, 1920 MHz.

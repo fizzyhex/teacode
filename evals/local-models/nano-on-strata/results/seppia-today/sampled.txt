@@ -1,0 +1,23 @@
+seppia: mistral-nano-uncensored at http://127.0.0.1:18453/v1: chat, coding, edit; 5 runs each after a warm-up
+  chat x1 adapter=- #1: 512 tokens, server 58.6 / wall 58.7 tok/s, first token 2.14 s, answer 7.56 s, prompt 213 (0 cached)
+  chat x1 adapter=- #2: 512 tokens, server 68.5 / wall 68.8 tok/s, first token 2.10 s, answer 7.11 s, prompt 204 (0 cached)
+  chat x1 adapter=- #3: 512 tokens, server 68.7 / wall 68.9 tok/s, first token 1.89 s, answer 6.91 s, prompt 209 (0 cached)
+  chat x1 adapter=- #4: 512 tokens, server 67.8 / wall 67.7 tok/s, first token 1.90 s, answer 7.04 s, prompt 204 (0 cached)
+  chat x1 adapter=- #5: 512 tokens, server 70.4 / wall 70.6 tok/s, first token 1.66 s, answer 6.53 s, prompt 208 (0 cached)
+  coding x1 adapter=- #1: 388 tokens, server 67.0 / wall 69.8 tok/s, first token 11.22 s, answer 16.28 s, prompt 1528 (0 cached)
+  coding x1 adapter=- #2: 512 tokens, server 58.6 / wall 58.7 tok/s, first token 7.04 s, answer 12.70 s, prompt 1520 (0 cached)
+  coding x1 adapter=- #3: 417 tokens, server 70.4 / wall 75.3 tok/s, first token 7.45 s, answer 12.26 s, prompt 1517 (0 cached)
+  coding x1 adapter=- #4: 512 tokens, server 60.0 / wall 60.2 tok/s, first token 7.06 s, answer 12.46 s, prompt 1518 (0 cached)
+  coding x1 adapter=- #5: 371 tokens, server 70.6 / wall 78.0 tok/s, first token 6.53 s, answer â€“ s, prompt 1448 (0 cached)
+  edit x1 adapter=- #1: 512 tokens, server 65.2 / wall 65.4 tok/s, first token 3.18 s, answer 8.04 s, prompt 685 (0 cached)
+  edit x1 adapter=- #2: 512 tokens, server 69.5 / wall 69.7 tok/s, first token 3.08 s, answer 8.13 s, prompt 643 (0 cached)
+  edit x1 adapter=- #3: 512 tokens, server 73.5 / wall 73.7 tok/s, first token 2.58 s, answer 4.89 s, prompt 676 (0 cached)
+  edit x1 adapter=- #4: 512 tokens, server 74.3 / wall 74.4 tok/s, first token 2.34 s, answer 6.96 s, prompt 664 (0 cached)
+  edit x1 adapter=- #5: 512 tokens, server 72.3 / wall 72.5 tok/s, first token 2.69 s, answer 7.45 s, prompt 668 (0 cached)
+| case | adapter | prompt tokens | reply tokens | decode tok/s, server: median (slowestâ€“fastest) | decode tok/s, clock here | drafts kept | first token, s | first visible answer, s | prompt tok/s | experts found on the GPU, % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| chat | â€“ | 208 | 512 | 68.5 (58.6â€“70.4) | 68.8 (58.7â€“70.6) | â€“ | 1.90 (1.66â€“2.14) | 7.04 (6.53â€“7.56) | 109 | â€“ |
+| coding | â€“ | 1518 | 417 | 67.0 (58.6â€“70.6) | 69.8 (58.7â€“78.0) | â€“ | 7.06 (6.53â€“11.22) | 12.58 (12.26â€“16.28), 1 never | 216 | â€“ |
+| edit | â€“ | 668 | 512 | 72.3 (65.2â€“74.3) | 72.5 (65.4â€“74.4) | â€“ | 2.69 (2.34â€“3.18) | 7.45 (4.89â€“8.13) | 250 | â€“ |
+
+Before: GPU 21520 of 24576 MiB, RAM 37.6 of 63.8 GiB. Highest while running: GPU 21520 of 24576 MiB, RAM 55.8 of 63.8 GiB, 297.27 W, 1920 MHz.
