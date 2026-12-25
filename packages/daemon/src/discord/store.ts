@@ -309,6 +309,8 @@ const MIGRATIONS: string[] = [
      answer_version INTEGER NOT NULL DEFAULT 1,
      noted_version  INTEGER NOT NULL DEFAULT 0
    );`,
+  // Which change of the default model a session's own model was picked under.
+  `ALTER TABLE session_prefs ADD COLUMN since TEXT;`,
 ];
 
 const parseIds = (raw: string): string[] => {
@@ -387,7 +389,11 @@ function personalRow(r: PersonalDbRow): PersonalRow {
 export class DiscordStore {
   private readonly db: Database;
 
-  constructor(path: string) {
+  /** `picksSince`: when the default model last changed; models picked before that no longer count (SessionStore.picksSince). */
+  constructor(
+    path: string,
+    private readonly picksSince: () => string | undefined = () => undefined,
+  ) {
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.migrate();
@@ -542,8 +548,13 @@ export class DiscordStore {
 
   /** The model `/session model` picked: sent with routed messages that don't name their own. */
   defaultMention(sessionId: string): Mention | null {
-    const row = this.db.query("SELECT mention FROM session_prefs WHERE session_id = ?").get(sessionId) as { mention: string | null } | null;
+    const row = this.db.query("SELECT mention, since FROM session_prefs WHERE session_id = ?").get(sessionId) as {
+      mention: string | null;
+      since: string | null;
+    } | null;
     if (!row?.mention) return null;
+    const since = this.picksSince();
+    if (since && row.since !== since) return null;
     try {
       return JSON.parse(row.mention) as Mention;
     } catch {
@@ -554,10 +565,10 @@ export class DiscordStore {
   setDefaultMention(sessionId: string, mention: Mention | null): void {
     this.db
       .query(
-        `INSERT INTO session_prefs (session_id, mention) VALUES (?, ?)
-         ON CONFLICT(session_id) DO UPDATE SET mention = excluded.mention`,
+        `INSERT INTO session_prefs (session_id, mention, since) VALUES (?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET mention = excluded.mention, since = excluded.since`,
       )
-      .run(sessionId, mention ? JSON.stringify(mention) : null);
+      .run(sessionId, mention ? JSON.stringify(mention) : null, this.picksSince() ?? null);
   }
 
   // --- small values -------------------------------------------------------------

@@ -2492,7 +2492,9 @@ export const RpcMethods = {
   /**
    * Owner only. Makes a model the default (`isDefault: true`), or stops it
    * being the default (`false`; a no-op when another model is the default).
-   * Kept like nicknames. Without a default, a message that names no model goes
+   * Kept like nicknames. Every session goes back to a new default, whatever model
+   * was picked in it before (session.updated follows for the latest ones); a model
+   * picked afterwards stays until the default changes again. Without a default, a message that names no model goes
    * to the first model found.
    * Result: { defaultModel: string | null } (`<provider>/<model id>`); models.updated follows.
    */

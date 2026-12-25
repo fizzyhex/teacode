@@ -303,7 +303,10 @@ export interface SessionMeta {
   createdAt: string;
   updatedAt: string;
   pinnedSections: string[];
+  /** Who answers, picked by a message or a switch, latest first. Empty: the default model. */
   activeAgents: Mention[];
+  /** The `picksSince` the agents were picked under; another one since then ends the pick (see loadMeta). */
+  agentsSince?: string;
   delegateUnlocked: boolean;
   delegateTipSent?: boolean;
   browserTipSent?: boolean;
@@ -917,6 +920,19 @@ export class SessionStore {
 
   /** The latest rename's revision per session (this run), see `SessionMeta.titleRev`. */
   /** The latest rename per session, so a save of an older copy keeps it. */
+  /**
+   * When the owner last changed the default model (settings.json `defaultModelSince`). Models
+   * picked in sessions before that no longer count: the metas say so when read, and stay unwritten.
+   */
+  picksSince: string | undefined;
+
+  /** Makes `agents` the session's own, picked now. */
+  pickAgents(meta: SessionMeta, agents: Mention[]): void {
+    meta.activeAgents = agents;
+    if (this.picksSince) meta.agentsSince = this.picksSince;
+    else delete meta.agentsSince;
+  }
+
   private readonly titleRevs = new Map<string, { rev: number; title: string; userTitle: boolean }>();
   /** What each session's adapters were last set to, for saves of a copy loaded before (see setAdapters). */
   private readonly adapterChoices = new Map<string, { adapters: SessionAdapters | undefined }>();
@@ -1014,6 +1030,7 @@ export class SessionStore {
     try {
       const raw = await readFile(metaPath, "utf8");
       const meta = JSON.parse(raw) as SessionMeta;
+      if (this.picksSince && meta.agentsSince !== this.picksSince) meta.activeAgents = [];
       // Saves are what change it: a load only fills in a session not seen yet (a load
       // that read the file before a save landed must not undo that save's flag).
       if (!this.sandboxFlags.has(sessionId) && !this.metaWrites.has(sessionId)) {

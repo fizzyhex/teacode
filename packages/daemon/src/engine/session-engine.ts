@@ -306,6 +306,8 @@ interface VendorAgentState {
 }
 
 /** Sending into a Claude subagent that already ended. */
+/** The latest sessions clients are told about when a new default model ends every pick. */
+const RESET_ANNOUNCED_SESSIONS = 200;
 const VENDOR_SUBAGENT_FINISHED = "This Claude subagent has finished, so messages can't reach it any more. Write to the main chat instead.";
 
 const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
@@ -1398,12 +1400,15 @@ export class SessionEngine {
       : undefined;
 
     const seen = new Set<string>();
-    meta.activeAgents = [ticket.target, ...meta.activeAgents].filter((m) => {
-      const k = m.agent.toLowerCase();
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
+    this.store.pickAgents(
+      meta,
+      [ticket.target, ...meta.activeAgents].filter((m) => {
+        const k = m.agent.toLowerCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      }),
+    );
     await this.store.saveMeta(meta);
     this.emit({
       type: "session.updated",
@@ -1903,6 +1908,23 @@ export class SessionEngine {
   async listSessions(query?: string): Promise<SessionSummary[]> {
     const list = await this.store.listSessions(query);
     return list.map((s) => this.enrichSummary(s));
+  }
+
+  /**
+   * The owner's default model as saved (settings.json). With a new `since`, every session goes
+   * back to it: open clients hear so for the latest sessions, older ones show it once opened.
+   */
+  setDefaultModel(key: string | null, since: string | undefined): void {
+    const reset = since !== this.store.picksSince;
+    // Before models.updated goes out: whoever reacts to it finds the picks ended.
+    this.store.picksSince = since;
+    this.registry.setDefaultModel(key);
+    if (!reset) return;
+    void this.listSessions()
+      .then((list) => {
+        for (const session of list.slice(0, RESET_ANNOUNCED_SESSIONS)) this.emit({ type: "session.updated", session });
+      })
+      .catch(() => {});
   }
 
   private resolveMentionAgent(mention: Mention): { provider?: string; label: string } {
@@ -3905,7 +3927,7 @@ export class SessionEngine {
           orderedAgents.push(m);
         }
       }
-      meta.activeAgents = orderedAgents;
+      this.store.pickAgents(meta, orderedAgents);
     }
 
     // Models only talked about stay as typed (`@ClaudeCode`); the switch note below names them.

@@ -55,6 +55,7 @@ import { ReflectionService } from "../reflection/reflection-service.ts";
 import { memoryRoot } from "../memory/memory-store.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import {
+  changedDefaultModel,
   cleanNickname,
   mergeEndpointKeys,
   mergeMagicImages,
@@ -354,6 +355,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.engine.approvals.onOwnReviewerBlocked = () => void this.tips.refresh();
     this.engine.registry.setNicknames(initialSettings.nicknames);
     this.engine.registry.setModelBehaviors(initialSettings.modelBehaviors);
+    this.engine.store.picksSince = initialSettings.defaultModelSince;
     this.engine.registry.setDefaultModel(initialSettings.defaultModel ?? null);
     this.engine.registry.setServerMemory(serverMemoryIn(home));
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
@@ -1940,12 +1942,12 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       case "models.setDefault": {
         const key = nicknameKey(params.provider as string, params.model as string);
-        const current = readSettings(this.home).defaultModel ?? null;
+        const saved = readSettings(this.home);
+        const current = saved.defaultModel ?? null;
         // Turning off a model that isn't the default leaves the default alone.
         const next = params.isDefault ? key : current === key ? null : current;
         // Save first: a default that can't be kept shouldn't show.
-        writeSettings(this.home, { defaultModel: next ?? undefined });
-        this.engine.registry.setDefaultModel(next);
+        this.engine.setDefaultModel(next, writeSettings(this.home, changedDefaultModel(saved, next)).defaultModelSince);
         return { defaultModel: next };
       }
       case "agentCommands.list":

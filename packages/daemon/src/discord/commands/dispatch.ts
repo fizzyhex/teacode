@@ -969,10 +969,10 @@ export class DiscordCommands {
         return void (await r.note(rest.length === 0 && now[0] ? `-# removed ${name}. ${escapeText(modelName(now[0]))} is all that's left.` : `-# removed ${name}.`));
       }
       case "default":
-        // Everyone's: the owner's sessions with no model picked, and friends', whose list it leads.
+        // Everyone's, in every session until a model is picked there again; it leads the friends' list.
         this.host.setDefaultModel(modelKey(model));
         save([model, ...current.filter((m) => modelKey(m) !== modelKey(model))]);
-        return void (await r.note(`-# ${name} is the default now, for you and friends`));
+        return void (await r.note(`-# ${name} is the default now, for you and friends, in every session`));
     }
   }
 

@@ -337,6 +337,18 @@ describe("/teacode models", () => {
     expect(keys()).toEqual(["mock/claude-test"]);
   });
 
+  test("default ends the model picked with /session model, until one is picked again", async () => {
+    await say("hi", OWNER);
+    const sessionModel = (model: string) => h.callback(command("session", { model }, { user: OWNER, sub: "model" }));
+    await sessionModel("mock/third-test");
+    await say("again", OWNER);
+    await note(models("default", { model: "mock/deep-test" }));
+    await say("and now", OWNER);
+    await sessionModel("mock/third-test");
+    await say("picked again", OWNER);
+    expect(answeredBy()).toEqual(["claude-test", "third-test", "deep-test", "third-test"]);
+  });
+
   test("list, add, default and remove edit the list as it is in effect", async () => {
     expect(textOf((await h.callback(models("list"))).data.content)).toContain("Claude Test (default)");
 
@@ -346,7 +358,7 @@ describe("/teacode models", () => {
     expect(await note(models("add", { model: "mock/deep-test" }))).toBe("-# Deep Test is already in the list.");
     expect(await note(models("add", { model: "mock/nope" }))).toBe("-# No model called mock/nope.");
 
-    expect(await note(models("default", { model: "mock/deep-test" }))).toBe("-# Deep Test is the default now, for you and friends");
+    expect(await note(models("default", { model: "mock/deep-test" }))).toBe("-# Deep Test is the default now, for you and friends, in every session");
     // The owner's own sessions too, wherever no model was picked.
     expect(h.engine.registry.resolveMention(undefined)?.model.id).toBe("deep-test");
     expect(keys()).toEqual(["mock/deep-test", "mock/claude-test"]);

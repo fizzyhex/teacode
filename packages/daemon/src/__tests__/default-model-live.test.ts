@@ -1,7 +1,7 @@
-// The owner's default model answers in every session nobody picked a model in, and goes on doing
-// so when it changes: it isn't fixed when a session is made, first answered in, or forked.
+// The owner's default model answers in every session nobody picked a model in. A changed default
+// ends the picks too (SessionStore.picksSince), without a write to the sessions it ends them in.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
@@ -9,6 +9,8 @@ import { SessionEngine } from "../engine/session-engine.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
 import { SessionStore } from "../storage/session-store.ts";
+import { changedDefaultModel } from "../storage/settings.ts";
+import { until } from "./support/discord-harness.ts";
 
 const model = (id: string): ModelInfo => ({
   id,
@@ -30,7 +32,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-test("a changed default applies to sessions already under way, except where a model was picked", async () => {
+const setUp = () => {
   const adapter: ModelProviderAdapter = {
     async *stream(_req: StreamRequest): AsyncIterable<StreamChunk> {
       yield { type: "text_delta", delta: "ok" };
@@ -41,21 +43,64 @@ test("a changed default applies to sessions already under way, except where a mo
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["fake", adapter]]) });
   registry.registerModels([model("Alpha"), model("Beta"), model("Gamma")]);
   const engine = new SessionEngine({ store, registry });
+  const send = (sessionId: string, text: string) => engine.sendMessage({ sessionId, text });
   const answered = async (id: string) =>
     (await store.readLog(id)).flatMap((e) => (e.type === "assistant" ? [e.model] : []));
 
-  registry.setDefaultModel("fake/Alpha");
+  return { store, registry, engine, send, answered };
+};
+
+test("a changed default takes every session back to it; a model picked afterwards stays, also across a restart", async () => {
+  const { store, engine, send, answered } = setUp();
+  engine.setDefaultModel("fake/Alpha", undefined);
   const plain = await engine.createSession({ cwd: root });
   const picked = await engine.createSession({ cwd: root });
-  await engine.sendMessage({ sessionId: plain.id, text: "one" });
-  await engine.sendMessage({ sessionId: picked.id, text: "@Gamma one" });
-  const fork = await engine.forkSession(plain.id);
+  await send(plain.id, "one");
+  await send(picked.id, "@Gamma one");
+  await send(picked.id, "still Gamma");
+  const fork = await engine.forkSession(picked.id);
+  const metaFile = join(root, "chat", picked.id, "meta.json");
+  const before = await readFile(metaFile, "utf8");
+  const told: Record<string, number> = {};
+  engine.onEvent((e) => {
+    if (e.type === "session.updated") told[e.session.id] = e.session.activeAgents.length;
+  });
 
-  registry.setDefaultModel("fake/Beta");
-  for (const id of [plain.id, picked.id, fork.id]) await engine.sendMessage({ sessionId: id, text: "two" });
+  engine.setDefaultModel("fake/Beta", "change 1");
+  await until(() => Object.keys(told).length === 3, "the sessions told");
+  expect(told).toEqual({ [plain.id]: 0, [picked.id]: 0, [fork.id]: 0 });
+  expect(await readFile(metaFile, "utf8")).toBe(before);
 
+  for (const id of [plain.id, picked.id, fork.id]) await send(id, "two");
   expect(await answered(plain.id)).toEqual(["fake/Alpha", "fake/Beta"]);
-  expect(await answered(fork.id)).toEqual(["fake/Alpha", "fake/Beta"]);
-  expect(await answered(picked.id)).toEqual(["fake/Gamma", "fake/Gamma"]);
+  expect(await answered(picked.id)).toEqual(["fake/Gamma", "fake/Gamma", "fake/Beta"]);
+  expect(await answered(fork.id)).toEqual(["fake/Gamma", "fake/Gamma", "fake/Beta"]);
+
+  // Picked again, it stays, here and in a fork, until the default changes once more.
+  await send(picked.id, "@Gamma three");
+  await send(picked.id, "four");
+  const again = await engine.forkSession(picked.id);
+  await send(again.id, "five");
+  expect((await answered(again.id)).slice(-2)).toEqual(["fake/Gamma", "fake/Gamma"]);
   await engine.shutdown();
+
+  const restarted = setUp();
+  restarted.store.picksSince = store.picksSince;
+  restarted.registry.setDefaultModel("fake/Beta");
+  await restarted.send(picked.id, "six");
+  await restarted.send(plain.id, "three");
+  expect((await answered(picked.id)).at(-1)).toBe("fake/Gamma");
+  expect((await answered(plain.id)).at(-1)).toBe("fake/Beta");
+  restarted.engine.setDefaultModel("fake/Alpha", "change 2");
+  await restarted.send(picked.id, "seven");
+  expect((await answered(picked.id)).at(-1)).toBe("fake/Alpha");
+  await restarted.engine.shutdown();
 }, 30_000);
+
+test("clearing the default, or setting the same one again, leaves the picks alone", () => {
+  const set = changedDefaultModel({}, "fake/Alpha");
+  expect(set.defaultModelSince).toBeString();
+  expect(changedDefaultModel(set, "fake/Alpha")).toEqual({ defaultModel: "fake/Alpha" });
+  expect(changedDefaultModel(set, null)).toEqual({ defaultModel: undefined });
+  expect(changedDefaultModel(set, "fake/Beta").defaultModelSince).not.toBe(set.defaultModelSince);
+});

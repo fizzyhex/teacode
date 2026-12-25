@@ -21,7 +21,7 @@ import {
 import { ReasoningLevelSchema, type DaemonEvent, type DiscordConfigureResult, type DiscordStatus, type MediaAttachmentInput, type Mention, type ModelInfo, type ReasoningLevel } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
 import { ModelPolicyError, SteerRefusedError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
-import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
+import { changedDefaultModel, readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { interimReplyIds } from "../storage/step-replies.ts";
 import { DiscordAccess, displayName, type Speaker } from "./access.ts";
 import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
@@ -443,8 +443,8 @@ export class DiscordService {
   /** `/teacode models default`: the daemon's default model, as `models.setDefault` sets it. */
   setDefaultModel(key: string): void {
     // Save first: a default that can't be kept shouldn't show.
-    writeSettings(this.opts.home, { defaultModel: key });
-    this.engine?.registry.setDefaultModel(key);
+    const saved = writeSettings(this.opts.home, changedDefaultModel(readSettings(this.opts.home), key));
+    this.engine?.setDefaultModel(key, saved.defaultModelSince);
   }
 
   /** Whether the owner's 🪙 on a message gives its author one prompt. */
@@ -550,7 +550,7 @@ export class DiscordService {
   private start(settings: DiscordSettings): void {
     const restClient = createRest(this.api, settings.token);
     const rest = new DiscordRest(restClient);
-    const store = new DiscordStore(join(this.opts.home, "discord.db"));
+    const store = new DiscordStore(join(this.opts.home, "discord.db"), () => this.engine?.store.picksSince);
     const access = new DiscordAccess(store, () => settings.ownerIds, this.opts.now);
     const running: Running = {
       settings,

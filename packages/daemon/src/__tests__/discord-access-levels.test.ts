@@ -64,10 +64,10 @@ describe("migration", () => {
       const insert = raw.query("INSERT INTO access (guild_id, kind, subject_id, level, created_at) VALUES (?, ?, ?, ?, ?)");
       for (const [n, level] of ["view", "chat", "drive"].entries()) insert.run("G1", "user", `u${n}`, level, "now");
       insert.run("G1", "role", "r1", "chat", "now");
-      // Back to just before the friend migration. Of the five after it, thread choices, Fine Tune, turn files and btw_state are
-      // idempotent; /btw's first migration adds columns, so drop them first for it to add again.
-      raw.exec("ALTER TABLE clipboard DROP COLUMN markdown; ALTER TABLE pastes DROP COLUMN markdown;");
-      raw.exec(`PRAGMA user_version = ${version - 6}`);
+      // Back to just before the friend migration. Of those after it, thread choices, Fine Tune, turn files and btw_state are
+      // idempotent; /btw's first migration and the picks' stamp add columns, so drop them first to be added again.
+      raw.exec("ALTER TABLE clipboard DROP COLUMN markdown; ALTER TABLE pastes DROP COLUMN markdown; ALTER TABLE session_prefs DROP COLUMN since;");
+      raw.exec(`PRAGMA user_version = ${version - 7}`);
       raw.close();
 
       const migrated = new DiscordStore(path);

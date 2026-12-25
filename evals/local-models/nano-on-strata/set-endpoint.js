@@ -20,6 +20,8 @@ const nano = {
 const endpoints = [...settings.endpoints.filter((e) => e.id !== nano.id), nano];
 const pick = process.argv.includes("--default") ? REF : process.argv.includes("--back") ? OLD : undefined;
 if (pick) {
+  // The new stamp takes every session back to the default (daemon: SessionStore.picksSince).
+  if (settings.defaultModel !== pick) settings.defaultModelSince = new Date().toISOString();
   settings.defaultModel = pick;
   const guests = settings.discord?.guestModels;
   if (guests) settings.discord.guestModels = [pick, ...guests.filter((m) => m !== pick)];

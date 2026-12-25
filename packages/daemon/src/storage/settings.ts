@@ -60,6 +60,11 @@ export interface DaemonSettings {
    * where a message goes when it names no model and its session has none yet.
    */
   defaultModel?: string;
+  /**
+   * When the default model was last changed (see changedDefaultModel). Only ever compared
+   * for equality: a session's picked model counts while it was picked under this value.
+   */
+  defaultModelSince?: string;
   /** Phone notifications wait until this machine has had no input for this many minutes. */
   pushIdleMinutes: number;
   /**
@@ -464,6 +469,7 @@ export function readSettings(home: string): DaemonSettings {
     nicknames: parseNicknames(raw.nicknames),
     modelBehaviors: parseModelBehaviors(raw.modelBehaviors),
     ...(typeof raw.defaultModel === "string" && raw.defaultModel.includes("/") ? { defaultModel: raw.defaultModel.trim() } : {}),
+    ...(typeof raw.defaultModelSince === "string" && raw.defaultModelSince ? { defaultModelSince: raw.defaultModelSince } : {}),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
     memory: raw.memory === true,
@@ -556,6 +562,21 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
   // `defaultModel: undefined` in the patch clears it (JSON leaves undefined out).
   writePrivateFileAtomic(settingsPath(home), `${JSON.stringify(next, null, 2)}\n`);
   return readSettings(home);
+}
+
+/**
+ * What to save for `key` as the default model (null: none). A different default is stamped with
+ * the time, which ends every session's own pick; the same one again, or none, leaves picks alone.
+ */
+export function changedDefaultModel(
+  saved: Pick<DaemonSettings, "defaultModel" | "defaultModelSince">,
+  key: string | null,
+): Pick<DaemonSettings, "defaultModel" | "defaultModelSince"> {
+  if (!key || key === saved.defaultModel) return { defaultModel: key ?? undefined };
+  const now = new Date();
+  // Never the stamp being replaced, however quickly two changes follow each other.
+  if (now.toISOString() === saved.defaultModelSince) now.setMilliseconds(now.getMilliseconds() + 1);
+  return { defaultModel: key, defaultModelSince: now.toISOString() };
 }
 
 /**

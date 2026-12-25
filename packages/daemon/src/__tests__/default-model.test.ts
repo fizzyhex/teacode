@@ -154,12 +154,18 @@ describe("models.setDefault over RPC", () => {
     expect(await owner.call("models.setDefault", { provider: "anthropic", model: "opus", isDefault: true })).toEqual({ defaultModel: "anthropic/opus" });
     await other.waitForEvent((e) => e.type === "models.updated" && e.models.some((m) => m.id === "opus" && m.isDefault === true));
     expect(await savedDefault()).toBe("anthropic/opus");
+    // The change is stamped, and the stamp is back after a restart.
+    const since = readSettings(join(root, "home")).defaultModelSince;
+    expect(since).toBeString();
+    expect(engine.store.picksSince).toBe(since);
     // Turning off a model that isn't the default leaves the default alone.
     expect(await owner.call("models.setDefault", { provider: "ollama", model: "llama", isDefault: false })).toEqual({ defaultModel: "anthropic/opus" });
 
     await server.stop();
     engine.registry.setDefaultModel(null);
+    Object.assign(engine.store, { picksSince: undefined });
     start();
+    expect(engine.store.picksSince).toBe(since);
     const again = await TestClient.connect(url, server.access.getOwnerToken(), { name: "Desk" });
     clients.push(again);
     expect((await again.call<ModelInfo[]>("models.list", {})).find((m) => m.isDefault)?.id).toBe("opus");
