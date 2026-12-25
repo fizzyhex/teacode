@@ -11,7 +11,7 @@ import type { StreamChunk } from "../models/types.ts";
 import { discordHarness, OWNER, text, until, type Harness } from "./support/discord-harness.ts";
 
 // The sites a turn opened (owner, 2026-12-18), each after an animated stand-in circle
-// coloured from its favicon: "viewing: bbc.co.uk, … +3" on the progress line, and
+// coloured from its favicon: "viewed: bbc.co.uk, … +3" on the progress line, and
 // "Sites viewed" in the answer's Details (not under the answer).
 
 const SET = emojiSetFrom([
@@ -25,16 +25,16 @@ const colour = (h: string) => colours[h] ?? "grey";
 describe("the viewing line", () => {
   test("a stand-in before each domain, coloured by its favicon (grey until known), www. dropped, the rest +N", () => {
     expect(viewingLine(SET, ["www.bbc.co.uk", "tamarcrossings.org.uk"], colour)).toBe(
-      "viewing: <a:tc_site_red:11> bbc.co.uk, <a:tc_site_blue:13> tamarcrossings.org.uk",
+      "viewed: <a:tc_site_red:11> bbc.co.uk, <a:tc_site_blue:13> tamarcrossings.org.uk",
     );
     expect(viewingLine(SET, ["www.bbc.co.uk", "bbc.co.uk", "tamarcrossings.org.uk", "a.example", "b.example", "c.example"], colour)).toBe(
-      "viewing: <a:tc_site_red:11> bbc.co.uk, <a:tc_site_blue:13> tamarcrossings.org.uk, <a:tc_site_grey:12> a.example +2",
+      "viewed: <a:tc_site_red:11> bbc.co.uk, <a:tc_site_blue:13> tamarcrossings.org.uk, <a:tc_site_grey:12> a.example +2",
     );
     expect(viewingLine(SET, [], colour)).toBe("");
   });
 
   test("before the stand-ins are uploaded: a globe; domains are escaped", () => {
-    expect(viewingLine(emojiSetFrom([]), ["my_site.example"], colour)).toBe("viewing: 🌐 my\\_site.example");
+    expect(viewingLine(emojiSetFrom([]), ["my_site.example"], colour)).toBe("viewed: 🌐 my\\_site.example");
     expect(displayDomain("www.example.org")).toBe("example.org");
   });
 
@@ -105,7 +105,7 @@ describe("on Discord (renderer only: a fake Discord)", () => {
       () => h.edits.get(line.id)?.find((e) => String(e.content).includes("tamarcrossings")),
       "the line with both sites",
     );
-    expect(edited.content).toBe(`🍵 Read the tolls page${labelTail("Read the tolls page")}\n-# viewing: 🌐 bbc.co.uk, 🌐 tamarcrossings.org.uk`);
+    expect(edited.content).toBe(`🍵 Read the tolls page${labelTail("Read the tolls page")}\n-# viewed: 🌐 bbc.co.uk, 🌐 tamarcrossings.org.uk`);
     h.adapter.release();
     const answer = await until(() => h.posted.find((p) => String(p.body.content).startsWith("Done: £2.60")), "the answer");
     // The answer doesn't list them; its Details does, after the turn is over.

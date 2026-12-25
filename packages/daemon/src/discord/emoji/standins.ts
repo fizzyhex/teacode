@@ -1,5 +1,5 @@
 // Favicon stand-ins (owner, 2026-12-18): Discord can't show a site's favicon
-// inline, so each domain in a "viewing:" line gets an animated, line-boiled
+// inline, so each domain in a "viewed:" line gets an animated, line-boiled
 // coloured circle instead, the owner's three-frame pixel art recoloured ten ways.
 //
 //  - The source frames (assets/discord/standins/source/favicon-stand-in-{1,2,3}.png)

@@ -189,7 +189,7 @@ interface TurnTrack {
   sectionIds: Set<string>;
   dropped: Set<string>;
   tools: Set<string>;
-  /** The sites its web fetches and browser opened, in order, once each (subagents' too): the progress line's "viewing: …". */
+  /** The sites its web fetches and browser opened, in order, once each (subagents' too): the progress line's "viewed: …". */
   sites: string[];
   /** Its first reply, posted early once known not to be the answer (postLive). */
   live?: LiveReply;
@@ -1659,7 +1659,7 @@ export class DiscordService {
     }
   }
 
-  /** The progress line's "viewing: …" for a running turn, coloured from the sites' favicons (grey until known); "" when it opened none. */
+  /** The progress line's "viewed: …" for a running turn, coloured from the sites' favicons (grey until known); "" when it opened none. */
   private viewing(r: Running, t: TurnTrack | undefined): string {
     if (!t?.sites.length) return "";
     return viewingLine(r.emoji, t.sites, (host) => this.engine?.favicons.colour(host) ?? "grey");

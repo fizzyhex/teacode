@@ -7,8 +7,8 @@
 //  - A tool's time counts only while it runs. Between tools the line says what the
 //    model does (user, 2026-12-24; models/call-tracker.ts), in lowercase:
 //      🍵 put on hold (busy with another session)
-//      🍵 reading **~12k** `19s`
-//      🍵 brewing... **~1.2k** `19s`     with the end of its reasoning under it,
+//      🍵 reading... **~12k** `19s`
+//      🍵 thinking... **~1.2k** `19s`     with the end of its reasoning under it,
 //      🍵 writing... **~9.3k** `2m 21s`  for everyone to see
 //    The counts are estimates, brought up to date with the time. Lines in one
 //    channel share its edits: each waits the longer, the more there are.
@@ -40,7 +40,7 @@ export const DURATION_AFTER_MS = 10_000;
 export const TICK_MS = 5_000;
 /** The longest label shown. */
 const MAX_LABEL_CHARS = 120;
-/** The most of the reasoning's end shown under "brewing...": about a line. */
+/** The most of the reasoning's end shown under "thinking...": about a line. */
 const MAX_THOUGHT_CHARS = 80;
 
 /** Where a session's running turn would show its progress line, or null where it can't. */
@@ -182,7 +182,7 @@ const HOLD_REASONS = { session: "busy with another session", model: "busy with a
 export function phaseText(emoji: EmojiSet, p: ModelPhase, now: number): string {
   const cup = glyph(emoji, "thinking");
   if (p.state === "hold") return `${cup} put on hold (${HOLD_REASONS[p.reason]})`.trim();
-  const said = p.state === "reading" ? "reading" : p.state === "brewing" ? "brewing..." : "writing...";
+  const said = p.state === "reading" ? "reading..." : p.state === "brewing" ? "thinking..." : "writing...";
   const tokens = p.tokens > 0 ? ` **${formatTokens(p.tokens)}**` : "";
   const line = `${cup} ${said}${tokens} \`${formatRun(Math.max(0, now - p.since))}\``.trim();
   const thought = p.state === "brewing" ? thoughtTrail(p.thought) : "";
