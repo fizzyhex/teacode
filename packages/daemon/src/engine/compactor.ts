@@ -1,5 +1,6 @@
 /**
- * Compaction and context usage for a session's main conversation.
+ * Compaction and context usage for a session's main conversation, and for the
+ * subagents that run on teacode's own loop (each has a log and a context of its own).
  *
  *  - teacode's own loop: `planCompaction` picks what to fold, the model
  *    summarises it, and a `compaction` log entry cuts the context there.
@@ -14,7 +15,7 @@
  *    start a fresh native session at their next turn (resetNativeAfterClear),
  *    which leaves room to undo the clear until then.
  */
-import type { AdapterScales, CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import type { AdapterScales, AgentRole, CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
 import type { SessionLogEntry, SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk, ThinkingReplay } from "../models/types.ts";
@@ -23,7 +24,7 @@ import { autoCompactPolicy } from "../context/auto-compact.ts";
 import { activeEntries, estimateEntryTokens, planCompaction, summarizeEntries } from "../context/compaction.ts";
 import { sessionAdapters } from "./adapters.ts";
 import { computeContextUsage, measuredOverEstimate } from "../context/context-usage.ts";
-import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
+import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 
 export interface CompactionResult {
   compactedEntries: number;
@@ -53,6 +54,12 @@ type NewCompaction = Omit<Extract<SessionLogEntry, { type: "compaction" }>, "id"
 type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
 /** What picks a session's main-chat system prompt (see systemPromptFor). */
 type SurfaceOf = Pick<SessionMeta, "surface" | "prose">;
+
+/** The subagent whose context is meant, and what picks its system prompt; left out for the main conversation. */
+export interface SubagentScope extends SurfaceOf {
+  subagentId: string;
+  role: AgentRole;
+}
 
 /** An auto-compaction this soon after the previous one ... */
 export const THRASH_WINDOW_MS = 60_000;
@@ -89,7 +96,17 @@ function messagesSinceLastCompaction(entries: readonly SessionLogEntry[]): { cou
   return { count: counted.length, lastId: entries[entries.length - 1]?.id ?? "" };
 }
 
+/** The tools a turn of this role is given (see runAgentLoop). */
+function toolsFor(role: AgentRole) {
+  return role === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
+}
+
+function compactionKey(sessionId: string, sub: SubagentScope | undefined): string {
+  return sub ? `${sessionId}:${sub.subagentId}` : sessionId;
+}
+
 export class SessionCompactor {
+  /** What is being compacted now: a session id, or `<session>:<subagent>`. */
   private readonly running = new Set<string>();
 
   constructor(private readonly deps: CompactorDeps) {}
@@ -120,6 +137,7 @@ export class SessionCompactor {
     model: ModelInfo | null,
     /** The session's surface (and own writing guide): its system prompt is the main chat's (see systemPromptFor). */
     surface: SurfaceOf | null | undefined,
+    role: AgentRole = "default",
   ): ContextUsage {
     const vendor = model ? isNativeAgentTransport(model.transport) : false;
     return computeContextUsage({
@@ -127,8 +145,8 @@ export class SessionCompactor {
       entries,
       model,
       vendor,
-      systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries], "default", { surface: surface?.surface, prose: surface?.prose }).systemPrompt,
-      tools: vendor ? undefined : buildToolDefinitions(),
+      systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries], role, { surface: surface?.surface, prose: surface?.prose }).systemPrompt,
+      tools: vendor ? undefined : toolsFor(role),
       openCodeReserve: this.servedOverV1(model),
       resendsThinking: this.resendsThinking(model),
     });
@@ -155,8 +173,8 @@ export class SessionCompactor {
     if (usage) this.deps.emit({ type: "context.updated", sessionId, usage });
   }
 
-  private async record(sessionId: string, entry: NewCompaction): Promise<CompactionInfo> {
-    const saved = await this.deps.store.appendLog(sessionId, { ...entry, type: "compaction" } as never);
+  private async record(sessionId: string, entry: NewCompaction, subagentId?: string): Promise<CompactionInfo> {
+    const saved = await this.deps.store.appendLog(sessionId, { ...entry, type: "compaction" } as never, subagentId);
     return compactionInfoOf(saved)!;
   }
 
@@ -184,10 +202,11 @@ export class SessionCompactor {
     force = false,
     /** The previous compaction freed almost nothing: keep less verbatim, and shorten kept tool results harder. */
     escalate = false,
+    sub?: SubagentScope,
   ): Promise<CompactionResult> {
-    const entries = await this.deps.store.readLog(sessionId);
-    const surface = await this.deps.store.loadMeta(sessionId);
-    const before = this.usageOf(sessionId, entries, model, surface);
+    const entries = await this.deps.store.readLog(sessionId, sub?.subagentId);
+    const surface = sub ?? (await this.deps.store.loadMeta(sessionId));
+    const before = this.usageOf(sessionId, entries, model, surface, sub?.role);
     const replay = this.resendsThinking(model);
     const policy = model ? autoCompactPolicy(model, undefined, { openCodeReserve: this.servedOverV1(model) }) : null;
     const threshold = before.autoCompactAt ?? policy?.threshold ?? 80_000;
@@ -255,20 +274,26 @@ export class SessionCompactor {
     // over the estimate (tool output that tokenizes denser than characters / 4).
     const pending = { ...entry, id: "pending", parentId: null, timestamp: new Date().toISOString() } as SessionLogEntry;
     const after = [...entries, pending];
-    const ratio = measuredOverEstimate(entries, this.fixedTokens(model, entries, surface), replay);
+    const ratio = measuredOverEstimate(entries, this.fixedTokens(model, entries, surface, sub?.role), replay);
     const keptEstimate = activeContext(after).entries.reduce((n, e) => n + estimateEntryTokens(e, replay), 0);
-    entry.tokensAfter = Math.round(this.usageOf(sessionId, after, model, surface).usedTokens + (ratio - 1) * keptEstimate);
-    const info = await this.record(sessionId, entry);
-    this.finished(sessionId, info);
-    await this.emitUsage(sessionId, model);
+    entry.tokensAfter = Math.round(this.usageOf(sessionId, after, model, surface, sub?.role).usedTokens + (ratio - 1) * keptEstimate);
+    const info = await this.record(sessionId, entry, sub?.subagentId);
+    if (sub) {
+      // The subagent's own transcript gets the divider. Not `compaction.finished`: that is the main
+      // conversation's, and clients that don't know better would draw it there.
+      this.deps.emit({ type: "context.cleared", sessionId, subagentId: sub.subagentId, compaction: info });
+    } else {
+      this.finished(sessionId, info);
+      await this.emitUsage(sessionId, model);
+    }
     return { compactedEntries: info.compactedCount, summary, compaction: info };
   }
 
   /** The system prompt and tool definitions teacode sends ahead of the messages (characters / 4), as `usageOf` counts them. */
-  private fixedTokens(model: ModelInfo | null, entries: readonly SessionLogEntry[], surface: SurfaceOf | null | undefined): number {
+  private fixedTokens(model: ModelInfo | null, entries: readonly SessionLogEntry[], surface: SurfaceOf | null | undefined, role: AgentRole = "default"): number {
     if (model && isNativeAgentTransport(model.transport)) return 0;
-    const systemPrompt = buildMessagesFromLog([...entries], "default", { surface: surface?.surface, prose: surface?.prose }).systemPrompt;
-    return Math.ceil(systemPrompt.length / 4) + Math.ceil(JSON.stringify(buildToolDefinitions()).length / 4);
+    const systemPrompt = buildMessagesFromLog([...entries], role, { surface: surface?.surface, prose: surface?.prose }).systemPrompt;
+    return Math.ceil(systemPrompt.length / 4) + Math.ceil(JSON.stringify(toolsFor(role)).length / 4);
   }
 
   /** `compaction.run`: compact now, with the agent's own compaction for vendor agents. */
@@ -464,48 +489,52 @@ export class SessionCompactor {
    * reached (the window we hold is larger than the one it runs with): fold the
    * conversation now, so the turn can try again. False when there was nothing to fold.
    */
-  async compactAfterOverflow(sessionId: string, model: ModelInfo): Promise<boolean> {
-    if (this.running.has(sessionId)) return false;
-    const entries = await this.deps.store.readLog(sessionId);
+  async compactAfterOverflow(sessionId: string, model: ModelInfo, sub?: SubagentScope): Promise<boolean> {
+    if (this.running.has(compactionKey(sessionId, sub))) return false;
+    const entries = await this.deps.store.readLog(sessionId, sub?.subagentId);
     if (activeEntries(entries).length < 4 || latestBoundaryIndex(entries) === entries.length - 1) return false;
-    this.running.add(sessionId);
-    this.deps.emit({ type: "compaction.started", sessionId, startedAt: new Date().toISOString(), trigger: "auto" });
-    try {
-      const res = await this.compactOwn(sessionId, model, "auto", undefined, true);
-      if (!res.compaction) this.finished(sessionId, undefined, res.note);
-      return Boolean(res.compaction);
-    } catch (err) {
-      this.finished(sessionId, undefined, err instanceof Error ? err.message : String(err));
-      return false;
-    } finally {
-      this.running.delete(sessionId);
-    }
+    return this.compactForTurn(sessionId, model, { force: true }, sub);
   }
 
   /**
    * Before a step of teacode's own loop: compact when the context has reached
    * the model's threshold. Returns whether it did.
    */
-  async autoCompact(sessionId: string, model: ModelInfo): Promise<boolean> {
-    if (this.running.has(sessionId)) return false;
-    const usage = await this.usage(sessionId, model);
-    if (!usage || usage.autoCompactAt === null || usage.usedTokens < usage.autoCompactAt) return false;
-    const entries = await this.deps.store.readLog(sessionId);
+  async autoCompact(sessionId: string, model: ModelInfo, sub?: SubagentScope): Promise<boolean> {
+    if (this.running.has(compactionKey(sessionId, sub))) return false;
+    const surface = sub ?? (await this.deps.store.loadMeta(sessionId));
+    if (!surface) return false;
+    const entries = await this.deps.store.readLog(sessionId, sub?.subagentId);
+    const usage = this.usageOf(sessionId, entries, model, surface, sub?.role);
+    if (usage.autoCompactAt === null || usage.usedTokens < usage.autoCompactAt) return false;
     // Only what's after the last boundary can be folded; a fresh summary alone can't shrink further.
     if (activeEntries(entries).length < 4 || latestBoundaryIndex(entries) === entries.length - 1) return false;
     // Compacting again right after one that freed almost nothing would loop: trim harder instead.
     const escalate = freedAlmostNothing(entries, usage.usedTokens);
-    this.running.add(sessionId);
-    this.deps.emit({ type: "compaction.started", sessionId, startedAt: new Date().toISOString(), trigger: "auto" });
+    return this.compactForTurn(sessionId, model, { escalate }, sub);
+  }
+
+  /** A compaction the running turn needs, not one the user asked for: whether it folded anything. */
+  private async compactForTurn(
+    sessionId: string,
+    model: ModelInfo,
+    how: { force?: boolean; escalate?: boolean },
+    sub?: SubagentScope,
+  ): Promise<boolean> {
+    const key = compactionKey(sessionId, sub);
+    // "Compacting…" and its ending are the main conversation's; a subagent just shows as working.
+    const finished = (note?: string) => (sub ? undefined : this.finished(sessionId, undefined, note));
+    this.running.add(key);
+    if (!sub) this.deps.emit({ type: "compaction.started", sessionId, startedAt: new Date().toISOString(), trigger: "auto" });
     try {
-      const res = await this.compactOwn(sessionId, model, "auto", undefined, false, escalate);
-      if (!res.compaction) this.finished(sessionId, undefined, res.note);
+      const res = await this.compactOwn(sessionId, model, "auto", undefined, how.force, how.escalate, sub);
+      if (!res.compaction) finished(res.note);
       return Boolean(res.compaction);
     } catch (err) {
-      this.finished(sessionId, undefined, err instanceof Error ? err.message : String(err));
+      finished(err instanceof Error ? err.message : String(err));
       return false;
     } finally {
-      this.running.delete(sessionId);
+      this.running.delete(key);
     }
   }
 }

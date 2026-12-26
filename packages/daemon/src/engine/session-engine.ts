@@ -85,7 +85,7 @@ import { hasMagicImageSyntax, magicImagesFailureNote, resolveMagicImages } from 
 import { detectWebSearchAvailability } from "../dependencies/dependencies.ts";
 import { locateAgentBrowser } from "../browser/agent-browser.ts";
 import { sessionAdapters, withAdapters } from "./adapters.ts";
-import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
+import { SessionCompactor, type ClearResult, type CompactionResult, type SubagentScope } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
 import {
   backgroundedTaskLine,
@@ -283,6 +283,22 @@ interface AgentLoopOptions {
   overrideSurface?: SessionSurface;
   /** Show the turn a vendor agent started by itself (see VendorEvent "self_turn"): nothing is sent to it. */
   vendorAttach?: boolean;
+}
+
+/** A subagent's turn ended on an error, perhaps after it had written something. */
+class SubagentTurnError extends Error {
+  constructor(
+    message: string,
+    readonly partial: string,
+  ) {
+    super(message);
+  }
+}
+
+/** What the parent agent reads when a subagent's turn failed. */
+function subagentFailure(error: string, subagentId: string, partial = ""): string {
+  const wrote = partial.trim() ? `\n\nWhat it had written by then:\n${partial.trim()}` : "";
+  return `Subagent failed: ${error}${wrote}\n\nIts work so far is kept. To have it carry on: tc delegate --to ${subagentId} "<message>"`;
 }
 
 /** A vendor agent's own subagent (Claude Code's Agent tool), mirrored as a teacode subagent. */
@@ -503,6 +519,8 @@ export class SessionEngine {
   >();
   /** Each subagent's latest reply, by turn key, for `tc delegate --to`. */
   private readonly lastSubagentReplies = new Map<string, string>();
+  /** Why each subagent's latest turn failed, by turn key (absent when it ended well): its parent is told. */
+  private readonly subagentErrors = new Map<string, string>();
   /** Turns vendor agents started by themselves that wait to be shown, by turn key. */
   private readonly vendorTurns = new Map<string, { model: ModelInfo; count: number }>();
   /** Vendor tool cards of earlier turns whose background work still runs, by tool id. */
@@ -3373,7 +3391,7 @@ export class SessionEngine {
     if (subMeta) {
       const latest = await this.store.loadSubagentMeta(sessionId, subagentId);
       if (latest && latest.status === "running") {
-        latest.status = "completed";
+        latest.status = this.subagentErrors.has(`${sessionId}:${subagentId}`) ? "failed" : "completed";
         latest.finishedAt = new Date().toISOString();
         await this.store.saveSubagentMeta(latest);
       }
@@ -4491,6 +4509,15 @@ export class SessionEngine {
     let thinkingOnlyNudged = false;
     /** A "prompt didn't fit" error got its one compact-and-retry this turn (see compactAfterOverflow). */
     let overflowRetried = false;
+    /** For the compactor: a subagent has a context of its own to fold. */
+    const subScope: SubagentScope | undefined = opts.subagentId
+      ? {
+          subagentId: opts.subagentId,
+          role: effectiveRole,
+          surface: opts.overrideSurface,
+          ...(opts.overrideSurface === "discord" && meta.prose !== undefined ? { prose: meta.prose } : {}),
+        }
+      : undefined;
 
     // Step backstop (see turn-steps.ts): at the limit the model gets one last
     // call, told to stop and report, instead of the turn ending in silence.
@@ -4553,7 +4580,7 @@ export class SessionEngine {
           }
         }
 
-        // Auto-compact if approaching context window (parent session only).
+        // Auto-compact if approaching context window (a subagent folds its own log).
         // Vendor agents manage their own context, so TeaCode leaves theirs alone.
         // The threshold is per model (context/auto-compact.ts), measured with the
         // provider's last reported usage where there is one.
@@ -4564,8 +4591,9 @@ export class SessionEngine {
           await this.registry.ready(resolved.model, sessionId, abortController.signal, opts.subagentId);
           if (abortController.signal.aborted) break;
         }
-        if (!opts.subagentId && !nativeAgent) {
-          await this.compactor.autoCompact(sessionId, resolved.model);
+        if (!nativeAgent) {
+          await this.compactor.autoCompact(sessionId, resolved.model, subScope);
+          if (abortController.signal.aborted) break;
         }
 
         // After a /clear, a vendor agent starts a fresh native conversation.
@@ -4778,7 +4806,7 @@ export class SessionEngine {
         // A step that kept nothing (no text, no writes) is asked again, once per
         // turn; one that already said or wrote something keeps its reply and the
         // next step runs on the folded context.
-        if (!nativeAgent && !opts.subagentId && !abortController.signal.aborted) {
+        if (!nativeAgent && !abortController.signal.aborted) {
           const stepStats = lastCacheStats !== statsBefore ? lastCacheStats : undefined;
           const truncated =
             !turnError &&
@@ -4794,13 +4822,13 @@ export class SessionEngine {
             const keptNothing =
               !writer.text.trim() && liveWriteState.size === 0 && (!turnError || completedToolCalls.length === 0);
             if (keptNothing && !overflowRetried) {
-              if (await this.compactor.compactAfterOverflow(sessionId, resolved.model)) {
+              if (await this.compactor.compactAfterOverflow(sessionId, resolved.model, subScope)) {
                 overflowRetried = true;
                 turnError = undefined;
                 continue;
               }
             } else if (truncated) {
-              await this.compactor.compactAfterOverflow(sessionId, resolved.model);
+              await this.compactor.compactAfterOverflow(sessionId, resolved.model, subScope);
             }
           }
         }
@@ -4820,7 +4848,7 @@ export class SessionEngine {
           })
         ) {
           writer.dropOpen();
-          if (!opts.subagentId && !overflowRetried && (await this.compactor.compactAfterOverflow(sessionId, resolved.model))) {
+          if (!overflowRetried && (await this.compactor.compactAfterOverflow(sessionId, resolved.model, subScope))) {
             overflowRetried = true;
             continue;
           }
@@ -5201,7 +5229,11 @@ export class SessionEngine {
       });
     }
 
-    if (opts.subagentId && finalSummaryText) this.lastSubagentReplies.set(turnKey, finalSummaryText);
+    if (opts.subagentId) {
+      if (finalSummaryText) this.lastSubagentReplies.set(turnKey, finalSummaryText);
+      if (turnError && !abortController.signal.aborted) this.subagentErrors.set(turnKey, turnError);
+      else this.subagentErrors.delete(turnKey);
+    }
     return finalSummaryText;
   }
 
@@ -5339,6 +5371,8 @@ export class SessionEngine {
     }
     // A steer is read by the running turn (or starts the next one): wait until all of it is done.
     while (this.isBusy(key) || this.drainProbes.has(key)) await new Promise((r) => setTimeout(r, 100));
+    const failed = this.subagentErrors.get(key);
+    if (failed) return { content: subagentFailure(failed, to), subagentId: to, isError: true };
     const reply = this.lastSubagentReplies.get(key) ?? (await this.latestSubagentSection(opts.sessionId, to));
     return { content: reply || `Subagent "${sub.title}" (${to}) has no written reply yet.`, subagentId: to };
   }
@@ -5596,6 +5630,9 @@ export class SessionEngine {
       });
 
       const wasClosedByUser = this.closedSubagents.has(subKey);
+      // A turn that ends on an error doesn't throw. The parent has to hear of it, not that all went well.
+      const failed = wasClosedByUser ? undefined : this.subagentErrors.get(subKey);
+      if (failed) throw new SubagentTurnError(failed, summary);
       const subMeta = await this.store.loadSubagentMeta(opts.sessionId, subagentId);
       if (subMeta) {
         subMeta.status = wasClosedByUser ? "stopped" : "completed";
@@ -5656,7 +5693,7 @@ export class SessionEngine {
         summary: "",
         error: msg,
       });
-      return { content: `Subagent failed: ${msg}`, subagentId, isError: true };
+      return { content: subagentFailure(msg, subagentId, err instanceof SubagentTurnError ? err.partial : ""), subagentId, isError: true };
     } finally {
       this.activeSubagents.get(opts.sessionId)?.delete(subagentId);
       void this.emitSessionUpdated(opts.sessionId);

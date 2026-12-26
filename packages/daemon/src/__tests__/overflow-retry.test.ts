@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
-import type { ModelInfo } from "@teacode/protocol";
+import type { DaemonEvent, ModelInfo } from "@teacode/protocol";
 import { OpenAICompatDiscovery } from "../models/openai-compat.ts";
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -225,6 +225,119 @@ describe("compact and retry on a context overflow", () => {
     const log = await run(current, small, await ollamaAt("0.40.21"));
     expect(current.summaries).toBe(0);
     expect(log.some((e) => e.type === "compaction")).toBe(false);
+  });
+});
+
+describe("a subagent's own context", () => {
+  let root: string;
+  let store: SessionStore;
+  let engine: SessionEngine;
+  let events: DaemonEvent[];
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "teacode-sub-overflow-"));
+    store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+    events = [];
+  });
+  afterEach(async () => {
+    await engine.shutdown();
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  });
+
+  async function delegate(adapter: ModelProviderAdapter, type?: string) {
+    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["fake", adapter]]), openAICompat: null });
+    registry.registerModels([model]);
+    engine = new SessionEngine({ store, registry });
+    engine.onEvent((e) => events.push(e));
+    const s = await engine.createSession({ cwd: root });
+    const res = await engine.delegateSubagent({ sessionId: s.id, prompt: "do the long task", model: "fake/m", ...(type ? { type } : {}) });
+    return { sessionId: s.id, res, log: await store.readLog(s.id, res.subagentId) };
+  }
+  /** Nothing about the subagent's compaction may reach the main conversation. */
+  async function expectMainUntouched(sessionId: string) {
+    expect((await store.readLog(sessionId)).some((e) => e.type === "compaction")).toBe(false);
+    expect(events.some((e) => e.type === "compaction.started" || e.type === "compaction.finished")).toBe(false);
+  }
+
+  test("a prompt that didn't fit: its log is folded and the turn carries on", async () => {
+    const adapter = new OverflowingAdapter(1);
+    const { sessionId, res, log } = await delegate(adapter);
+    expect(res).toMatchObject({ content: "Recovered." });
+    expect(res.isError).toBeFalsy();
+    expect(adapter.summaries).toBe(1);
+    expect(log.filter((e) => e.type === "compaction").length).toBe(1);
+    expect(log.some((e) => e.type === "turn" && e.error)).toBe(false);
+    // The retried request holds the summary in place of what it folded.
+    expect(adapter.calls.filter((c) => c.tools.length > 0).at(-1)!.messages[0]!.content).toContain("<session_summary>");
+    await expectMainUntouched(sessionId);
+    // Its own transcript gets the divider, live and when loaded.
+    const cleared = events.filter((e) => e.type === "context.cleared");
+    expect(cleared).toMatchObject([{ subagentId: res.subagentId, compaction: { trigger: "auto", source: "teacode" } }]);
+    const sub = (await engine.getSession(sessionId))!.subagents.find((x) => x.id === res.subagentId)!;
+    expect(sub.compactions.length).toBe(1);
+  });
+
+  /** A long run of tool calls, each adding `grow` tokens, that refuses a prompt over the window as pi-provider does. */
+  class GrowingAdapter implements ModelProviderAdapter {
+    summaries = 0;
+    largest = 0;
+    private size = 0;
+    private steps = 0;
+    constructor(private readonly total: number, private readonly grow: number) {}
+    async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+      if (req.tools.length === 0) {
+        this.summaries++;
+        this.size = 5_000;
+        yield { type: "text_delta", delta: "## Summary\n- a long task, half done" };
+        yield { type: "done", stopReason: "stop" };
+        return;
+      }
+      this.size += this.grow;
+      if (this.size > model.contextWindow) {
+        yield { type: "error", message: `The prompt is too long for Fake's 100,000-token window: about ${this.size} tokens leave only 0 for the reply (at least 1,024 needed).` };
+        return;
+      }
+      this.largest = Math.max(this.largest, this.size);
+      const step = this.steps++;
+      if (step < this.total) yield { type: "tool_call_done", id: `c${step}`, name: "bash", arguments: { command: "echo hi", title: "Step" } };
+      else yield { type: "text_delta", delta: "All done." };
+      yield { type: "usage", cacheStats: { inputTokens: this.size, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, cacheHitRate: 0 } };
+      yield { type: "done", stopReason: step < this.total ? "toolUse" : "stop" };
+    }
+  }
+
+  for (const type of [undefined, "researcher"]) {
+    test(`a long ${type ?? "default"} run is folded at the model's threshold, as often as it needs`, async () => {
+      // Fifteen steps of 15k tokens through a 100k window: more than twice what it holds.
+      const adapter = new GrowingAdapter(15, 15_000);
+      const { sessionId, res, log } = await delegate(adapter, type);
+      expect(res).toMatchObject({ content: "All done." });
+      expect(res.isError).toBeFalsy();
+      expect(adapter.summaries).toBeGreaterThanOrEqual(2);
+      expect(log.filter((e) => e.type === "compaction").length).toBe(adapter.summaries);
+      expect(log.some((e) => e.type === "turn" && e.error)).toBe(false);
+      await expectMainUntouched(sessionId);
+    });
+  }
+
+  test("a turn that ends on an error is reported to the parent as failed, until a later one goes well", async () => {
+    // Two tool steps, then this error twice: the first turn's end, and the follow-up's.
+    const adapter = new OverflowingAdapter(2, "401: invalid api key");
+    const { sessionId, res } = await delegate(adapter);
+    const to = res.subagentId!;
+    expect(res.isError).toBe(true);
+    expect(res.content).toStartWith("Subagent failed: 401: invalid api key");
+    expect(res.content).toContain(`tc delegate --to ${to}`);
+    expect((await store.loadSubagentMeta(sessionId, to))!.status).toBe("failed");
+    expect(events.find((e) => e.type === "subagent.finished")).toMatchObject({ error: "401: invalid api key" });
+
+    const again = await engine.messageSubagent({ sessionId, to, prompt: "carry on" });
+    expect(again.isError).toBe(true);
+    expect((await store.loadSubagentMeta(sessionId, to))!.status).toBe("failed");
+
+    const fine = await engine.messageSubagent({ sessionId, to, prompt: "carry on" });
+    expect(fine).toEqual({ content: "Recovered.", subagentId: to });
+    expect((await store.loadSubagentMeta(sessionId, to))!.status).toBe("completed");
   });
 });
 

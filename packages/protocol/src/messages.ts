@@ -3333,7 +3333,10 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     /** Why nothing was compacted, or how it was done, when that's worth saying. */
     note: z.string().optional(),
   }),
-  /** `/clear` cut the context of a session (or one of its subagents): the transcript draws `compaction` there. */
+  /**
+   * `/clear` cut the context of a session (or one of its subagents), or a subagent's own context was
+   * compacted (`compaction.kind` tells): the transcript draws `compaction` there.
+   */
   z.object({
     type: z.literal("context.cleared"),
     sessionId: z.string(),
