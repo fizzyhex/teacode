@@ -1001,8 +1001,8 @@ describe("where the bot isn't (answer-only mode)", () => {
     // The fifth follow-up is the note; the card waits for a press on it.
     void askFor(sessionId, 5);
     const more = await until(() => followups(id)[4], "the note");
-    expect(json(more).content).toBe("-# There's more to show.");
-    expect(buttonOf(more).label).toBe("Show more");
+    expect(json(more).content).toBe("-# waiting for your input, but this interaction has reached Discord's limit of 5 follow-up messages.");
+    expect(buttonOf(more).label).toBe("Renew");
     expect(JSON.stringify(fake.calls.map((c) => c.body))).not.toContain("Step 5");
 
     const press = pressOn(buttonOf(more).custom_id, "note", { groupDm: true, user: GUEST });
@@ -1017,6 +1017,25 @@ describe("where the bot isn't (answer-only mode)", () => {
     await sleep(150);
     expect(followups(id)).toHaveLength(5);
     expect(intrusions()).toEqual([]);
+  });
+
+  test("the note held for another message changes when the turn comes to wait on an approval, and back", async () => {
+    const calls: { method: string; path: string; body: any }[] = [];
+    let n = 0;
+    const call = (method: string) => async (path: string, o: any = {}) => (calls.push({ method, path, body: o.body }), { id: `m${++n}` });
+    const { InteractionOutlet, Offers } = await import("../discord/outlet.ts");
+    const rest = { rest: { post: call("POST"), patch: call("PATCH"), delete: call("DELETE") } } as any;
+    const out = new InteractionOutlet({ rest, applicationId: "555", token: "tok", channelId: "C", offers: new Offers(), log: () => {} });
+    for (let k = 0; k < 5; k++) await out.send({ content: `widget ${k}` }, [], { aside: true });
+    const limit = "this interaction has reached Discord's limit of 5 follow-up messages.";
+    expect(calls[4]!.body.content).toBe(`-# ${limit}`);
+    const card = await out.send({ content: "approve?" }, [], { aside: true, needsInput: true });
+    expect(calls[5]).toMatchObject({ method: "PATCH", body: { content: `-# waiting for your input, but ${limit}` } });
+    expect(calls[5]!.path).toEndWith("/messages/m5");
+    await out.remove(card);
+    expect(calls[6]).toMatchObject({ method: "PATCH", body: { content: `-# ${limit}` } });
+    expect(calls).toHaveLength(7);
+    await out.settle();
   });
 
   test("each card pressed carries the turn on: any number of approvals, no note", async () => {
@@ -1036,7 +1055,7 @@ describe("where the bot isn't (answer-only mode)", () => {
     }
     adapter.release();
     expect(json(await until(() => originals(id)[0], "the answer")).content).toContain("Hello from teacode");
-    expect(JSON.stringify(cards().map(json))).not.toContain("more to show");
+    expect(JSON.stringify(cards().map(json))).not.toContain("this interaction has");
     expect(intrusions()).toEqual([]);
   });
 
@@ -1063,8 +1082,8 @@ describe("where the bot isn't (answer-only mode)", () => {
     adapter.gated = true;
     const id = absentPrompt("think hard");
     const note = await until(() => originals(id)[0], "the note on the response");
-    expect(json(note).content).toBe("-# This is taking a while. Press for the answer.");
-    expect(buttonOf(note).label).toBe("Show answer");
+    expect(json(note).content).toBe("-# this interaction has timed out after 15 minutes.");
+    expect(buttonOf(note).label).toBe("Renew");
     const { sessionId } = store().scope("C9")!;
     adapter.release();
     // Its answer waits (turn over, answer settled) before anyone presses.
@@ -1079,7 +1098,7 @@ describe("where the bot isn't (answer-only mode)", () => {
     const answer = json(await until(() => originals(press)[0], "the answer in the note's place"));
     expect(answer).toMatchObject({ content: "Hello from teacode", components: [] });
     // Its button was good for one press.
-    expect(await noteOf(pressOn(custom_id, "note"))).toBe("-# That's gone. Ask again to get an answer.");
+    expect(await noteOf(pressOn(custom_id, "note"))).toBe("-# this button has expired or already been used. try sending your prompt again?");
     expect(originals(press)).toHaveLength(1);
     expect(intrusions()).toEqual([]);
   });
@@ -1090,7 +1109,7 @@ describe("where the bot isn't (answer-only mode)", () => {
     const id = absentPrompt("think harder");
     const note = await until(() => originals(id)[0], "the note on the response");
     const press = pressOn(buttonOf(note).custom_id, "note");
-    expect(json(await until(() => originals(press)[0], "word that it's still going"))).toMatchObject({ content: "-# Still working on it…", components: [] });
+    expect(json(await until(() => originals(press)[0], "word that it's still going"))).toMatchObject({ content: "-# still working...", components: [] });
     adapter.release();
     expect(json(await until(() => originals(press)[1], "the answer")).content).toBe("Hello from teacode");
     await sleep(150);

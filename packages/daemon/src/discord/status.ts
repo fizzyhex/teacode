@@ -285,7 +285,7 @@ export class StatusCards {
         allowed_mentions: ping ? { parse: [], users: [ping] } : { parse: [] },
       },
       [],
-      { aside: true },
+      { aside: true, needsInput: true },
     );
   }
 
@@ -466,7 +466,7 @@ export class StatusCards {
               ...(replyTo ? { message_reference: { message_id: replyTo, fail_if_not_exists: false } } : {}),
             },
             [],
-            { aside: true },
+            { aside: true, needsInput: true },
           );
           this.record(card, id, `net:${key}`);
           if (card.gone) await this.remove(place.out, id);

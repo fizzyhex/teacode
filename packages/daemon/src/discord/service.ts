@@ -47,7 +47,7 @@ import { StatusCards } from "./status.ts";
 import { ProgressLines, type ProgressPlace } from "./progress.ts";
 import { siteLines, viewedHosts, viewingLine } from "./viewing.ts";
 import { PagePreviews } from "./page-preview.ts";
-import { channelOutlet, InteractionOutlet, MORE_PREFIX, Offers, type Outlet } from "./outlet.ts";
+import { channelOutlet, InteractionOutlet, MORE_PREFIX, NO_REPLY, Offers, type Outlet } from "./outlet.ts";
 import { placeIdOf, whereOf } from "./commands/interaction.ts";
 import { Mirror } from "./mirror.ts";
 import { postChunks, shortReplyLines } from "./chunks.ts";
@@ -1555,7 +1555,7 @@ export class DiscordService {
   private async showMore(r: Running, i: APIMessageComponentInteraction): Promise<void> {
     const outlet = this.offers.take(i.data.custom_id.slice(MORE_PREFIX.length));
     if (!outlet) {
-      const data = { flags: MessageFlags.Ephemeral, content: "-# That's gone. Ask again to get an answer.", allowed_mentions: { parse: [] } };
+      const data = { flags: MessageFlags.Ephemeral, content: "-# this button has expired or already been used. try sending your prompt again?", allowed_mentions: { parse: [] } };
       await r.rest.interactionReply(i.id, i.token, { type: InteractionResponseType.ChannelMessageWithSource, data });
       return;
     }
@@ -1884,7 +1884,7 @@ export class DiscordService {
       await this.postTurn(r, e, t, target, out, plan?.announces ?? false);
     } finally {
       // Nothing answered: the placeholder says why, not "thinking…" forever.
-      await answerOnly?.settle(e.stopped ? "-# Stopped." : e.error ? undefined : "-# Nothing to say.");
+      await answerOnly?.settle(e.stopped ? "-# Stopped." : e.error ? undefined : NO_REPLY);
     }
   }
 

@@ -11,7 +11,7 @@
 //    replaces that placeholder (`@original`), the rest are follow-ups.
 //    Status cards are follow-ups only: the placeholder waits for the answer.
 //  - Four follow-ups are spent freely; the fifth is kept for a note with a
-//    button ("Show more"). A passing message (a long turn's progress line)
+//    button ("Renew"). A passing message (a long turn's progress line)
 //    takes one only while two would still be left for the answer.
 //  - Everything stays where it was asked, never the prompter's DMs (user,
 //    2026-12-31). A press on a button is an interaction of its own, with a new
@@ -33,6 +33,8 @@ export const MAX_FOLLOWUPS = 5;
 const EPHEMERAL = 1 << 6;
 /** custom_id of the note's button: `tc:more:<outlet>`. */
 export const MORE_PREFIX = "tc:more:";
+/** A turn that ended with nothing to post. */
+export const NO_REPLY = "-# this turn finished without a reply.";
 /** The id a message has while it waits for a press. */
 const WAITING = "wait:";
 /** Outlets with a button up, at most: their waiting messages are held in memory. */
@@ -43,6 +45,8 @@ const ASIDE_KEEPS = 2;
 export interface SendOptions {
   /** A status card or note, not the answer: it never takes the interaction's placeholder. */
   aside?: boolean;
+  /** The turn waits on someone answering it (an approval, a question): while it's held back, the note says so. */
+  needsInput?: boolean;
 }
 
 export interface Outlet {
@@ -150,6 +154,7 @@ interface Waiting {
   body: Record<string, unknown>;
   files: readonly UploadFile[];
   aside: boolean;
+  needsInput: boolean;
   landed: Promise<string>;
   land: (id: string) => void;
 }
@@ -170,7 +175,7 @@ export class InteractionOutlet implements Outlet {
   /** No answer (or word that there is none) has been sent or is waiting. */
   private owed = true;
   /** The note with the button, while it's up. */
-  private offer: { id: string; ref: Ref; grant: Grant } | null = null;
+  private offer: { id: string; ref: Ref; grant: Grant; timedOut: boolean; content: string } | null = null;
   private waiting: Waiting[] = [];
   private nextWaiting = 0;
   /** A waiting message's real id, once it's up. */
@@ -298,18 +303,19 @@ export class InteractionOutlet implements Outlet {
 
   send(body: RESTPostAPIChannelMessageJSONBody, files: readonly UploadFile[] = [], opts: SendOptions = {}): Promise<string> {
     return this.run(async () => {
-      const m = { body: withoutReference(body) as Record<string, unknown>, files, aside: Boolean(opts.aside) };
+      const m = { body: withoutReference(body) as Record<string, unknown>, files, aside: Boolean(opts.aside), needsInput: Boolean(opts.needsInput) };
       if (!m.aside) this.owed = false;
       // What waits goes first.
       const id = this.waiting.length === 0 ? await this.post(m) : null;
       if (id !== null) return id;
       const waiting = this.wait(m);
-      await this.ask(false);
+      if (this.offer) await this.relabel();
+      else await this.ask(false);
       return waiting;
     });
   }
 
-  private wait(m: Pick<Waiting, "body" | "files" | "aside">): string {
+  private wait(m: Pick<Waiting, "body" | "files" | "aside" | "needsInput">): string {
     const id = `${WAITING}${++this.nextWaiting}`;
     let land!: (id: string) => void;
     const landed = new Promise<string>((resolve) => (land = resolve));
@@ -318,22 +324,42 @@ export class InteractionOutlet implements Outlet {
     return id;
   }
 
+  /** Why messages are held back, and whether one of them is what the turn waits on. */
+  private noteText(timedOut: boolean): string {
+    const why = timedOut ? "this interaction has timed out after 15 minutes." : `this interaction has reached Discord's limit of ${MAX_FOLLOWUPS} follow-up messages.`;
+    return `-# ${this.waiting.some((m) => m.needsInput) ? "waiting for your input, but " : ""}${why}`;
+  }
+
+  /** The note says what's held back now, while its token can still edit it. */
+  private async relabel(): Promise<void> {
+    const { offer } = this;
+    if (!offer || offer.grant.dead || this.now() >= offer.grant.until + LAST_WORD_MS) return;
+    const content = this.noteText(offer.timedOut);
+    if (content === offer.content) return;
+    offer.content = content;
+    await this.opts.rest.rest
+      .patch(this.hook(offer.ref.token, offer.ref.path), { body: { content }, auth: false })
+      .catch((err: unknown) => this.opts.log(`discord: answer-only note not updated: ${describe(err)}`));
+  }
+
   /** The note whose button brings what waits (or, `late`, the answer when there is one). One at a time. */
   private async ask(late: boolean): Promise<void> {
     if (this.offer) return;
     const placeholder = late && this.originalFree;
     const grant = placeholder ? this.answer : this.latest;
     if (grant.dead || this.now() >= grant.until + LAST_WORD_MS || (!placeholder && grant.followups >= MAX_FOLLOWUPS)) {
-      this.opts.log("discord: answer-only: nothing left to say there's more with");
+      this.opts.log("discord: answer-only: nothing left to post the Renew button with");
       return;
     }
     const id = this.opts.offers.add(this);
+    const timedOut = late || !this.live(grant);
+    const content = this.noteText(timedOut);
     const body = {
-      content: late ? "-# This is taking a while. Press for the answer." : "-# There's more to show.",
+      content,
       components: [
         {
           type: ComponentType.ActionRow,
-          components: [{ type: ComponentType.Button, style: ButtonStyle.Secondary, label: late ? "Show answer" : "Show more", custom_id: `${MORE_PREFIX}${id}` }],
+          components: [{ type: ComponentType.Button, style: ButtonStyle.Secondary, label: "Renew", custom_id: `${MORE_PREFIX}${id}` }],
         },
       ],
       allowed_mentions: { parse: [] },
@@ -341,7 +367,7 @@ export class InteractionOutlet implements Outlet {
     try {
       if (placeholder) this.originalFree = false;
       const at = placeholder ? await this.patchOriginal(body) : await this.followup({ ...body, flags: SUPPRESS_NOTIFICATIONS });
-      this.offer = { id, grant, ref: { token: grant.token, path: at } };
+      this.offer = { id, grant, ref: { token: grant.token, path: at }, timedOut, content };
     } catch (err) {
       this.opts.offers.take(id);
       this.opts.log(`discord: answer-only note failed: ${describe(err)}`);
@@ -408,7 +434,7 @@ export class InteractionOutlet implements Outlet {
         return this.drop({ token, path: "@original" });
       }
       if (this.closed) this.originalFree = false;
-      await this.say(this.closed ? "-# Nothing to show." : "-# Still working on it…");
+      await this.say(this.closed ? NO_REPLY : "-# still working...");
     });
   }
 
@@ -439,7 +465,7 @@ export class InteractionOutlet implements Outlet {
     if (waiting) {
       this.waiting = this.waiting.filter((m) => m !== waiting);
       waiting.land("");
-      return Promise.resolve();
+      return this.run(() => this.relabel());
     }
     const { token, path } = this.at(messageId);
     return this.opts.rest.rest.delete(this.hook(token, path), { auth: false });
@@ -471,9 +497,9 @@ export class InteractionOutlet implements Outlet {
       if (this.originalOpen()) {
         this.originalFree = false;
         if (this.owed) await this.say(text);
-        // Answered above it already ("Still working on it…").
+        // Answered above it already ("still working...").
         else await this.drop({ token: this.answer.token, path: "@original" });
-      } else if (this.owed && this.offer) this.wait({ body, files: [], aside: false });
+      } else if (this.owed && this.offer) this.wait({ body, files: [], aside: false, needsInput: false });
       this.owed = false;
     });
   }
