@@ -24,7 +24,7 @@
 // half-copied one is never used.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import srtWinArm64 from "@anthropic-ai/sandbox-runtime/vendor/srt-win/arm64/srt-win.exe" with { type: "file" };
 import srtWinX64 from "@anthropic-ai/sandbox-runtime/vendor/srt-win/x64/srt-win.exe" with { type: "file" };
@@ -135,39 +135,90 @@ function system32(exe: string): string {
  * folder). Best effort: where an ACL can't be set, ProgramData's stays, which
  * still keeps srt-sandbox from writing (srt's own deny and its write-restricted
  * token).
+ *
+ * Each change is passed on to every file below, minutes in all with a big
+ * toolchain there: so it never blocks the daemon, and a start that finds the
+ * ACLs as the last complete run left them changes nothing.
  */
 function hardenRoot(root: string): Promise<void> {
   if (process.platform !== "win32" || process.env.TEACODE_SANDBOX_ROOT) return Promise.resolve();
-  hardened ??= (async () => {
-    const sid = currentUserSid();
-    if (!sid) return;
-    const icacls = (args: string[]) =>
-      Bun.spawnSync([system32("icacls.exe"), ...args], { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true }).exitCode;
-    const users = "*S-1-5-32-545";
-    icacls([root, "/inheritance:d"]);
-    icacls([root, "/remove:g", users]);
-    icacls([root, "/grant", `${users}:(OI)(CI)RX`, `*${sid}:(OI)(CI)F`]);
-    for (const name of ["sessions", "work"]) {
-      const dir = join(root, name);
-      mkdirSync(dir, { recursive: true });
-      icacls([dir, "/inheritance:d"]);
-      icacls([dir, "/remove:g", users, "*S-1-3-0"]);
-      // Listable (so a path inside resolves), not readable.
-      icacls([dir, "/grant", `${users}:RX`]);
-    }
-  })().catch(() => {});
+  hardened ??= hardenFolders(root, join(teacodeHome(), "sandbox-acl.json")).then(
+    () => {},
+    () => {},
+  );
   return hardened;
 }
 
-function currentUserSid(): string | null {
+/**
+ * hardenRoot's work. `record` (in the user's own folder, so no one else can
+ * write it) holds the three folders' ACLs as a complete run left them; it's
+ * dropped before anything changes, so a run cut short is done again. Returns
+ * whether the ACLs had to be set.
+ */
+export async function hardenFolders(root: string, record: string): Promise<boolean> {
+  const folders = [root, join(root, "sessions"), join(root, "work")];
+  for (const dir of folders) mkdirSync(dir, { recursive: true });
+  const before = await readAcls(folders, record);
+  if (before !== null && before === recordedAcls(record)) return false;
+  rmSync(record, { force: true });
+  const sid = await currentUserSid();
+  if (!sid) return false;
+  let ok = true;
+  const icacls = async (args: string[]) => {
+    if ((await runQuiet([system32("icacls.exe"), ...args])) !== 0) ok = false;
+  };
+  const users = "*S-1-5-32-545";
+  await icacls([root, "/inheritance:d"]);
+  await icacls([root, "/remove:g", users]);
+  await icacls([root, "/grant", `${users}:(OI)(CI)RX`, `*${sid}:(OI)(CI)F`]);
+  for (const dir of folders.slice(1)) {
+    await icacls([dir, "/inheritance:d"]);
+    await icacls([dir, "/remove:g", users, "*S-1-3-0"]);
+    // Listable (so a path inside resolves), not readable.
+    await icacls([dir, "/grant", `${users}:RX`]);
+  }
+  const after = ok ? await readAcls(folders, record) : null;
+  if (after !== null) writeFileSync(record, after, "utf8");
+  return true;
+}
+
+function recordedAcls(record: string): string | null {
   try {
-    const out = Bun.spawnSync([system32("whoami.exe"), "/user", "/fo", "csv", "/nh"], {
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-      windowsHide: true,
-    });
-    const m = /"(S-1-[0-9-]+)"/.exec(out.stdout.toString());
+    return readFileSync(record, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** The folders' own ACLs (SDDL), as one text to compare; null when one can't be read. */
+async function readAcls(folders: string[], record: string): Promise<string | null> {
+  const acls: Record<string, string> = {};
+  const out = `${record}.${process.pid}.tmp`;
+  try {
+    for (const dir of folders) {
+      if ((await runQuiet([system32("icacls.exe"), dir, "/save", out])) !== 0) return null;
+      // UTF-16: the folder's name, then its SDDL.
+      const sddl = /^D:.*$/m.exec(readFileSync(out, "utf16le"))?.[0].trim();
+      if (!sddl) return null;
+      acls[dir] = sddl;
+    }
+    return JSON.stringify(acls, null, 2);
+  } catch {
+    return null;
+  } finally {
+    rmSync(out, { force: true });
+  }
+}
+
+/** Runs a system tool off the daemon's thread; its exit code. */
+function runQuiet(argv: string[]): Promise<number> {
+  return Bun.spawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true }).exited;
+}
+
+async function currentUserSid(): Promise<string | null> {
+  try {
+    const out = Bun.spawn([system32("whoami.exe"), "/user", "/fo", "csv", "/nh"], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
+    const m = /"(S-1-[0-9-]+)"/.exec(await new Response(out.stdout).text());
     return m ? m[1]! : null;
   } catch {
     return null;
