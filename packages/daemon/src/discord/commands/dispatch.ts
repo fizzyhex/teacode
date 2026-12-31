@@ -478,7 +478,7 @@ export class DiscordCommands {
 
   /** Where the bot isn't: the turn's answer goes back through this interaction. */
   private answerOnly(r: Responder, where: Where, lead?: string) {
-    return this.host.answerOnly({ token: r.interaction.token, channelId: where.channelId, userId: where.user.id, ...(lead ? { lead } : {}) });
+    return this.host.answerOnly({ token: r.interaction.token, channelId: where.channelId, ...(lead ? { lead } : {}) });
   }
 
   /** Into the session; a send that throws leaves the interaction's placeholder to the error note. */

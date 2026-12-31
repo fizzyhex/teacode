@@ -535,7 +535,7 @@ export class StatusCards {
     if (!allowed) return void (await this.ephemeral(i, "-# Only the person who asked, a friend in this session or the owner can answer this."));
     const answer: NetworkAnswer | null = which === "f" ? "folder" : which === "t" ? "turn" : which === "d" ? "deny" : null;
     if (!answer) return void (await this.ephemeral(i, "-# That option is gone."));
-    await this.ack(i);
+    await this.ack(i, card.out);
     // Who answered goes with the grant: the site's chip says "approved by <name>".
     this.closeNetwork(key, answer, answer === "deny" ? undefined : name);
     if (answer === "folder") {
@@ -723,8 +723,16 @@ export class StatusCards {
     });
   }
 
-  private ack(i: APIInteraction): Promise<unknown> {
-    return this.respond(i, { type: InteractionResponseType.DeferredMessageUpdate });
+  /** Take the press; where the bot isn't, it also carries the turn's next messages (`out`: where the card is). */
+  private async ack(i: APIInteraction, out: Outlet | undefined): Promise<void> {
+    await this.respond(i, { type: InteractionResponseType.DeferredMessageUpdate });
+    await this.renew(i, out);
+  }
+
+  private async renew(i: APIInteraction, out: Outlet | undefined): Promise<void> {
+    const messageId = (i as { message?: { id?: string } }).message?.id;
+    if (!out?.renew || !messageId) return;
+    await out.renew(i.token, messageId).catch((err: unknown) => this.host.log(`discord: carrying on from a press failed: ${describe(err)}`));
   }
 
   /** The user's level in a session, with this interaction's roles. */
@@ -755,7 +763,7 @@ export class StatusCards {
     }
     const option = req.options[Number(index)];
     if (!option) return void (await this.ephemeral(i, "-# That option is gone."));
-    await this.ack(i);
+    await this.ack(i, this.perms.get(req.requestId)?.out);
     broker.respond(req.requestId, option.optionId);
   }
 
@@ -835,6 +843,7 @@ export class StatusCards {
     const questions = card.ask.questions;
     if (card.answers.size < questions.length) {
       await this.respond(i, { type: InteractionResponseType.UpdateMessage, data: { components: this.askCard(card, null) } });
+      await this.renew(i, card.out);
       return;
     }
     const engine = this.host.engine();
@@ -847,7 +856,7 @@ export class StatusCards {
       card.answers.delete(qi);
       throw err;
     }
-    await this.ack(i).catch(() => {});
+    await this.ack(i, card.out).catch(() => {});
   }
 
   private async onStop(i: APIMessageComponentInteraction, userId: string): Promise<void> {
@@ -858,7 +867,7 @@ export class StatusCards {
     }
     const engine = this.host.engine();
     if (!engine) return;
-    await this.ack(i);
+    await this.ack(i, this.widgets.get(target.sessionId)?.out);
     if (target.kind === "shell") engine.stopTool(target.sessionId, target.id);
     else await engine.closeSubagent(target.sessionId, target.id);
   }

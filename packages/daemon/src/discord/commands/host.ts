@@ -79,7 +79,7 @@ export interface CommandHost {
    * Where the bot isn't: the outlet a turn's answer goes back through, an interaction's
    * (deferred) response and follow-ups, then the asker's DM. `lead` opens the answer.
    */
-  answerOnly(given: { token: string; channelId: string; userId: string; lead?: string }): InteractionOutlet;
+  answerOnly(given: { token: string; channelId: string; lead?: string }): InteractionOutlet;
   /** Send into a session as the speaker: typing for the trigger, and a reaction if it is a follow-up. */
   submit(opts: SubmitOptions): Promise<void>;
   /** The models guests may use, the first being their default (`settings.discord.guestModels`). */

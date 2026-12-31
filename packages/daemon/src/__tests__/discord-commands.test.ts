@@ -247,6 +247,7 @@ function absentInteraction(type: number, data: Record<string, unknown>, over: Re
     channel_id: channel.id,
     data,
     authorizing_integration_owners: { "1": user.id },
+    ...(over.message ? { message: over.message } : {}),
     ...(over.groupDm ? { context: 2, user } : { context: 0, guild_id: "G9", member: { user, roles: [], permissions: "0", nick: null } }),
   });
   return id;
@@ -929,6 +930,18 @@ describe("where the bot isn't (answer-only mode)", () => {
     fake.route("DELETE", "/channels/:c/messages/:m", () => undefined);
     fake.route("POST", "/users/@me/channels", (c) => ({ id: "DM1", type: 1, recipients: [{ id: (c.body as { recipient_id: string }).recipient_id }] }));
   });
+  // Answers stay where they were asked: the bot never opens a DM for one.
+  afterEach(() => expect(fake.callsTo("POST", "/users/@me/channels")).toEqual([]));
+
+  const buttonOf = (c: RestCall): Record<string, any> => json(c).components[0].components[0];
+  /** Someone in the group DM or server presses a button on message `messageId`. */
+  const pressOn = (customId: string, messageId: string, over: Record<string, any> = {}) => absentInteraction(3, { custom_id: customId, component_type: 2 }, { ...over, message: { id: messageId } });
+  const noteOf = note;
+  const askFor = (sessionId: string, n: number) =>
+    engine.registry.permissions.confirm(
+      { sessionId, providerId: "mock", title: `Step ${n}`, kind: "execute", command: `step ${n}` },
+      undefined,
+    );
 
   test("/prompt: a public defer, then the answer in the response itself; nothing in the channel", async () => {
     await configured();
@@ -973,34 +986,57 @@ describe("where the bot isn't (answer-only mode)", () => {
     expect(intrusions()).toEqual([]);
   });
 
-  test("with the follow-ups spent, cards go to the DM and the answer fits the response", async () => {
+  test("with the follow-ups spent, a card waits under a button in the same place", async () => {
     await configured();
     const para = (n: number) => `Paragraph ${n}: ${"lorem ipsum dolor sit amet ".repeat(55).trim()}`;
     adapter.plan = () => text(Array.from({ length: 4 }, (_, n) => para(n)).join("\n\n"));
     adapter.gated = true;
-    const id = absentPrompt("busy turn");
+    const id = absentPrompt("busy turn", { groupDm: true });
     await until(() => adapter.calls.length > 0, "the turn");
-    const session = await only("#elsewhere");
-    const ask = (n: number) =>
-      void engine.registry.permissions.confirm({ sessionId: session.id, providerId: "mock", title: `Step ${n}`, kind: "execute", command: `step ${n}` }, undefined);
+    const { sessionId } = store().scope("GD1")!;
     for (let n = 1; n <= 4; n++) {
-      ask(n);
+      void askFor(sessionId, n);
       await until(() => followups(id).length >= n, `card ${n}`);
     }
-    // The fifth follow-up is the pointer; the card itself goes to the DM.
-    ask(5);
-    const dmCard = await until(() => sends("DM1")[0], "the card in the DM");
-    expect(JSON.stringify(dmCard.body)).toContain("Step 5");
-    expect(followups(id)).toHaveLength(5);
-    expect(json(followups(id)[4]!).content).toBe("-# The rest went to your DMs.");
-    engine.registry.permissions.cancelSession(session.id);
+    // The fifth follow-up is the note; the card waits for a press on it.
+    void askFor(sessionId, 5);
+    const more = await until(() => followups(id)[4], "the note");
+    expect(json(more).content).toBe("-# There's more to show.");
+    expect(buttonOf(more).label).toBe("Show more");
+    expect(JSON.stringify(fake.calls.map((c) => c.body))).not.toContain("Step 5");
+
+    const press = pressOn(buttonOf(more).custom_id, "note", { groupDm: true, user: GUEST });
+    expect(await firstCallback(press)).toEqual({ type: 6 });
+    const card = await until(() => followups(press)[0], "the card, through the press");
+    expect(JSON.stringify(json(card))).toContain("Step 5");
+    // The note is gone, and the answer still has the first response.
+    expect(fake.calls.some((c) => c.method === "DELETE" && new RegExp(`^/webhooks/555/tok-${press}/messages/(@|%40)original$`).test(c.path))).toBe(true);
+    engine.registry.permissions.cancelSession(sessionId);
     adapter.release();
-    // One message is left (the response): the answer is cut to it, with response.md.
-    const edit = await until(() => originals(id)[0], "the answer");
-    expect(JSON.stringify(json(edit))).toContain("Paragraph 0");
-    expect(json(edit).attachments).toEqual([{ id: 0, filename: "response.md" }]);
+    expect(JSON.stringify(json(await until(() => originals(id)[0], "the answer")))).toContain("Paragraph 0");
     await sleep(150);
     expect(followups(id)).toHaveLength(5);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("each card pressed carries the turn on: any number of approvals, no note", async () => {
+    await configured();
+    adapter.gated = true;
+    const id = absentPrompt("many steps", { groupDm: true });
+    await until(() => adapter.calls.length > 0, "the turn");
+    const { sessionId } = store().scope("GD1")!;
+    const cards = () => fake.calls.filter((c) => c.method === "POST" && /^\/webhooks\/555\/tok-/.test(c.path));
+    for (let n = 1; n <= 8; n++) {
+      const answered = askFor(sessionId, n);
+      const card = await until(() => cards()[n - 1], `card ${n}`);
+      expect(JSON.stringify(json(card))).toContain(`Step ${n}`);
+      const customId = /"custom_id":"([^"]+:0)"/.exec(JSON.stringify(json(card)))![1]!;
+      expect(await firstCallback(pressOn(customId, `card${n}`, { groupDm: true }))).toEqual({ type: 6 });
+      await answered;
+    }
+    adapter.release();
+    expect(json(await until(() => originals(id)[0], "the answer")).content).toContain("Hello from teacode");
+    expect(JSON.stringify(cards().map(json))).not.toContain("more to show");
     expect(intrusions()).toEqual([]);
   });
 
@@ -1022,19 +1058,44 @@ describe("where the bot isn't (answer-only mode)", () => {
     expect(intrusions()).toEqual([]);
   });
 
-  test("a turn outliving the token: a note on the response, the answer in a DM", async () => {
+  test("a turn outliving the token: a button on the response brings the answer there", async () => {
     await configured(undefined, { answerOnlyMs: 300 });
     adapter.gated = true;
     const id = absentPrompt("think hard");
     const note = await until(() => originals(id)[0], "the note on the response");
-    expect(json(note).content).toBe("-# This is taking a while: the answer will come in your DMs.");
+    expect(json(note).content).toBe("-# This is taking a while. Press for the answer.");
+    expect(buttonOf(note).label).toBe("Show answer");
+    const { sessionId } = store().scope("C9")!;
     adapter.release();
-    const dm = await until(() => sends("DM1")[0], "the answer in the DM");
-    expect(textOf(dm)).toContain("Hello from teacode");
-    expect(textOf(dm)).not.toContain("> think hard");
-    expect(dm.body.message_reference).toBeUndefined();
-    expect(fake.callsTo("POST", "/users/@me/channels")[0]!.body).toEqual({ recipient_id: OWNER.id });
+    // Its answer waits (turn over, answer settled) before anyone presses.
+    await until(async () => (await engine.store.readLog(sessionId)).some((e) => e.type === "turn"), "the turn's end");
+    await sleep(100);
+    await server.discord.idle();
     expect(originals(id)).toHaveLength(1);
+
+    const { custom_id } = buttonOf(note);
+    const press = pressOn(custom_id, "note", { user: GUEST });
+    expect(await firstCallback(press)).toEqual({ type: 6 });
+    const answer = json(await until(() => originals(press)[0], "the answer in the note's place"));
+    expect(answer).toMatchObject({ content: "Hello from teacode", components: [] });
+    // Its button was good for one press.
+    expect(await noteOf(pressOn(custom_id, "note"))).toBe("-# That's gone. Ask again to get an answer.");
+    expect(originals(press)).toHaveLength(1);
+    expect(intrusions()).toEqual([]);
+  });
+
+  test("pressed before the answer is ready: it says so, then the answer replaces that", async () => {
+    await configured(undefined, { answerOnlyMs: 1_000 });
+    adapter.gated = true;
+    const id = absentPrompt("think harder");
+    const note = await until(() => originals(id)[0], "the note on the response");
+    const press = pressOn(buttonOf(note).custom_id, "note");
+    expect(json(await until(() => originals(press)[0], "word that it's still going"))).toMatchObject({ content: "-# Still working on it…", components: [] });
+    adapter.release();
+    expect(json(await until(() => originals(press)[1], "the answer")).content).toBe("Hello from teacode");
+    await sleep(150);
+    expect(originals(press)).toHaveLength(2);
+    expect(followups(press)).toHaveLength(0);
     expect(intrusions()).toEqual([]);
   });
 

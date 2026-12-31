@@ -14,6 +14,7 @@ import {
   MessageType,
   type APIChannel,
   type APIInteraction,
+  type APIMessageComponentInteraction,
   type GatewayDispatchPayload,
   type GatewayMessageCreateDispatchData,
   type GatewayMessageReactionAddDispatchData,
@@ -46,7 +47,7 @@ import { StatusCards } from "./status.ts";
 import { ProgressLines, type ProgressPlace } from "./progress.ts";
 import { siteLines, viewedHosts, viewingLine } from "./viewing.ts";
 import { PagePreviews } from "./page-preview.ts";
-import { channelOutlet, InteractionOutlet, type Outlet } from "./outlet.ts";
+import { channelOutlet, InteractionOutlet, MORE_PREFIX, Offers, type Outlet } from "./outlet.ts";
 import { placeIdOf, whereOf } from "./commands/interaction.ts";
 import { Mirror } from "./mirror.ts";
 import { postChunks, shortReplyLines } from "./chunks.ts";
@@ -267,6 +268,8 @@ export class DiscordService {
   private running: Running | null = null;
   private transition: Promise<void> = Promise.resolve();
   private readonly turns = new Map<string, TurnTrack>();
+  /** Answers waiting for a press where the bot isn't (outlet.ts). */
+  private readonly offers = new Offers();
   /** Each session's latest main turn: a short reply's later lines stop once another starts. */
   private readonly latestTurn = new Map<string, string>();
   private readonly pending = new Set<Promise<unknown>>();
@@ -1336,6 +1339,7 @@ export class DiscordService {
           rest: running().rest,
           applicationId: running().settings.applicationId,
           ...given,
+          offers: this.offers,
           ...(this.opts.now ? { now: this.opts.now } : {}),
           ...(this.opts.answerOnlyMs ? { lifeMs: this.opts.answerOnlyMs } : {}),
           log: this.log,
@@ -1523,6 +1527,7 @@ export class DiscordService {
     if (r.status.handles(i)) return r.status.handle(i);
     if (r.previews.handles(i)) return r.previews.handle(i);
     if (i.type !== InteractionType.MessageComponent) return;
+    if (i.data.custom_id.startsWith(MORE_PREFIX)) return this.showMore(r, i);
     const ref = parseDetailsCustomId(i.data.custom_id);
     if (!ref) return;
     const user = i.member?.user ?? i.user;
@@ -1544,6 +1549,18 @@ export class DiscordService {
       : null;
     const sites = details ? siteLines(r.emoji, details.sites, (host) => this.engine?.favicons.colour(host) ?? "grey") : [];
     await reply(messageBody(details ? renderToolDetails(details, sites) : [renderNote("That turn's details are gone.")], MessageFlags.Ephemeral));
+  }
+
+  /** The button under an answer that ran out of room or time where the bot isn't: anyone there may press it, as the answer is for all of them. */
+  private async showMore(r: Running, i: APIMessageComponentInteraction): Promise<void> {
+    const outlet = this.offers.take(i.data.custom_id.slice(MORE_PREFIX.length));
+    if (!outlet) {
+      const data = { flags: MessageFlags.Ephemeral, content: "-# That's gone. Ask again to get an answer.", allowed_mentions: { parse: [] } };
+      await r.rest.interactionReply(i.id, i.token, { type: InteractionResponseType.ChannelMessageWithSource, data });
+      return;
+    }
+    await r.rest.interactionReply(i.id, i.token, { type: InteractionResponseType.DeferredMessageUpdate });
+    await outlet.resume(i.token);
   }
 
   // --- engine events: a turn's answer -------------------------------------------
@@ -1912,8 +1929,14 @@ export class DiscordService {
 
     const record = (ids: string[], role: "answer" | "status") => {
       for (const id of ids) {
-        if (!id || id === "@original") continue;
-        r.store.recordMessage({ messageId: id, channelId: out.channelOf(id) ?? target.channelId, sessionId: e.sessionId, role, turnId: e.turnId, userId: null });
+        const put = (messageId: string) => {
+          if (!messageId || messageId === "@original" || this.running !== r) return;
+          r.store.recordMessage({ messageId, channelId: out.channelOf(messageId) ?? target.channelId, sessionId: e.sessionId, role, turnId: e.turnId, userId: null });
+        };
+        // One that waits for a press is recorded when it's up.
+        const later = out.landed?.(id);
+        if (later) void later.then(put);
+        else put(id);
       }
     };
     const emoji = emojiLookup(() => r.emoji);
