@@ -183,8 +183,8 @@ export const CATEGORY_TITLES: Record<Exclude<Category, "read-here">, string> = {
 };
 
 export const CATEGORY_LABELS: Record<Category, string> = {
-  "read-here": "read here",
-  "read-elsewhere": "read elsewhere",
+  "read-here": "read in this channel",
+  "read-elsewhere": "read outside of this channel",
   additive: "create or change",
   destructive: "delete or remove",
 };
